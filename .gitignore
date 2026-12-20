@@ -33,6 +33,8 @@ herby.db-wal
 test_herby.db
 test_herby.db-shm
 test_herby.db-wal
+.runflare_token
+.runflare/
 
 # Live Eitaa Web bridge data: signed-in browser profile, outbox, cursors,
 # group map and state contain the user's live session and must never be pushed.
