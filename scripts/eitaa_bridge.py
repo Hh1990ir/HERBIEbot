@@ -1,0 +1,2261 @@
+"""Herby Eitaa Web bridge (local, Playwright + installed Chrome/Edge).
+
+Herby works through the user's normal signed-in Eitaa Web account: this bridge
+signs in to Eitaa Web (``web.eitaa.com``) once in a dedicated browser profile,
+reads the groups bound to Herby groups (see ``data/eitaa_bridge_map.json``)
+through the web app's own MTProto managers, and forwards new messages, replies,
+mentions, commands and member join/leave events to Herby's inbound webhook.
+Herby's answers and account-level admin actions are then sent back to the group
+through the same signed-in account (real replies to the asker's message, native
+ban/mute/kick/pin/delete/lock actions).  Every ``EITAA_BRIDGE_HEARTBEAT_INTERVAL``
+seconds (default 60) the bridge sends a ``.`` into each bound group and deletes
+it again to force Eitaa Web to refresh the dialog state, so incoming messages
+are picked up promptly.  Proactive sends/actions from the web server arrive via
+a file-based outbox (``data/eitaa_bridge_outbox``).
+
+Usage (normally started from the dashboard bridge card):
+    python scripts/eitaa_bridge.py --login     # visible Chrome window for login
+    python scripts/eitaa_bridge.py --headless  # background poller (needs a saved session)
+    python scripts/eitaa_bridge.py --headed    # background poller with visible window
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import logging
+import os
+import sys
+import time
+from datetime import datetime, timezone
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+try:
+    from dotenv import load_dotenv
+
+    load_dotenv(ROOT / ".env")
+except Exception:  # pragma: no cover
+    pass
+
+from app.bot.services.eitaa_bridge import (  # noqa: E402
+    SentTracker,
+    bridge_profile_dir,
+    convert_web_message,
+    describe_payload,
+    pid_alive,
+    read_bridge_map,
+    read_bridge_state,
+    read_cursors,
+    read_outbox_items,
+    remove_outbox_item,
+    to_int,
+    write_bridge_state,
+    write_cursors,
+    write_outbox_result,
+)
+
+from app.bot.services.formatting import strip_markdown  # noqa: E402
+
+LOG_DIR = ROOT / "logs"
+LOG_FILE = Path(os.getenv("EITAA_BRIDGE_LOG_FILE") or (LOG_DIR / "eitaa_bridge.log"))
+LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
+
+logger = logging.getLogger("herby.bridge")
+logger.setLevel(logging.INFO)
+if not logger.handlers:
+    _fmt = logging.Formatter("%(asctime)s [%(levelname)s] %(name)s: %(message)s")
+    _fh = RotatingFileHandler(
+        LOG_FILE, maxBytes=1_000_000, backupCount=2, encoding="utf-8"
+    )
+    _fh.setFormatter(_fmt)
+    _sh = logging.StreamHandler(sys.stdout)
+    _sh.setFormatter(_fmt)
+    logger.addHandler(_fh)
+    logger.addHandler(_sh)
+
+try:
+    sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    sys.stderr.reconfigure(encoding="utf-8", errors="replace")
+except Exception:
+    pass
+
+
+def _now_iso() -> str:
+    return datetime.now(timezone.utc).isoformat()
+
+
+def _env_float(name: str, default: float) -> float:
+    try:
+        return float(os.getenv(name) or default)
+    except (TypeError, ValueError):
+        return default
+
+
+def _env_int(name: str, default: int) -> int:
+    try:
+        return int(float(os.getenv(name) or default))
+    except (TypeError, ValueError):
+        return default
+
+
+WEB_URL = (os.getenv("EITAA_BRIDGE_WEB_URL") or "https://web.eitaa.com/").strip()
+POLL_INTERVAL = max(0.8, _env_float("EITAA_BRIDGE_POLL_INTERVAL", 2.0))
+HISTORY_LIMIT = max(5, _env_int("EITAA_BRIDGE_HISTORY_LIMIT", 30))
+ADMINS_REFRESH = max(20.0, _env_float("EITAA_BRIDGE_ADMINS_REFRESH", 120.0))
+DIALOGS_REFRESH = max(15.0, _env_float("EITAA_BRIDGE_DIALOGS_REFRESH", 60.0))
+LOGIN_TIMEOUT = max(60.0, _env_float("EITAA_BRIDGE_LOGIN_TIMEOUT", 900.0))
+SESSION_CHECK_INTERVAL = 30.0
+HTTP_TIMEOUT = _env_float("EITAA_BRIDGE_HTTP_TIMEOUT", 180.0)
+HEARTBEAT_INTERVAL = max(10.0, _env_float("EITAA_BRIDGE_HEARTBEAT_INTERVAL", 60.0))
+MAX_PAGES = 5
+
+
+# ---------------------------------------------------------------------------
+# In-page JavaScript (Eitaa Web is a Telegram Web K fork exposing managers)
+# ---------------------------------------------------------------------------
+
+JS_INSTALL = r"""
+() => {
+  const bridge = (window.__herbyBridge = window.__herbyBridge || {
+    cache: new Map(), users: new Map(), chats: new Map()
+  });
+  const mgr = () => window.rootScope && window.rootScope.managers;
+
+  bridge.loginState = async () => {
+    const m = mgr();
+    if (m && m.appUsersManager) {
+      try {
+        const self = await Promise.race([
+          m.appUsersManager.getSelf(),
+          new Promise(resolve => setTimeout(() => resolve(null), 4000)),
+        ]);
+        if (self && self.id) {
+          return {
+            signedIn: true,
+            userId: String(self.id),
+            name: [self.first_name, self.last_name].filter(Boolean).join(' '),
+            username: self.username || null,
+          };
+        }
+      } catch (e) { /* not signed in yet */ }
+    }
+    const text = (document.body && document.body.innerText) || '';
+    const step = /کد تأیید|کد\s*تایید|کد\n/.test(text) ? 'waiting_for_code'
+      : /رمز عبور|Password/i.test(text) ? 'waiting_for_password'
+      : /شماره تلفن|Phone|ورود به ایتا/i.test(text) ? 'waiting_for_phone' : 'loading';
+    return { signedIn: false, step };
+  };
+
+  bridge.shapeAction = (a) => {
+    if (!a || !a._) return null;
+    const out = { _: String(a._) };
+    if (Array.isArray(a.users)) {
+      out.users = a.users
+        .map(u => String(u && typeof u === 'object' ? (u.user_id ?? u.id ?? '') : u))
+        .filter(s => /^\d+$/.test(s));
+    }
+    const uid = a.userId ?? a.user_id ?? null;
+    if (uid !== null && uid !== undefined) out.user_id = String(uid);
+    const inviter = a.inviterId ?? a.inviter_id ?? null;
+    if (inviter !== null && inviter !== undefined) out.inviter_id = String(inviter);
+    if (typeof a.title === 'string') out.title = a.title;
+    return out;
+  };
+
+  bridge.shape = (msg) => {
+    const media = msg.media || null;
+    let mediaType = null;
+    if (media && media._) {
+      const raw = String(media._).replace(/^messageMedia/, '').toLowerCase();
+      if (raw === 'photo' || raw === 'photoempty') mediaType = 'photo';
+      else if (raw === 'document' || raw === 'documentempty' || raw === 'round') {
+        const doc = media.document || null;
+        const mime = (doc && doc.mime_type) || '';
+        const attrs = ((doc && doc.attributes) || []);
+        const attrNames = attrs.map(a => (a && a._) || '');
+        const fname = ((attrs.find(a => a && a._ === 'documentAttributeFilename') || {}).file_name)
+          || (doc && doc.file_name) || '';
+        const audioAttr = attrs.find(a => a && a._ === 'documentAttributeAudio');
+        const videoAttr = attrs.find(a => a && a._ === 'documentAttributeVideo');
+        if (attrNames.includes('documentAttributeSticker')) mediaType = 'sticker';
+        else if (videoAttr) {
+          const round = Boolean(videoAttr.pFlags && videoAttr.pFlags.round_message);
+          mediaType = round ? 'video_note'
+            : (/\.gif$/i.test(fname) || mime === 'image/gif' ? 'gif' : 'video');
+        }
+        else if (audioAttr) mediaType = (audioAttr.pFlags && audioAttr.pFlags.voice) ? 'voice' : 'audio';
+        else if (/^image\//.test(mime)) mediaType = 'photo';
+        else mediaType = 'document';
+      }
+      else if (raw.indexOf('webpage') !== -1) mediaType = null;
+      else mediaType = 'other';
+    }
+    // Replies can be stored either as the raw TL header (``reply_to`` +
+    // ``reply_to_mid``) or as the UI-side ``replyTo`` alias; support both.
+    const replyHeader = msg.replyTo || msg.reply_to || null;
+    let replyToMsgId = null;
+    if (replyHeader) {
+      replyToMsgId = replyHeader.replyToMsgId ?? replyHeader.replyToMid
+        ?? replyHeader.reply_to_msg_id ?? replyHeader.reply_to_mid ?? null;
+    }
+    if ((replyToMsgId === null || replyToMsgId === undefined) && msg.reply_to_mid !== null && msg.reply_to_mid !== undefined) {
+      replyToMsgId = msg.reply_to_mid;
+    }
+    if ((replyToMsgId === null || replyToMsgId === undefined) && msg.replyToMsgId !== null && msg.replyToMsgId !== undefined) {
+      replyToMsgId = msg.replyToMsgId;
+    }
+    return {
+      mid: String(msg.mid),
+      id: Number.isFinite(Number(msg.id)) ? Number(msg.id) : null,
+      peer_id: msg.peerId !== null && msg.peerId !== undefined ? String(msg.peerId) : null,
+      date: msg.date ? Number(msg.date) : null,
+      from_id: msg.fromId !== null && msg.fromId !== undefined ? String(msg.fromId) : null,
+      outgoing: Boolean((msg.pFlags && (msg.pFlags.out || msg.pFlags.outgoing || msg.pFlags.is_outgoing))),
+      text: typeof msg.message === 'string' ? msg.message : '',
+      media: mediaType,
+      reply_to_msg_id: replyToMsgId,
+      action: bridge.shapeAction(msg.action),
+    };
+  };
+
+  bridge.getUser = async (uid) => {
+    const key = String(uid);
+    if (bridge.users.has(key)) return bridge.users.get(key);
+    let user = null;
+    try {
+      const m = mgr();
+      const u = await m.appUsersManager.getUser(Number(uid));
+      if (u) {
+        user = {
+          id: key,
+          first_name: u.first_name || null,
+          last_name: u.last_name || null,
+          username: u.username || null,
+          is_bot: Boolean(u.pFlags && u.pFlags.bot),
+        };
+      }
+    } catch (e) {}
+    if (user) bridge.users.set(key, user);
+    return user;
+  };
+
+  bridge.getChat = async (peerId) => {
+    const key = String(peerId);
+    const cached = bridge.chats.get(key);
+    if (cached && Date.now() - cached.at < 30000) return cached.data;
+    const m = mgr();
+    let data = null;
+    if (peerId < 0) {
+      try {
+        const chat = await m.appChatsManager.getChat(-peerId);
+        if (chat) {
+          let count = chat.participants_count ?? null;
+          try {
+            const full = await m.appProfileManager.getChatFull(-peerId);
+            if (full && full.participants_count !== null && full.participants_count !== undefined) {
+              count = full.participants_count;
+            }
+          } catch (e) {}
+          const broadcast = Boolean(chat.pFlags && chat.pFlags.broadcast);
+          data = {
+            peer_id: key,
+            title: chat.title || null,
+            username: chat.username || null,
+            type: (broadcast || chat._ === 'channel' || chat._ === 'channelForbidden') ? 'channel' : 'group',
+            is_broadcast: broadcast,
+            member_count: count !== null && count !== undefined ? Number(count) : null,
+            role: (chat.pFlags && chat.pFlags.creator) ? 'creator'
+              : (chat.admin_rights ? 'admin'
+                : ((chat.pFlags && (chat.pFlags.left || chat.pFlags.kicked)) ? 'left' : 'member')),
+          };
+        }
+      } catch (e) {}
+    }
+    bridge.chats.set(key, { at: Date.now(), data });
+    return data;
+  };
+
+  bridge.getAdmins = async (peerId) => {
+    const m = mgr();
+    const chatId = -peerId;
+    const ids = new Set();
+    const roles = {};
+    const consider = (p) => {
+      if (!p || typeof p !== 'object') return;
+      const t = String(p._ || '');
+      const uid = p.user_id ?? (p.peer && p.peer.user_id) ?? p.userId ?? null;
+      const pf = p.pFlags || {};
+      const isCreator = /Creator$/.test(t) || Boolean(pf.creator) || Boolean(p.is_creator);
+      const isAdmin = /Admin$/.test(t) || Boolean(pf.admin) || Boolean(p.admin_rights)
+        || Boolean(p.is_admin) || p.flags === 1 || p.flags === 2;
+      if (uid !== null && uid !== undefined && (isCreator || isAdmin)) {
+        ids.add(String(uid));
+        roles[String(uid)] = isCreator ? 'creator' : 'admin';
+      }
+    };
+    const tryGet = async (filter, limit) => {
+      try {
+        const res = await m.appProfileManager.getParticipants({ id: chatId, filter, limit });
+        const list = (res && res.participants) || [];
+        list.forEach(consider);
+        return list;
+      } catch (e) { return []; }
+    };
+    await tryGet({ _: 'channelParticipantsAdmins' }, 200);
+    try {
+      const full = await m.appProfileManager.getChatFull(chatId);
+      const pp = (full && full.participants && full.participants.participants) || [];
+      pp.forEach(consider);
+    } catch (e) {}
+    try {
+      const chat = await m.appChatsManager.getChat(chatId);
+      if (chat) {
+        if ((chat.pFlags && chat.pFlags.creator) || chat.admin_rights) {
+          try {
+            const self = await m.appUsersManager.getSelf();
+            if (self && self.id) {
+              ids.add(String(self.id));
+              roles[String(self.id)] = (chat.pFlags && chat.pFlags.creator) ? 'creator' : 'admin';
+            }
+          } catch (e) {}
+        }
+        const cp = (chat.participants && chat.participants.participants) || [];
+        cp.forEach(consider);
+      }
+    } catch (e) {}
+    if (!ids.size) {
+      const recent = await tryGet({ _: 'channelParticipantsRecent' }, 100);
+      if (recent.length) recent.forEach(consider);
+    }
+    return { ids: Array.from(ids), roles };
+  };
+
+  bridge.getMsg = async (peerId, rawMid) => {
+    if (rawMid === null || rawMid === undefined || rawMid === '') return null;
+    const m = mgr();
+    const attempts = [];
+    const num = Number(rawMid);
+    if (Number.isFinite(num)) attempts.push(num);
+    if (!attempts.length || String(attempts[0]) !== String(rawMid)) attempts.push(String(rawMid));
+    for (const value of attempts) {
+      try {
+        const msg = await Promise.race([
+          m.appMessagesManager.getMessageByPeer(peerId, value),
+          new Promise(resolve => setTimeout(() => resolve(null), 4000)),
+        ]);
+        if (msg && msg._ !== 'messageEmpty') return msg;
+      } catch (e) {}
+    }
+    return null;
+  };
+
+  bridge.isTransientError = (e) => {
+    const t = String((e && (e.type || e.message)) || e || '').toUpperCase();
+    return t.indexOf('NETWORK_BAD_REQUEST') !== -1
+      || t.indexOf('NETWORK_BAD_RESPONSE') !== -1
+      || t.indexOf('NETWORK') !== -1
+      || t.indexOf('TIMEOUT') !== -1
+      || t.indexOf('INTERNAL_SERVER_ERROR') !== -1
+      || t.indexOf('INTERNAL') !== -1
+      || t.indexOf('DISCONNECT') !== -1
+      || t.indexOf('CONNECTION') !== -1
+      || t.indexOf('FETCH') !== -1;
+  };
+
+  bridge.isOutgoing = (msg) => Boolean(
+    msg && msg.pFlags && (msg.pFlags.out || msg.pFlags.outgoing || msg.pFlags.is_outgoing)
+  );
+
+  bridge.historyMids = async (peerId, limit, offsetId) => {
+    const m = mgr();
+    const opts = { peerId, limit: limit || 15 };
+    if (offsetId !== null && offsetId !== undefined) opts.offsetId = offsetId;
+    const res = await m.appMessagesManager.getHistory(opts);
+    return ((res && res.history) || []).map(String);
+  };
+
+  bridge.waitNewOutgoing = async (peerId, before, timeoutMs) => {
+    const known = new Set((before || []).map(String));
+    const floor = Math.max(0, ...(before || []).map(v => Number(v)).filter(Number.isFinite));
+    const deadline = Date.now() + (timeoutMs || 15000);
+    let pendingMid = null;
+    while (Date.now() < deadline) {
+      await new Promise(r => setTimeout(r, 350));
+      let hist = [];
+      try { hist = await bridge.historyMids(peerId, Math.max(15, (before || []).length + 5)); } catch (e) { continue; }
+      for (const raw of hist) {
+        if (known.has(String(raw))) continue;
+        const n = Number(raw);
+        if (Number.isFinite(n) && floor && n <= floor) continue;
+        if (!pendingMid) pendingMid = String(raw);
+        const msg = await bridge.getMsg(peerId, raw);
+        if (msg && bridge.isOutgoing(msg)) {
+          return {
+            mid: String(msg.mid !== undefined ? msg.mid : raw),
+            id: Number.isFinite(Number(msg.id)) ? Number(msg.id) : null,
+            text: typeof msg.message === 'string' ? msg.message : '',
+            unverified: false,
+          };
+        }
+      }
+      if (pendingMid) {
+        // Resolved outgoing messages are preferred; a brand new mid that is
+        // not cached yet is still better than waiting the whole timeout.
+        let msg = null;
+        try { msg = await bridge.getMsg(peerId, pendingMid); } catch (e) {}
+        if (msg && bridge.isOutgoing(msg)) {
+          return {
+            mid: String(msg.mid !== undefined ? msg.mid : pendingMid),
+            id: Number.isFinite(Number(msg.id)) ? Number(msg.id) : null,
+            text: typeof msg.message === 'string' ? msg.message : '',
+            unverified: false,
+          };
+        }
+      }
+    }
+    if (pendingMid) return { mid: pendingMid, id: null, text: '', unverified: true };
+    return null;
+  };
+
+  bridge.sendText = async (arg) => {
+    const m = mgr();
+    const peerId = Number(arg.peerId);
+    const text = String(arg.text === null || arg.text === undefined ? '' : arg.text);
+    if (!Number.isFinite(peerId) || peerId >= 0) return { ok: false, error: 'شناسه گفتگو نامعتبر است.' };
+    if (!text.trim()) return { ok: false, error: 'متن پیام خالی است.' };
+    let before = [];
+    try { before = await bridge.historyMids(peerId, 15); } catch (e) {}
+    const opts = { peerId, text };
+    if (arg.replyToMid !== null && arg.replyToMid !== undefined && arg.replyToMid !== '') {
+      const rid = Number(arg.replyToMid);
+      if (Number.isFinite(rid)) opts.replyToMsgId = rid;
+    }
+    // Eitaa Web occasionally returns transient network errors / times out on a
+    // flaky connection.  Retry those a couple of times before giving up.
+    const attempts = 3;
+    let lastError = 'ارسال پیام ناموفق بود';
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0) await new Promise(r => setTimeout(r, 800 * attempt));
+      try {
+        await Promise.race([
+          m.appMessagesManager.sendText(opts),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT sendText')), 25000)),
+        ]);
+      } catch (e) {
+        lastError = String((e && (e.type || e.message)) || e);
+        if (!bridge.isTransientError(e) || attempt === attempts - 1) {
+          return { ok: false, error: lastError };
+        }
+        continue;
+      }
+      let found = null;
+      try { found = await bridge.waitNewOutgoing(peerId, before, arg.timeoutMs || 15000); } catch (e) {}
+      return {
+        ok: true,
+        mid: found ? found.mid : null,
+        id: found ? found.id : null,
+        unverified: Boolean(found && found.unverified),
+        warning: found ? null : 'پیام ارسال شد ولی شناسه پیام تازه پیدا نشد.',
+        replyToMid: opts.replyToMsgId ?? null,
+      };
+    }
+    return { ok: false, error: lastError };
+  };
+
+  bridge.deleteMessages = async (peerId, mids, revoke) => {
+    const m = mgr();
+    const list = (mids || []).map(Number).filter(Number.isFinite);
+    if (!list.length) return { ok: true, deleted: [] };
+    const attempts = 3;
+    let lastError = 'حذف پیام ناموفق بود';
+    for (let attempt = 0; attempt < attempts; attempt++) {
+      if (attempt > 0) await new Promise(r => setTimeout(r, 800 * attempt));
+      try {
+        await Promise.race([
+          m.appMessagesManager.deleteMessages(Number(peerId), list, revoke !== false),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT deleteMessages')), 15000)),
+        ]);
+        return { ok: true, deleted: list.map(String), attempts: attempt + 1 };
+      } catch (e) {
+        lastError = String((e && (e.type || e.message)) || e);
+        if (!bridge.isTransientError(e) || attempt === attempts - 1) break;
+      }
+    }
+    return { ok: false, error: lastError };
+  };
+
+  bridge.heartbeat = async (peerId) => {
+    const sent = await bridge.sendText({ peerId, text: '.', timeoutMs: 12000 });
+    if (!sent || !sent.ok) return { ok: false, error: (sent && sent.error) || 'ارسال نقطه ناموفق بود' };
+    if (!sent.mid) return { ok: false, error: sent.warning || 'شناسه نقطه پیدا نشد', sent_mid: null };
+    await new Promise(r => setTimeout(r, 250));
+    const removed = await bridge.deleteMessages(peerId, [sent.mid], true);
+    if (!removed.ok) {
+      return {
+        ok: false,
+        error: 'حذف نقطه ناموفق: ' + (removed.error || ''),
+        sent_mid: sent.mid,
+        needs_delete: true,
+      };
+    }
+    return { ok: true, mid: sent.mid, id: sent.id, deleted: true };
+  };
+
+  bridge.resolveUser = async (peerId, ref) => {
+    const m = mgr();
+    const raw = String(ref === null || ref === undefined ? '' : ref).trim();
+    if (!raw) return null;
+    if (/^\d+$/.test(raw)) {
+      const uid = Number(raw);
+      let u = null;
+      try { u = await m.appUsersManager.getUser(uid); } catch (e) {}
+      return {
+        id: uid,
+        name: u ? ([u.first_name, u.last_name].filter(Boolean).join(' ') || null) : null,
+        username: (u && u.username) || null,
+      };
+    }
+    const wantsUsername = raw.startsWith('@');
+    const query = wantsUsername ? raw.slice(1) : raw;
+    if (wantsUsername) {
+      try {
+        const u = await Promise.race([
+          m.appUsersManager.resolveUsername(query),
+          new Promise(resolve => setTimeout(() => resolve(null), 8000)),
+        ]);
+        if (u) {
+          const uid = Number(u.id !== undefined ? u.id : (u.user_id !== undefined ? u.user_id : u.userId));
+          if (Number.isFinite(uid)) {
+            return {
+              id: uid,
+              name: [u.first_name, u.last_name].filter(Boolean).join(' ') || null,
+              username: u.username || query,
+            };
+          }
+        }
+      } catch (e) {}
+    }
+    const chatId = Math.abs(Number(peerId));
+    const candidates = [];
+    const collect = async (filter, limit) => {
+      try {
+        const res = await Promise.race([
+          m.appProfileManager.getParticipants({ id: chatId, filter, limit }),
+          new Promise(resolve => setTimeout(() => resolve(null), 8000)),
+        ]);
+        for (const p of ((res && res.participants) || [])) candidates.push(p);
+      } catch (e) {}
+    };
+    await collect({ _: 'channelParticipantsSearch', q: query }, 30);
+    if (!candidates.length) await collect({ _: 'channelParticipantsRecent' }, 200);
+    const wanted = query.toLowerCase();
+    for (const p of candidates) {
+      const uid = Number(p.user_id !== undefined ? p.user_id : (p.peer && p.peer.user_id !== undefined ? p.peer.user_id : p.userId));
+      if (!Number.isFinite(uid)) continue;
+      let u = null;
+      try { u = await m.appUsersManager.getUser(uid); } catch (e) {}
+      const uname = String((u && u.username) || '').toLowerCase();
+      const full = [u && u.first_name, u && u.last_name].filter(Boolean).join(' ').toLowerCase();
+      if (wantsUsername && uname === wanted) return { id: uid, name: full || null, username: uname };
+      if (!wantsUsername && (full === wanted || String((u && u.first_name) || '').toLowerCase() === wanted)) {
+        return { id: uid, name: full || null, username: uname || null };
+      }
+    }
+    return null;
+  };
+
+  // Eitaa Web uses signed peer ids (negative for groups/channels) but its
+  // chat managers are keyed by the positive chat id, so every lookup below
+  // must take the absolute value of the peer id.
+  bridge.ensureChat = async (peerId) => {
+    const m = mgr();
+    const chatId = Math.abs(Number(peerId));
+    if (!Number.isFinite(chatId)) return null;
+    let chat = null;
+    try { chat = await m.appChatsManager.getChat(chatId); } catch (e) {}
+    if (!chat) {
+      // A cold cache (e.g. after a web update) can be warmed via getChatFull.
+      try {
+        await Promise.race([
+          m.appProfileManager.getChatFull(chatId),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT getChatFull')), 10000)),
+        ]);
+      } catch (e) {}
+      try { chat = await m.appChatsManager.getChat(chatId); } catch (e) {}
+    }
+    return chat || null;
+  };
+
+  bridge.getRights = async (peerId) => {
+    const chat = await bridge.ensureChat(peerId);
+    const rights = (chat && chat.default_banned_rights) || {};
+    return {
+      pFlags: Object.assign({}, rights.pFlags || {}),
+      until_date: rights.until_date || 0,
+      title: (chat && chat.title) || null,
+      admin_rights: (chat && chat.admin_rights && chat.admin_rights.pFlags) || null,
+      creator: Boolean(chat && chat.pFlags && chat.pFlags.creator),
+      broadcast: Boolean(chat && chat.pFlags && chat.pFlags.broadcast),
+      megagroup: Boolean(chat && chat.pFlags && chat.pFlags.megagroup),
+    };
+  };
+
+  bridge.syncLocks = async (peerId, flags) => {
+    const m = mgr();
+    const chatId = Math.abs(Number(peerId));
+    const chat = await bridge.ensureChat(peerId);
+    if (!chat) return { ok: false, error: 'گفتگو در حافظه ایتا وب پیدا نشد؛ چند لحظه بعد دوباره تلاش کنید.' };
+    const clean = {};
+    for (const key of Object.keys(flags || {})) if (flags[key]) clean[key] = true;
+    try {
+      await Promise.race([
+        m.appChatsManager.editChatDefaultBannedRights(chatId, {
+          _: 'chatBannedRights', until_date: 0, pFlags: clean,
+        }),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT editChatDefaultBannedRights')), 15000)),
+      ]);
+    } catch (e) {
+      return { ok: false, error: String((e && (e.type || e.message)) || e) };
+    }
+    await new Promise(r => setTimeout(r, 400));
+    return { ok: true, pFlags: clean };
+  };
+
+  bridge.executeAction = async (peerId, action) => {
+    const m = mgr();
+    const pid = Number(peerId);
+    const chatId = Math.abs(pid);
+    const a = action || {};
+    const name = String(a.action || '');
+    const fail = (msg) => ({ ok: false, action: name, error: String(msg) });
+    const errText = (e) => String((e && (e.type || e.message)) || e);
+    const run = (promise, ms, label) => Promise.race([
+      Promise.resolve(promise),
+      new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT ' + label)), ms || 15000)),
+    ]);
+    const needUser = async () => {
+      const ref = a.user_id !== null && a.user_id !== undefined && String(a.user_id).trim()
+        ? a.user_id
+        : (a.user_ref || a.target_user || '');
+      const user = await bridge.resolveUser(pid, ref);
+      if (!user || !Number.isFinite(Number(user.id))) throw new Error('کاربر «' + String(ref || '؟') + '» در گروه پیدا نشد.');
+      return user;
+    };
+    const rightsEmpty = () => ({ _: 'chatBannedRights', until_date: 0, pFlags: {} });
+    try {
+      if (name === 'send_message') {
+        const sent = await bridge.sendText({ peerId: pid, text: a.text, replyToMid: a.reply_to_mid });
+        return sent;
+      }
+      if (name === 'delete_message') {
+        const mids = Array.isArray(a.message_ids) ? a.message_ids : (a.message_id !== undefined && a.message_id !== null ? [a.message_id] : []);
+        return await bridge.deleteMessages(pid, mids, true);
+      }
+      if (name !== 'send_message') await bridge.ensureChat(pid);
+      if (name === 'ban_user') {
+        const user = await needUser();
+        const until = Number(a.until_date || 0) || 0;
+        await run(m.appChatsManager.editBanned(chatId, user.id, {
+          _: 'chatBannedRights', until_date: until, pFlags: { view_messages: true },
+        }), 15000, 'editBanned ban');
+        return { ok: true, action: name, user_id: String(user.id) };
+      }
+      if (name === 'unban_user') {
+        const user = await needUser();
+        await run(m.appChatsManager.editBanned(chatId, user.id, rightsEmpty()), 15000, 'editBanned unban');
+        return { ok: true, action: name, user_id: String(user.id) };
+      }
+      if (name === 'mute_user') {
+        const user = await needUser();
+        const until = Number(a.until_date || 0) || (Math.floor(Date.now() / 1000) + Math.max(1, Number(a.minutes || 60)) * 60);
+        await run(m.appChatsManager.editBanned(chatId, user.id, {
+          _: 'chatBannedRights', until_date: until,
+          pFlags: {
+            send_messages: true, send_media: true, send_stickers: true, send_gifs: true,
+            send_games: true, send_inline: true, send_polls: true, send_forwarded_messages: true,
+          },
+        }), 15000, 'editBanned mute');
+        return { ok: true, action: name, user_id: String(user.id), until_date: until };
+      }
+      if (name === 'unmute_user') {
+        const user = await needUser();
+        await run(m.appChatsManager.editBanned(chatId, user.id, rightsEmpty()), 15000, 'editBanned unmute');
+        return { ok: true, action: name, user_id: String(user.id) };
+      }
+      if (name === 'kick_user') {
+        const user = await needUser();
+        await run(m.appChatsManager.editBanned(chatId, user.id, {
+          _: 'chatBannedRights', until_date: 0, pFlags: { view_messages: true },
+        }), 15000, 'kick step1');
+        await new Promise(r => setTimeout(r, 200));
+        await run(m.appChatsManager.editBanned(chatId, user.id, rightsEmpty()), 15000, 'kick step2');
+        return { ok: true, action: name, user_id: String(user.id) };
+      }
+      if (name === 'pin_message' || name === 'unpin_message') {
+        const mid = Number(a.message_id);
+        if (!Number.isFinite(mid)) return fail('شناسه پیام برای پین مشخص نیست.');
+        const can = await m.appPeersManager.canPinMessage(pid);
+        if (!can) return fail('حساب پل اجازه پین کردن در این گروه را ندارد.');
+        await run(m.appMessagesManager.updatePinnedMessage(pid, mid, name === 'unpin_message', true, false), 15000, name);
+        return { ok: true, action: name, message_id: mid };
+      }
+      if (name === 'sync_locks') {
+        return await bridge.syncLocks(pid, a.flags || {});
+      }
+      if (name === 'set_admin' || name === 'remove_admin') {
+        const user = await needUser();
+        const pFlags = name === 'remove_admin' ? {} : Object.assign({
+          change_info: true, delete_messages: true, ban_users: true,
+          invite_users: true, pin_messages: true, manage_call: true,
+        }, a.rights || {});
+        await run(m.appChatsManager.editAdmin(chatId, user.id, {
+          _: 'chatAdminRights', pFlags,
+        }, a.rank || ''), 15000, name);
+        return { ok: true, action: name, user_id: String(user.id) };
+      }
+      if (name === 'purge_messages') {
+        const amount = Math.max(1, Math.min(100, Number(a.amount || 0)));
+        const hist = await bridge.historyMids(pid, Math.min(100, amount + 15));
+        let mids = hist.map(Number).filter(Number.isFinite);
+        if (a.up_to_mid !== null && a.up_to_mid !== undefined && Number.isFinite(Number(a.up_to_mid))) {
+          const cap = Number(a.up_to_mid);
+          mids = mids.filter(n => n <= cap);
+        }
+        mids.sort((x, y) => x - y);
+        mids = mids.slice(-amount);
+        return await bridge.deleteMessages(pid, mids, true);
+      }
+      if (name === 'purge_spam') {
+        const hist = await bridge.historyMids(pid, 60);
+        const cap = Number(a.up_to_mid);
+        const candidates = [];
+        const textCounts = new Map();
+        const spamMids = [];
+        for (const raw of hist) {
+          const n = Number(raw);
+          if (!Number.isFinite(n)) continue;
+          if (Number.isFinite(cap) && cap > 0 && n > cap) continue;
+          const msg = await bridge.getMsg(pid, n);
+          if (!msg || bridge.isOutgoing(msg) || msg._ === 'messageService' || msg.action) continue;
+          const txt = String(msg.message || '');
+          const norm = txt.replace(/\s+/g, ' ').trim().toLowerCase();
+          if (norm) {
+            const cnt = (textCounts.get(norm) || 0) + 1;
+            textCounts.set(norm, cnt);
+            if (cnt >= 3) spamMids.push(n);
+          }
+          const fwd = Boolean((msg.pFlags && (msg.pFlags.forwarded || msg.pFlags.is_forwarded)) || msg.fwdFrom || msg.fwd_from);
+          const link = /(https?:\/\/|t\.me\/|eitaa\.com\/|joinchat|@[A-Za-z0-9_]{4,})/i.test(txt);
+          if (fwd || link) spamMids.push(n);
+        }
+        const unique = Array.from(new Set(spamMids)).slice(0, 50);
+        if (!unique.length) return { ok: true, action: name, deleted: [], note: 'پیام اسپمی پیدا نشد.' };
+        return await bridge.deleteMessages(pid, unique, true);
+      }
+      if (name === 'get_invite_link') {
+        let link = null;
+        try {
+          link = await run(m.appProfileManager.getChatInviteLink(pid, true), 12000, 'inviteLink');
+        } catch (e) {}
+        if (!link) {
+          try {
+            const full = await m.appProfileManager.getChatFull(chatId);
+            const inv = full && full.exported_invite;
+            if (inv && inv.link) link = inv.link;
+          } catch (e) {}
+        }
+        return link ? { ok: true, action: name, link: String(link) } : fail('لینک دعوت از ایتا دریافت نشد.');
+      }
+      if (name === 'leave_chat') {
+        await run(m.appChatsManager.leave(chatId), 15000, 'leave');
+        return { ok: true, action: name };
+      }
+      if (name === 'edit_title') {
+        await run(m.appChatsManager.editTitle(chatId, String(a.title || '')), 15000, 'editTitle');
+        return { ok: true, action: name };
+      }
+      if (name === 'edit_about') {
+        await run(m.appChatsManager.editAbout(chatId, String(a.about || '')), 15000, 'editAbout');
+        return { ok: true, action: name };
+      }
+      return fail('اقدام ناشناخته: ' + name);
+    } catch (e) {
+      return fail(errText(e));
+    }
+  };
+
+  bridge.listDialogs = async (limit) => {
+    const m = mgr();
+    const res = await m.dialogsStorage.getDialogs({ filterId: 0, limit: limit || 150 });
+    const dialogs = (res && res.dialogs) || [];
+    const rows = [];
+    for (const d of dialogs) {
+      const peerId = d.peerId ?? d.peer_id;
+      if (peerId === null || peerId === undefined || peerId >= 0) continue;
+      let title = null, username = null, type = 'group', count = null;
+      try {
+        const chat = await m.appChatsManager.getChat(-peerId);
+        if (chat) {
+          title = chat.title || null;
+          username = chat.username || null;
+          const broadcast = Boolean(chat.pFlags && chat.pFlags.broadcast);
+          type = (broadcast || chat._ === 'channel' || chat._ === 'channelForbidden') ? 'channel' : 'group';
+          count = chat.participants_count ?? null;
+        }
+      } catch (e) {}
+      if (!title) continue;
+      rows.push({
+        peer_id: String(peerId), title, username, type,
+        member_count: count !== null && count !== undefined ? Number(count) : null,
+      });
+    }
+    rows.sort((a, b) => String(a.title || '').localeCompare(String(b.title || ''), 'fa'));
+    return rows;
+  };
+
+  bridge.pollPeer = async (arg) => {
+    const m = mgr();
+    const peerId = arg.peerId;
+    const limit = arg.limit || 30;
+    const opts = { peerId, limit };
+    if (arg.before !== null && arg.before !== undefined) opts.offsetId = arg.before;
+    const history = await m.appMessagesManager.getHistory(opts);
+    const mids = (history && history.history) || [];
+    const byKey = new Map();
+    const shaped = [];
+    for (const rawMid of mids) {
+      const cacheKey = peerId + ':' + String(rawMid);
+      let shape = bridge.cache.get(cacheKey);
+      if (!shape) {
+        let msg = null;
+        try { msg = await bridge.getMsg(peerId, rawMid); } catch (e) {}
+        if (!msg || msg._ === 'messageEmpty' || msg.deleted) continue;
+        shape = bridge.shape(msg);
+        if (bridge.cache.size > 600) {
+          const firstKey = bridge.cache.keys().next().value;
+          bridge.cache.delete(firstKey);
+        }
+        bridge.cache.set(cacheKey, shape);
+      }
+      shaped.push(shape);
+      byKey.set('m:' + String(shape.mid), shape);
+      if (shape.id !== null && shape.id !== undefined) byKey.set('i:' + String(shape.id), shape);
+    }
+    const out = [];
+    for (const shape of shaped) {
+      let reply = null;
+      const rid = shape.reply_to_msg_id;
+      if (rid !== null && rid !== undefined) {
+        // replyToMsgId is normally the quoted message's mid, but some Eitaa
+        // builds put the server id there; try both and also scan the cache
+        // (including messages fetched by earlier polls).
+        let quoted = byKey.get('m:' + String(rid)) || byKey.get('i:' + String(rid)) || null;
+        if (!quoted) {
+          for (const cached of bridge.cache.values()) {
+            if (cached.peer_id !== String(peerId)) continue;
+            if (String(cached.mid) === String(rid) || (cached.id !== null && cached.id !== undefined && String(cached.id) === String(rid))) {
+              quoted = cached;
+              break;
+            }
+          }
+        }
+        if (!quoted) {
+          try {
+            const qm = await bridge.getMsg(peerId, rid);
+            if (qm && qm._ !== 'messageEmpty' && !qm.deleted) quoted = bridge.shape(qm);
+          } catch (e) {}
+        }
+        if (!quoted) {
+          try {
+            const recent = await m.appMessagesManager.getHistory({ peerId, limit: 100 });
+            for (const rm of (recent && recent.history) || []) {
+              try {
+                const qm = await bridge.getMsg(peerId, rm);
+                if (qm && qm._ !== 'messageEmpty' && !qm.deleted && qm.id !== null && qm.id !== undefined && String(qm.id) === String(rid)) {
+                  quoted = bridge.shape(qm);
+                  break;
+                }
+              } catch (e) {}
+            }
+          } catch (e) {}
+        }
+        if (quoted) {
+          reply = {
+            mid: quoted.mid, id: quoted.id, from_id: quoted.from_id,
+            outgoing: quoted.outgoing, text: quoted.text, date: quoted.date,
+          };
+        }
+      }
+      out.push(Object.assign({}, shape, { reply }));
+    }
+    const uids = new Set();
+    for (const s of out) {
+      if (s.from_id) uids.add(s.from_id);
+      if (s.reply && s.reply.from_id) uids.add(s.reply.from_id);
+      if (s.action && Array.isArray(s.action.users)) s.action.users.forEach(u => uids.add(u));
+      if (s.action && s.action.user_id) uids.add(s.action.user_id);
+    }
+    const users = {};
+    for (const uid of uids) {
+      if (!/^\d+$/.test(String(uid))) continue;
+      const u = await bridge.getUser(uid);
+      if (u) users[String(uid)] = u;
+    }
+    return { mids: mids.map(String), messages: out, users };
+  };
+
+  return true;
+}
+"""
+
+JS_LOGIN = "() => window.__herbyBridge.loginState()"
+JS_DIALOGS = "(limit) => window.__herbyBridge.listDialogs(limit)"
+JS_CHAT = "(peerId) => window.__herbyBridge.getChat(peerId)"
+JS_ADMINS = "(peerId) => window.__herbyBridge.getAdmins(peerId)"
+JS_POLL = "(arg) => window.__herbyBridge.pollPeer(arg)"
+JS_SEND = "(arg) => window.__herbyBridge.sendText(arg)"
+JS_HEARTBEAT = "(peerId) => window.__herbyBridge.heartbeat(peerId)"
+JS_DELETE = "(arg) => window.__herbyBridge.deleteMessages(arg.peerId, arg.mids, true)"
+JS_EXEC = "(arg) => window.__herbyBridge.executeAction(arg.peerId, arg.action)"
+JS_RIGHTS = "(peerId) => window.__herbyBridge.getRights(peerId)"
+
+
+# ---------------------------------------------------------------------------
+# Browser helpers
+# ---------------------------------------------------------------------------
+
+
+def find_browser() -> Optional[str]:
+    env = (os.getenv("EITAA_BRIDGE_BROWSER_PATH") or "").strip()
+    candidates: List[str] = [env] if env else []
+    if os.name == "nt":
+        bases = [
+            os.getenv("PROGRAMFILES") or r"C:\Program Files",
+            os.getenv("PROGRAMFILES(X86)") or r"C:\Program Files (x86)",
+            os.getenv("LOCALAPPDATA") or "",
+        ]
+        for base in bases:
+            if not base:
+                continue
+            candidates.append(os.path.join(base, r"Google\Chrome\Application\chrome.exe"))
+            candidates.append(os.path.join(base, r"Microsoft\Edge\Application\msedge.exe"))
+    elif sys.platform == "darwin":
+        candidates += [
+            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+            "/Applications/Microsoft Edge.app/Contents/MacOS/Microsoft Edge",
+            "/Applications/Chromium.app/Contents/MacOS/Chromium",
+        ]
+    else:
+        candidates += [
+            "/usr/bin/google-chrome",
+            "/usr/bin/google-chrome-stable",
+            "/usr/bin/chromium",
+            "/usr/bin/chromium-browser",
+            "/usr/bin/microsoft-edge",
+        ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return candidate
+    return None
+
+
+def _preview(value: Any, limit: int = 160) -> str:
+    return " ".join(str(value or "").split())[:limit]
+
+
+# ---------------------------------------------------------------------------
+# Runner
+# ---------------------------------------------------------------------------
+
+
+class BridgeRunner:
+    def __init__(self, *, login_mode: bool, headed: bool, once: bool = False) -> None:
+        self.login_mode = login_mode
+        self.headed = headed
+        self.once = once
+        self.started_at = _now_iso()
+        self.state: Dict[str, Any] = {
+            "pid": os.getpid(),
+            "mode": "login" if login_mode else ("headed" if headed else "headless"),
+            "headless": not headed,
+            "status": "starting",
+            "message": "⏳ در حال راه‌اندازی پل ایتا وب…",
+            "started_at": self.started_at,
+            "updated_at": self.started_at,
+            "self": None,
+            "dialogs": [],
+            "dialogs_updated_at": None,
+            "heartbeat_interval": round(HEARTBEAT_INTERVAL, 1),
+            "outbox": {"pending": 0, "last_at": None, "last_ok": None},
+            "groups": {},
+            "recent": [],
+            "errors": [],
+        }
+        self.tracker = SentTracker()
+        self.cursors: Dict[str, str] = {}
+        self.group_map: Dict[str, Dict[str, Any]] = {}
+        self.admins: Dict[str, Dict[str, Any]] = {}
+        self.self_id = ""
+        self.page: Any = None
+        self.http: Any = None
+        self._last_dialogs_refresh = 0.0
+        self._last_written_signature: Optional[tuple] = None
+        self._logged_out_streak = 0
+        self._last_heartbeat: Dict[str, float] = {}
+        # Heartbeat dots whose delete failed after retries; retried until gone.
+        self._pending_heartbeat_deletes: Dict[str, List[str]] = {}
+        self._pending_delete_attempt_at: Dict[str, float] = {}
+        # Replies that failed after all transient send retries; retried until
+        # delivered or dropped after too many attempts.
+        self._pending_replies: Dict[str, List[Dict[str, Any]]] = {}
+        self._pending_reply_attempt_at: Dict[str, float] = {}
+
+        api_host = "127.0.0.1"
+        api_port = os.getenv("API_PORT", "8000")
+        self.api_base = (
+            os.getenv("EITAA_BRIDGE_API_BASE") or f"http://{api_host}:{api_port}"
+        ).rstrip("/")
+        self.secret = (
+            os.getenv("EITAA_WEBHOOK_SECRET") or os.getenv("DASHBOARD_SECRET") or ""
+        ).strip()
+
+    # ---- state ---------------------------------------------------------
+
+    def write_state(
+        self,
+        *,
+        force: bool = False,
+        cleared: bool = False,
+        **updates: Any,
+    ) -> None:
+        self.state.update(updates)
+        self.state["pid"] = None if cleared else os.getpid()
+        self.state["updated_at"] = _now_iso()
+        groups_sig = tuple(
+            sorted(
+                (
+                    str(key),
+                    str(value.get("last_mid")),
+                    str(value.get("last_poll_at")),
+                    str(value.get("forwarded")),
+                    str(value.get("last_error")),
+                    str(value.get("last_heartbeat_at")),
+                    str(value.get("heartbeat_ok")),
+                    str(value.get("heartbeat_error")),
+                )
+                for key, value in (self.state.get("groups") or {}).items()
+                if isinstance(value, dict)
+            )
+        )
+        outbox_state = self.state.get("outbox")
+        outbox_sig = (
+            tuple(sorted((str(k), str(v)) for k, v in outbox_state.items()))
+            if isinstance(outbox_state, dict)
+            else str(outbox_state)
+        )
+        signature = (
+            self.state.get("status"),
+            self.state.get("message"),
+            len(self.state.get("dialogs") or []),
+            self.state.get("dialogs_updated_at"),
+            len(self.state.get("recent") or []),
+            self.state.get("recent", [{}])[0].get("at") if self.state.get("recent") else None,
+            len(self.state.get("errors") or []),
+            self.state.get("errors", [{}])[0].get("at") if self.state.get("errors") else None,
+            self.state.get("self", {}).get("id") if isinstance(self.state.get("self"), dict) else None,
+            self.state.get("pid"),
+            self.state.get("heartbeat_interval"),
+            outbox_sig,
+            groups_sig,
+        )
+        if not force and signature == self._last_written_signature:
+            return
+        self._last_written_signature = signature
+        write_bridge_state(self.state)
+
+    def add_recent(self, entry: Dict[str, Any]) -> None:
+        record = {"at": _now_iso(), **entry}
+        recent = self.state.setdefault("recent", [])
+        recent.insert(0, record)
+        del recent[30:]
+
+    def add_error(self, message: str) -> None:
+        text = _preview(message, 400)
+        errors = self.state.setdefault("errors", [])
+        errors.insert(0, {"at": _now_iso(), "message": text})
+        del errors[10:]
+        logger.warning("Bridge error: %s", text)
+
+    def finish(self, status: str, message: str, code: int) -> int:
+        self.write_state(force=True, cleared=True, status=status, message=message)
+        logger.info("Bridge finished: status=%s code=%s message=%s", status, code, message)
+        return code
+
+    # ---- page helpers --------------------------------------------------
+
+    async def js(self, expression: str, arg: Any = None) -> Any:
+        if arg is None:
+            return await self.page.evaluate(expression)
+        return await self.page.evaluate(expression, arg)
+
+    async def ensure_installed(self) -> None:
+        """Re-install in-page helpers if the web app reloaded or navigated."""
+
+        try:
+            installed = await self.page.evaluate(
+                "() => Boolean(window.__herbyBridge && window.__herbyBridge.pollPeer)"
+            )
+            if not installed:
+                await self.page.evaluate(JS_INSTALL)
+                logger.info("In-page bridge helpers (re)installed")
+        except Exception as exc:
+            logger.debug("ensure_installed failed: %s", exc)
+
+    async def login_state(self) -> Dict[str, Any]:
+        for _attempt in range(2):
+            try:
+                result = await self.js(JS_LOGIN)
+                if isinstance(result, dict):
+                    return result
+            except Exception as exc:
+                logger.debug("loginState failed: %s", exc)
+            await self.ensure_installed()
+        return {"signedIn": False, "step": "loading"}
+
+    LOGIN_MESSAGES = {
+        "waiting_for_phone": "📱 در پنجره کروم شماره تلفن خود را وارد کنید و «ادامه» را بزنید.",
+        "waiting_for_code": "🔢 کد تأییدی که به ایتای شما ارسال شد را در پنجره کروم وارد کنید.",
+        "waiting_for_password": "🔑 رمز عبور دومرحله‌ای را در پنجره کروم وارد کنید.",
+        "loading": "⏳ در حال بارگذاری ایتا وب در پنجره کروم…",
+    }
+
+    async def refresh_dialogs(self, *, force: bool = False) -> None:
+        if not force and time.time() - self._last_dialogs_refresh < DIALOGS_REFRESH:
+            return
+        self._last_dialogs_refresh = time.time()
+        await self.ensure_installed()
+        try:
+            rows = await self.js(JS_DIALOGS, 150)
+        except Exception as exc:
+            logger.warning("listDialogs failed: %s", exc)
+            return
+        dialogs = [
+            d
+            for d in (rows or [])
+            if isinstance(d, dict) and d.get("peer_id") and d.get("title")
+        ]
+        self.state["dialogs"] = dialogs
+        self.state["dialogs_updated_at"] = _now_iso()
+        self.write_state(force=True)
+        logger.info("Dialogs refreshed: %d groups/channels", len(dialogs))
+
+    def reload_files(self) -> None:
+        self.group_map = read_bridge_map()
+        self.cursors = read_cursors()
+
+    # ---- outgoing sends / account actions ------------------------------
+
+    @staticmethod
+    def _norm_js_result(res: Any, default_error: str = "پاسخ نامعتبر از صفحه ایتا وب") -> Dict[str, Any]:
+        if isinstance(res, dict):
+            return res
+        return {"ok": False, "error": default_error}
+
+    async def _send_text(
+        self,
+        peer_id: int,
+        text: str,
+        *,
+        reply_to_mid: Optional[int] = None,
+        timeout_ms: int = 15000,
+    ) -> Dict[str, Any]:
+        # Eitaa Web's sendText sends plain text, so remove markdown markers
+        # (``**bold**``, tables) before sending; dashboard rendering keeps them.
+        raw_text = str(text or "")
+        plain = strip_markdown(raw_text)
+        clean_text = plain if plain.strip() else raw_text
+        arg: Dict[str, Any] = {
+            "peerId": int(peer_id),
+            "text": clean_text,
+            "timeoutMs": int(timeout_ms),
+        }
+        if reply_to_mid is not None:
+            arg["replyToMid"] = int(reply_to_mid)
+        try:
+            res = await self.js(JS_SEND, arg)
+        except Exception as exc:
+            return {"ok": False, "error": _preview(exc, 300)}
+        return self._norm_js_result(res)
+
+    async def _run_action(self, peer_id: int, action: Dict[str, Any]) -> Dict[str, Any]:
+        act = dict(action or {})
+        name = str(act.get("action") or "").strip()
+        if not name:
+            return {"ok": False, "error": "نام اقدام مشخص نیست."}
+        try:
+            if name == "sync_locks":
+                profile = str(act.get("profile") or "").strip().lower()
+                baseline: Dict[str, Any] = {}
+                if profile in ("locked", "open") or "flags" not in act:
+                    try:
+                        rights = await self.js(JS_RIGHTS, peer_id)
+                        if isinstance(rights, dict) and isinstance(rights.get("pFlags"), dict):
+                            baseline = rights["pFlags"]
+                    except Exception as exc:
+                        logger.debug("getRights(%s) failed before sync_locks: %s", peer_id, exc)
+                if profile in ("locked", "open"):
+                    try:
+                        from app.bot.services.locks import group_permission_flags
+                    except Exception as exc:  # pragma: no cover - import guard
+                        return {"ok": False, "action": name, "error": f"نقشه مجوزهای گروه بارگذاری نشد: {exc}"}
+                    act["flags"] = group_permission_flags(profile, baseline)
+                elif "flags" not in act:
+                    try:
+                        from app.bot.services.locks import locks_to_rights
+                    except Exception as exc:  # pragma: no cover - import guard
+                        return {"ok": False, "action": name, "error": f"نقشه قفل‌ها بارگذاری نشد: {exc}"}
+                    locks = act.get("locks") if isinstance(act.get("locks"), dict) else {}
+                    act["flags"] = locks_to_rights(locks, baseline)
+            res = await self.js(JS_EXEC, {"peerId": int(peer_id), "action": act})
+        except Exception as exc:
+            return {"ok": False, "action": name, "error": _preview(exc, 300)}
+        out = self._norm_js_result(res)
+        out.setdefault("action", name)
+        if out.get("ok"):
+            logger.info("Action ok peer=%s action=%s", peer_id, name)
+            if name == "edit_title":
+                new_title = str(act.get("title") or "").strip()
+                if new_title:
+                    changed = False
+                    for binding in self.group_map.values():
+                        if isinstance(binding, dict) and str(binding.get("peer_id")) == str(peer_id):
+                            binding["title"] = new_title
+                            changed = True
+                    if changed:
+                        try:
+                            from app.bot.services.eitaa_bridge import _write_bridge_map
+
+                            _write_bridge_map(self.group_map)
+                        except Exception as exc:
+                            logger.debug("write bridge map after edit_title failed: %s", exc)
+                    cache = self.admins.get(str(peer_id))
+                    if isinstance(cache, dict) and isinstance(cache.get("chat"), dict):
+                        cache["chat"]["title"] = new_title
+                    for gid, binding in self.group_map.items():
+                        if isinstance(binding, dict) and str(binding.get("peer_id")) == str(peer_id):
+                            group_state = (self.state.get("groups") or {}).get(str(gid))
+                            if isinstance(group_state, dict):
+                                group_state["chat_title"] = new_title
+                                group_state["title"] = new_title
+        else:
+            logger.warning(
+                "Action failed peer=%s action=%s error=%s",
+                peer_id, name, out.get("error"),
+            )
+        return out
+
+    def _resolve_outbox_target(
+        self, item: Dict[str, Any]
+    ) -> tuple[Optional[str], Optional[Dict[str, Any]], Optional[int]]:
+        group_id = str(item.get("group_id") or "").strip()
+        binding = self.group_map.get(group_id) if group_id else None
+        if binding is None and group_id:
+            # Raw sqlite readers (e.g. run_herby.py) see UUID primary keys
+            # without hyphens; match bridge map keys in canonical form too.
+            compact = group_id.replace("-", "").casefold()
+            for gid, candidate in self.group_map.items():
+                if (
+                    isinstance(candidate, dict)
+                    and str(gid).replace("-", "").casefold() == compact
+                ):
+                    group_id, binding = gid, candidate
+                    break
+        if binding is None:
+            chat_id = str(item.get("chat_id") or "").strip()
+            if chat_id:
+                for gid, candidate in self.group_map.items():
+                    if not isinstance(candidate, dict):
+                        continue
+                    uname = str(candidate.get("username") or "").strip().lstrip("@")
+                    if chat_id in {
+                        str(candidate.get("peer_id") or "").strip(),
+                        uname,
+                        f"@{uname}" if uname else "",
+                    }:
+                        group_id, binding = gid, candidate
+                        break
+        if binding is None:
+            return group_id or None, None, None
+        peer_id = to_int(binding.get("peer_id"))
+        if peer_id is None or peer_id >= 0:
+            return group_id or None, None, None
+        return group_id, binding, peer_id
+
+    async def process_outbox(self) -> None:
+        items = read_outbox_items()
+        if not items:
+            outbox = self.state.get("outbox")
+            if not isinstance(outbox, dict):
+                outbox = {}
+            outbox["pending"] = 0
+            self.state["outbox"] = outbox
+            return
+        last_ok: Optional[bool] = None
+        for item in items:
+            item_id = str(item.get("id") or "")
+            kind = str(item.get("kind") or "send")
+            group_id, _binding, peer_id = self._resolve_outbox_target(item)
+            result: Dict[str, Any] = {
+                "id": item_id,
+                "kind": kind,
+                "group_id": group_id,
+                "ok": False,
+            }
+            if peer_id is None:
+                result["error"] = (
+                    "گروه به هیچ گفتگوی ایتا وب متصل نیست؛ ابتدا در کارت پل گفتگو را وصل کنید."
+                )
+            elif kind == "send":
+                text = str(item.get("text") or "")
+                reply_to = to_int(item.get("reply_to_mid"))
+                res = await self._send_text(peer_id, text, reply_to_mid=reply_to)
+                result.update(res)
+                # The page result carries the message's local ``id``; keep the
+                # outbox item id so results can be looked up by the queued id.
+                local_id = res.get("id")
+                if local_id is not None:
+                    result["message_id"] = local_id
+                result["id"] = item_id
+                result["ok"] = bool(res.get("ok"))
+                if not result["ok"] and not result.get("error"):
+                    result["error"] = "ارسال پیام ناموفق بود."
+            elif kind == "action":
+                action = item.get("action") if isinstance(item.get("action"), dict) else {}
+                res = await self._run_action(peer_id, action)
+                result.update(res)
+                result["id"] = item_id
+                result["ok"] = bool(res.get("ok"))
+                result["action"] = res.get("action") or action.get("action")
+                if not result["ok"] and not result.get("error"):
+                    result["error"] = "اجرای اقدام ناموفق بود."
+            else:
+                result["error"] = f"نوع آیتم صف ناشناخته است: {kind}"
+            result["finished_at"] = _now_iso()
+            write_outbox_result(result)
+            remove_outbox_item(item)
+            last_ok = bool(result["ok"])
+            if result["ok"]:
+                if kind == "send":
+                    summary = f"پیام از صف پل ارسال شد (mid={result.get('mid')})."
+                else:
+                    summary = f"اقدام «{result.get('action') or kind}» از صف پل اجرا شد."
+            else:
+                summary = str(result.get("error") or "خطای نامشخص")
+            self.add_recent(
+                {
+                    "group_id": group_id,
+                    "kind": "outbox" if result["ok"] else "outbox_error",
+                    "note": _preview(summary, 240),
+                    "text": _preview(item.get("text"), 160) if kind == "send" else None,
+                    "intent": f"outbox:{kind}" if kind != "action" else f"outbox:{result.get('action') or 'action'}",
+                    "sent": bool(result["ok"]) if kind == "send" else False,
+                    "reply": _preview(item.get("text"), 200) if kind == "send" else None,
+                    "error": None if result["ok"] else _preview(result.get("error"), 200),
+                }
+            )
+            if not result["ok"]:
+                self.add_error(f"صف پل ({group_id or '؟'}): {result.get('error')}")
+            logger.info(
+                "Outbox processed kind=%s id=%s group=%s ok=%s %s",
+                kind, item_id, group_id, result["ok"], _preview(summary, 140),
+            )
+        self.state["outbox"] = {
+            "pending": 0,
+            "last_at": _now_iso(),
+            "last_ok": last_ok,
+        }
+
+    # ---- heartbeat (force Eitaa Web to refresh the dialog) -------------
+
+    def ensure_group_state(
+        self, group_id: str, binding: Dict[str, Any], peer_id: int
+    ) -> Dict[str, Any]:
+        groups_state = self.state.setdefault("groups", {})
+        gstate = groups_state.setdefault(
+            group_id,
+            {
+                "title": binding.get("title"),
+                "peer_id": str(peer_id),
+                "last_mid": None,
+                "last_poll_at": None,
+                "forwarded": 0,
+                "last_error": None,
+                "admin_count": 0,
+                "chat_title": None,
+                "last_heartbeat_at": None,
+                "heartbeat_ok": None,
+                "heartbeat_error": None,
+            },
+        )
+        for key in ("last_heartbeat_at", "heartbeat_ok", "heartbeat_error"):
+            gstate.setdefault(key, None)
+        return gstate
+
+    def _heartbeat_due(self, group_id: str) -> bool:
+        last = self._last_heartbeat.get(group_id)
+        if last is None:
+            gstate = (self.state.get("groups") or {}).get(group_id) or {}
+            stamp = gstate.get("last_heartbeat_at")
+            if isinstance(stamp, str) and stamp:
+                try:
+                    last = datetime.fromisoformat(stamp).timestamp()
+                except Exception:
+                    last = None
+        if last is None:
+            return True
+        return (time.time() - float(last)) >= HEARTBEAT_INTERVAL
+
+    async def heartbeat_group(
+        self, group_id: str, binding: Dict[str, Any], peer_id: int, gstate: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        self._last_heartbeat[group_id] = time.time()
+        try:
+            res = await self.js(JS_HEARTBEAT, peer_id)
+        except Exception as exc:
+            res = {"ok": False, "error": _preview(exc, 300)}
+        res = self._norm_js_result(res)
+        ok = bool(res.get("ok"))
+        gstate["last_heartbeat_at"] = _now_iso()
+        gstate["heartbeat_ok"] = ok
+        gstate["heartbeat_error"] = None if ok else _preview(res.get("error"), 200)
+        if ok:
+            logger.info(
+                "Heartbeat ok group=%s peer=%s mid=%s deleted=%s",
+                group_id, peer_id, res.get("mid"), res.get("deleted"),
+            )
+        else:
+            logger.warning(
+                "Heartbeat failed group=%s peer=%s: %s",
+                group_id, peer_id, res.get("error"),
+            )
+            sent_mid = str(res.get("sent_mid") or "").strip()
+            if sent_mid:
+                mids = self._pending_heartbeat_deletes.setdefault(group_id, [])
+                if sent_mid not in mids:
+                    mids.append(sent_mid)
+            else:
+                # No dot was left behind; try the heartbeat again soon.
+                self._last_heartbeat[group_id] = (
+                    time.time() - HEARTBEAT_INTERVAL + 15.0
+                )
+            self.add_error(f"ضربان گروه {group_id}: {res.get('error')}")
+        return res
+
+    async def retry_pending_heartbeat_deletes(self) -> None:
+        """Remove any heartbeat dot whose immediate delete failed."""
+
+        if not self._pending_heartbeat_deletes:
+            return
+        now = time.time()
+        for group_id, mids in list(self._pending_heartbeat_deletes.items()):
+            if not mids:
+                self._pending_heartbeat_deletes.pop(group_id, None)
+                continue
+            if now - float(self._pending_delete_attempt_at.get(group_id) or 0) < 5.0:
+                continue
+            binding = self.group_map.get(group_id)
+            peer_id = to_int((binding or {}).get("peer_id"))
+            if peer_id is None or peer_id >= 0:
+                continue
+            self._pending_delete_attempt_at[group_id] = now
+            try:
+                res = await self.js(
+                    JS_DELETE, {"peerId": peer_id, "mids": list(mids)}
+                )
+            except Exception as exc:
+                res = {"ok": False, "error": _preview(exc, 200)}
+            res = self._norm_js_result(res)
+            if res.get("ok"):
+                self._pending_heartbeat_deletes.pop(group_id, None)
+                self._pending_delete_attempt_at.pop(group_id, None)
+                gstate = (self.state.get("groups") or {}).get(group_id)
+                if isinstance(gstate, dict):
+                    gstate["heartbeat_error"] = None
+                logger.info(
+                    "Pending heartbeat dot(s) deleted group=%s mids=%s",
+                    group_id, mids,
+                )
+            else:
+                logger.warning(
+                    "Pending heartbeat dot delete failed group=%s mids=%s: %s",
+                    group_id, mids, res.get("error"),
+                )
+
+    async def retry_pending_replies(self) -> None:
+        """Re-deliver bridge replies whose immediate send failed."""
+
+        if not self._pending_replies:
+            return
+        now = time.time()
+        limit = 5
+        for group_id, items in list(self._pending_replies.items()):
+            if not items:
+                self._pending_replies.pop(group_id, None)
+                continue
+            if now - float(self._pending_reply_attempt_at.get(group_id) or 0) < 8.0:
+                continue
+            self._pending_reply_attempt_at[group_id] = now
+            remaining: List[Dict[str, Any]] = []
+            for item in items[:limit]:
+                res = await self._send_text(
+                    int(item.get("peer_id")),
+                    str(item.get("text") or ""),
+                    reply_to_mid=item.get("reply_to_mid"),
+                )
+                if res.get("ok"):
+                    logger.info(
+                        "Pending reply delivered group=%s reply_to=%s mid=%s source_mid=%s",
+                        group_id,
+                        item.get("reply_to_mid"),
+                        res.get("mid"),
+                        item.get("source_mid"),
+                    )
+                    self.add_recent(
+                        {
+                            "group_id": group_id,
+                            "kind": "reply_retry",
+                            "text": _preview(item.get("text"), 200),
+                            "intent": "reply_retry",
+                            "sent": True,
+                            "reply": _preview(item.get("text"), 200),
+                            "reply_mid": (
+                                str(item.get("reply_to_mid"))
+                                if item.get("reply_to_mid") is not None
+                                else None
+                            ),
+                            "attempts": item.get("attempts"),
+                        }
+                    )
+                else:
+                    item["attempts"] = int(item.get("attempts") or 0) + 1
+                    item["last_error"] = _preview(res.get("error"), 200)
+                    if item["attempts"] <= 12:
+                        remaining.append(item)
+                    else:
+                        logger.warning(
+                            "Pending reply dropped after %s attempts group=%s "
+                            "source_mid=%s: %s",
+                            item["attempts"],
+                            group_id,
+                            item.get("source_mid"),
+                            item.get("last_error"),
+                        )
+                        self.add_error(
+                            f"پاسخ ناموفق گروه {group_id}: {item.get('last_error')}"
+                        )
+            remaining.extend(items[limit:])
+            if remaining:
+                self._pending_replies[group_id] = remaining
+            else:
+                self._pending_replies.pop(group_id, None)
+                self._pending_reply_attempt_at.pop(group_id, None)
+
+    # ---- login phase ---------------------------------------------------
+
+    async def wait_for_signed_in(self, *, allow_wait: bool) -> Optional[Dict[str, Any]]:
+        deadline = time.time() + LOGIN_TIMEOUT
+        started = time.time()
+        last_step: Optional[str] = None
+        while True:
+            state = await self.login_state()
+            if state.get("signedIn"):
+                return state
+            step = str(state.get("step") or "loading")
+
+            if allow_wait:
+                if step != last_step:
+                    logger.info("Login step: %s", step)
+                    last_step = step
+                status = step if step in self.LOGIN_MESSAGES and step != "loading" else "browser_open"
+                message = self.LOGIN_MESSAGES.get(step, self.LOGIN_MESSAGES["loading"])
+                self.write_state(status=status, message=message)
+                if time.time() > deadline:
+                    return None
+            else:
+                elapsed = time.time() - started
+                waiting = step in {"waiting_for_phone", "waiting_for_code", "waiting_for_password"}
+                if (waiting and elapsed >= 6.0) or elapsed >= 18.0:
+                    return {"signedIn": False, "step": step, "timedOut": True}
+                self.write_state(
+                    status="loading",
+                    message="⏳ در حال بررسی نشست ایتا وب…",
+                )
+            await self.page.wait_for_timeout(2000)
+
+    # ---- webhook forwarding -------------------------------------------
+
+    async def post_webhook(
+        self, group_id: str, payload: Dict[str, Any]
+    ) -> tuple[int, Dict[str, Any], Optional[str]]:
+        if not self.secret:
+            return (
+                0,
+                {},
+                "کلید وب‌هوک (EITAA_WEBHOOK_SECRET / DASHBOARD_SECRET) تنظیم نشده است.",
+            )
+        url = f"{self.api_base}/api/v1/webhook/eitaa/{group_id}"
+        try:
+            resp = await self.http.post(
+                url, json=payload, headers={"X-Herby-Secret": self.secret}
+            )
+        except Exception as exc:
+            return 0, {}, f"ارتباط با هربی برقرار نشد: {exc}"
+        try:
+            data = resp.json()
+        except Exception:
+            data = {"ok": False, "raw": resp.text[:300]}
+        if not isinstance(data, dict):
+            data = {"ok": False, "raw": str(data)[:300]}
+        code = int(resp.status_code)
+        if code >= 500:
+            return code, data, f"خطای سرور هربی (HTTP {code}): {_preview(data, 200)}"
+        if code in (401, 403):
+            return code, data, "کلید وب‌هوک نادرست است (X-Herby-Secret)."
+        if code >= 400:
+            detail = (
+                data.get("detail")
+                or data.get("description")
+                or data.get("error")
+                or data.get("raw")
+                or data
+            )
+            if code == 404:
+                return (
+                    code,
+                    data,
+                    "این گروه در هربی پیدا نشد (شاید حذف شده باشد)؛ اتصال گفتگو را قطع یا دوباره وصل کنید.",
+                )
+            return code, data, f"پاسخ وب‌هوک هربی (HTTP {code}): {_preview(detail, 200)}"
+        return code, data, None
+
+    # ---- polling one mapped group -------------------------------------
+
+    async def poll_group(self, group_id: str, binding: Dict[str, Any]) -> None:
+        peer_id = to_int(binding.get("peer_id"))
+        if peer_id is None or peer_id >= 0:
+            return
+        gstate = self.ensure_group_state(group_id, binding, peer_id)
+        gstate["title"] = binding.get("title") or gstate.get("title")
+        gstate["peer_id"] = str(peer_id)
+
+        now = time.time()
+        cache = self.admins.get(str(peer_id))
+        if not cache or now - float(cache.get("at") or 0) > ADMINS_REFRESH:
+            try:
+                chat = await self.js(JS_CHAT, peer_id)
+            except Exception as exc:
+                logger.warning("getChat(%s) failed: %s", peer_id, exc)
+                chat = None
+            admin_ids: set[str] = set()
+            try:
+                admins = await self.js(JS_ADMINS, peer_id)
+                if isinstance(admins, dict):
+                    admin_ids = {str(x) for x in (admins.get("ids") or [])}
+            except Exception as exc:
+                logger.warning("getAdmins(%s) failed: %s", peer_id, exc)
+            cache = {
+                "at": now,
+                "chat": chat if isinstance(chat, dict) else {},
+                "admin_ids": admin_ids,
+            }
+            self.admins[str(peer_id)] = cache
+            logger.info(
+                "Group %s (peer %s): chat=%s admins=%d",
+                group_id,
+                peer_id,
+                (cache["chat"] or {}).get("title"),
+                len(admin_ids),
+            )
+        chat = cache.get("chat") or {}
+        admin_ids = cache.get("admin_ids") or set()
+        gstate["chat_title"] = chat.get("title") or gstate.get("chat_title")
+        gstate["admin_count"] = len(admin_ids)
+        gstate["last_poll_at"] = _now_iso()
+
+        cursor_key = f"{group_id}:{peer_id}"
+        cursor = to_int(self.cursors.get(cursor_key))
+
+        # Fetch history pages from newest until we reach the cursor.
+        all_msgs: List[Dict[str, Any]] = []
+        seen_mids: set[int] = set()
+        all_users: Dict[str, Dict[str, Any]] = {}
+        newest_mid: Optional[int] = None
+        offset: Optional[int] = None
+        for page_no in range(MAX_PAGES):
+            try:
+                res = await self.js(
+                    JS_POLL,
+                    {"peerId": peer_id, "limit": HISTORY_LIMIT, "before": offset},
+                )
+            except Exception as exc:
+                raise RuntimeError(f"pollPeer ناموفق بود: {exc}") from exc
+            if not isinstance(res, dict):
+                break
+            mids = res.get("mids") or []
+            msgs = [m for m in (res.get("messages") or []) if isinstance(m, dict)]
+            users = res.get("users") or {}
+            if isinstance(users, dict):
+                all_users.update(users)
+            if page_no == 0 and mids:
+                newest_mid = to_int(mids[0])
+            unseen: List[Dict[str, Any]] = []
+            for msg in msgs:
+                m_mid = to_int(msg.get("mid"))
+                if m_mid is not None and m_mid in seen_mids:
+                    continue
+                if m_mid is not None:
+                    seen_mids.add(m_mid)
+                if cursor is None or (m_mid is not None and m_mid > cursor):
+                    unseen.append(msg)
+            if unseen:
+                all_msgs = unseen + all_msgs
+            else:
+                break
+            if len(mids) < HISTORY_LIMIT:
+                break
+            oldest = to_int(mids[-1])
+            if oldest is None or cursor is None or oldest <= cursor:
+                break
+            # getHistory's offsetId is inclusive, so the page overlaps by one
+            # message; seen_mids removes the duplicate above.
+            offset = oldest
+
+        # First time this dialog is seen: start from the newest message so old
+        # history is not replayed (and Herby does not answer old commands).
+        if cursor is None:
+            if newest_mid is not None:
+                self.cursors[cursor_key] = str(newest_mid)
+                write_cursors(self.cursors)
+                gstate["last_mid"] = str(newest_mid)
+                gstate["last_error"] = None
+                self.add_recent(
+                    {
+                        "group_id": group_id,
+                        "kind": "bound",
+                        "note": (
+                            "اتصال به گفتگو برقرار شد؛ پردازش از جدیدترین پیام‌ها شروع می‌شود: "
+                            f"«{binding.get('title') or chat.get('title') or peer_id}»"
+                        ),
+                    }
+                )
+            else:
+                gstate["last_error"] = "گفتگو در دسترس نیست یا هنوز پیامی ندارد."
+            return
+
+        all_msgs.sort(key=lambda m: to_int(m.get("mid")) or 0)
+
+        for raw in all_msgs:
+            m_mid = str(raw.get("mid") or "").strip()
+            m_mid_int = to_int(m_mid)
+            self.tracker.refresh()
+            decision = convert_web_message(
+                raw,
+                self_id=self.self_id,
+                users=all_users,
+                admin_ids=admin_ids,
+                tracker=self.tracker,
+            )
+
+            if decision.kind == "bot_echo":
+                self.add_recent(
+                    {
+                        "group_id": group_id,
+                        "kind": "bot_echo",
+                        "note": "پیام ارسالی خود هربی نادیده گرفته شد (جلوگیری از حلقه).",
+                        "text": _preview(raw.get("text")),
+                    }
+                )
+                logger.info("Echo skipped: mid=%s %s", m_mid, decision.note)
+            elif decision.kind in {"skip", "service_ignored"}:
+                if "خود حساب پل" in decision.note or "قابل اعلام" in decision.note:
+                    logger.info("Service ignored: mid=%s %s", m_mid, decision.note)
+                else:
+                    logger.debug("Skip mid=%s: %s", m_mid, decision.note)
+            else:
+                failed = False
+                for payload in decision.payloads:
+                    status_code, data, error = await self.post_webhook(
+                        group_id, payload
+                    )
+                    if error:
+                        gstate["last_error"] = _preview(error, 300)
+                        self.add_error(f"گروه {group_id}: {error}")
+                        failed = True
+                        break
+                    intent = data.get("intent")
+                    reply_text = data.get("reply")
+                    detail = data.get("detail") if isinstance(data.get("detail"), dict) else {}
+                    raw_actions = (
+                        data.get("actions") if isinstance(data.get("actions"), list) else []
+                    )
+                    is_message = str(payload.get("event") or "message") == "message"
+                    bridge_mode = bool(payload.get("bridge")) or bool(data.get("bridge"))
+                    sent_ok = bool(data.get("sent_to_group"))
+                    reply_mid: Optional[int] = None
+                    reply_error: Optional[str] = None
+                    action_results: List[Dict[str, Any]] = []
+                    # Execute real account actions before replying so the reply
+                    # can mention a real failure instead of claiming success.
+                    if bridge_mode and raw_actions:
+                        for act in raw_actions:
+                            if not isinstance(act, dict) or not act.get("action"):
+                                continue
+                            ares = await self._run_action(peer_id, act)
+                            action_results.append(
+                                {
+                                    "action": ares.get("action") or act.get("action"),
+                                    "ok": bool(ares.get("ok")),
+                                    "error": (
+                                        _preview(ares.get("error"), 200)
+                                        if not ares.get("ok")
+                                        else None
+                                    ),
+                                }
+                            )
+                        logger.info(
+                            "Actions group=%s results=%s",
+                            group_id,
+                            ", ".join(
+                                f"{a['action']}={'ok' if a['ok'] else 'fail'}"
+                                for a in action_results
+                            ),
+                        )
+                    failed_actions = [a for a in action_results if not a["ok"]]
+                    if (
+                        bridge_mode
+                        and failed_actions
+                        and isinstance(reply_text, str)
+                        and reply_text.strip()
+                    ):
+                        failed_text = "؛ ".join(
+                            f"{a['action']}: {a.get('error') or 'خطا'}"
+                            for a in failed_actions
+                        )
+                        reply_text = (
+                            reply_text.rstrip()
+                            + f"\n⚠️ اجرای واقعی در ایتا ناموفق بود: {failed_text}"
+                        )
+                    if bridge_mode and isinstance(reply_text, str) and reply_text.strip():
+                        if is_message:
+                            # Always reply to the asker's own message (the
+                            # triggering message), never to an older message
+                            # they may have quoted.
+                            reply_mid = m_mid_int
+                        sent_res = await self._send_text(
+                            peer_id, reply_text, reply_to_mid=reply_mid
+                        )
+                        sent_ok = bool(sent_res.get("ok"))
+                        if not sent_ok:
+                            reply_error = str(
+                                sent_res.get("error")
+                                or sent_res.get("warning")
+                                or "ارسال پاسخ ناموفق بود."
+                            )
+                            pending = self._pending_replies.setdefault(group_id, [])
+                            if len(pending) < 20:
+                                pending.append(
+                                    {
+                                        "peer_id": peer_id,
+                                        "text": reply_text,
+                                        "reply_to_mid": reply_mid,
+                                        "source_mid": m_mid,
+                                        "attempts": 1,
+                                        "last_error": _preview(reply_error, 200),
+                                        "created_at": _now_iso(),
+                                    }
+                                )
+                        logger.info(
+                            "Reply group=%s reply_to=%s ok=%s mid=%s err=%s",
+                            group_id, reply_mid, sent_ok, sent_res.get("mid"), reply_error,
+                        )
+                    send_error = reply_error or detail.get("send_error")
+                    if not send_error and action_results and failed_actions:
+                        send_error = "; ".join(
+                            f"{a['action']}: {a.get('error') or 'خطا'}"
+                            for a in failed_actions
+                        )
+                    self.add_recent(
+                        {
+                            "group_id": group_id,
+                            "kind": decision.kind,
+                            "text": _preview(describe_payload(payload), 200),
+                            "intent": intent,
+                            "sent": sent_ok,
+                            "reply": _preview(reply_text, 200),
+                            "reply_mid": str(reply_mid) if reply_mid is not None else None,
+                            "actions": action_results,
+                            "error": _preview(send_error, 200) if send_error else None,
+                            "http": status_code,
+                        }
+                    )
+                    gstate["forwarded"] = int(gstate.get("forwarded") or 0) + 1
+                    logger.info(
+                        "Forwarded group=%s kind=%s intent=%s sent=%s http=%s text=%r",
+                        group_id,
+                        decision.kind,
+                        intent,
+                        sent_ok,
+                        status_code,
+                        _preview(describe_payload(payload), 100),
+                    )
+                    if send_error:
+                        gstate["last_error"] = _preview(send_error, 300)
+                        self.add_error(f"گروه {group_id}: {send_error}")
+                    self.tracker.refresh()
+                if failed:
+                    # Keep the cursor on the failed message so the next poll retries.
+                    break
+
+            if m_mid_int is not None and (cursor is None or m_mid_int > cursor):
+                cursor = m_mid_int
+                self.cursors[cursor_key] = str(cursor)
+                write_cursors(self.cursors)
+                gstate["last_mid"] = str(cursor)
+            gstate["last_error"] = None
+
+    # ---- main loop -----------------------------------------------------
+
+    async def _handle_session_lost(self) -> None:
+        self._logged_out_streak = 0
+        self.admins.clear()
+        self.write_state(
+            force=True,
+            status="logged_out",
+            message="🚪 نشست ایتا وب خارج شد؛ لطفاً در پنجره کروم دوباره وارد شوید.",
+        )
+        logger.warning("Eitaa Web session lost (logged out)")
+
+    async def run(self) -> int:
+        existing = read_bridge_state()
+        other_pid = existing.get("pid")
+        if other_pid and to_int(other_pid) != os.getpid() and pid_alive(other_pid):
+            logger.error("Another bridge instance is already running (pid=%s)", other_pid)
+            return 2
+
+        if not self.secret:
+            logger.warning("Webhook secret is empty; forwarding will fail.")
+
+        try:
+            from playwright.async_api import async_playwright
+        except Exception as exc:
+            return self.finish(
+                "error",
+                "❌ کتابخانه Playwright نصب نیست. با دستور «pip install playwright» نصبش کنید.",
+                2,
+            )
+
+        import httpx
+
+        self.http = httpx.AsyncClient(
+            timeout=httpx.Timeout(HTTP_TIMEOUT, connect=10.0)
+        )
+        profile = bridge_profile_dir()
+        profile.mkdir(parents=True, exist_ok=True)
+        browser_path = find_browser()
+
+        self.write_state(
+            force=True,
+            status="starting",
+            message="⏳ در حال باز کردن مرورگر و ایتا وب…",
+        )
+        logger.info(
+            "Starting bridge: mode=%s headed=%s profile=%s browser=%s",
+            self.state["mode"],
+            self.headed,
+            profile,
+            browser_path or "(playwright chromium)",
+        )
+
+        exit_code = 0
+        pw_cm = async_playwright()
+        pw = await pw_cm.__aenter__()
+        context = None
+        try:
+            launch_kwargs: Dict[str, Any] = {
+                "user_data_dir": str(profile),
+                "headless": not self.headed,
+                "accept_downloads": False,
+                "args": [
+                    "--no-first-run",
+                    "--no-default-browser-check",
+                    "--disable-blink-features=AutomationControlled",
+                    "--lang=fa-IR",
+                ],
+            }
+            if self.headed:
+                launch_kwargs["viewport"] = None
+            else:
+                launch_kwargs["viewport"] = {"width": 1366, "height": 900}
+            if browser_path:
+                launch_kwargs["executable_path"] = browser_path
+            try:
+                context = await pw.chromium.launch_persistent_context(**launch_kwargs)
+            except Exception as exc:
+                logger.exception("Browser launch failed")
+                exit_code = self.finish(
+                    "error",
+                    f"❌ اجرای مرورگر ناموفق بود: {_preview(exc, 200)}",
+                    2,
+                )
+                return exit_code
+
+            page = context.pages[0] if context.pages else await context.new_page()
+            self.page = page
+            try:
+                await page.goto(WEB_URL, wait_until="domcontentloaded", timeout=90000)
+            except Exception as exc:
+                logger.warning("goto(%s) warning: %s", WEB_URL, exc)
+            await page.wait_for_timeout(4000)
+            try:
+                await page.evaluate(JS_INSTALL)
+            except Exception as exc:
+                logger.warning("install helpers warning: %s", exc)
+
+            # ---- login ---------------------------------------------------
+            if self.login_mode:
+                self.write_state(
+                    force=True,
+                    status="browser_open",
+                    message=(
+                        "🌐 پنجره ایتا وب باز شد. لطفاً در همان پنجره با شماره تلفن و کد تأیید "
+                        "وارد شوید؛ پس از ورود، پل خودکار فعال می‌شود."
+                    ),
+                )
+            login_result = await self.wait_for_signed_in(allow_wait=self.login_mode)
+            if login_result is None:
+                return self.finish(
+                    "login_timeout",
+                    "⌛ زمان ورود (۱۵ دقیقه) تمام شد. دوباره روی «باز کردن پنجره ورود ایتا وب» بزنید.",
+                    3,
+                )
+            if not login_result.get("signedIn"):
+                return self.finish(
+                    "not_logged_in",
+                    "🔑 هنوز در ایتا وب وارد نشده‌اید. روی «باز کردن پنجره ورود ایتا وب» بزنید و "
+                    "یک‌بار با شماره تلفن و کد تأیید وارد شوید.",
+                    4,
+                )
+
+            self.self_id = str(login_result.get("userId") or "")
+            self.state["self"] = {
+                "id": self.self_id,
+                "name": login_result.get("name") or "",
+                "username": login_result.get("username"),
+            }
+            logger.info(
+                "Signed in to Eitaa Web as %s (%s)",
+                self.state["self"]["name"],
+                self.self_id,
+            )
+            # Re-evaluate helpers (page may have finished loading after login).
+            try:
+                await page.evaluate(JS_INSTALL)
+            except Exception as exc:
+                logger.warning("re-install helpers warning: %s", exc)
+
+            await self.refresh_dialogs(force=True)
+            if self.once:
+                return self.finish(
+                    "signed_in",
+                    f"✅ ورود موفق با حساب «{self.state['self']['name']}». گفتگوها: {len(self.state.get('dialogs') or [])}",
+                    0,
+                )
+
+            self.write_state(
+                force=True,
+                status="running",
+                message="🟢 پل فعال است؛ پیام‌های گروه‌های متصل را دریافت و از حساب شما پاسخ می‌دهد.",
+            )
+
+            # ---- main polling loop --------------------------------------
+            last_session_check = time.time()
+            while True:
+                now = time.time()
+                try:
+                    if now - last_session_check >= SESSION_CHECK_INTERVAL:
+                        last_session_check = now
+                        st = await self.login_state()
+                        if st.get("signedIn"):
+                            self._logged_out_streak = 0
+                        elif st.get("step") in {
+                            "waiting_for_phone",
+                            "waiting_for_code",
+                            "waiting_for_password",
+                        }:
+                            self._logged_out_streak += 1
+                            if self._logged_out_streak >= 2:
+                                await self._handle_session_lost()
+                                if not self.login_mode:
+                                    return self.finish(
+                                        "logged_out",
+                                        "🚪 نشست ایتا وب خارج شد. روی «باز کردن پنجره ورود ایتا وب» بزنید و دوباره وارد شوید.",
+                                        5,
+                                    )
+                                # Login window is open: wait for the user to sign in again.
+                                relogin = await self.wait_for_signed_in(allow_wait=True)
+                                if relogin is None or not relogin.get("signedIn"):
+                                    return self.finish(
+                                        "login_timeout",
+                                        "⌛ زمان ورود مجدد تمام شد؛ دوباره تلاش کنید.",
+                                        3,
+                                    )
+                                self.self_id = str(relogin.get("userId") or self.self_id)
+                                self.state["self"] = {
+                                    "id": self.self_id,
+                                    "name": relogin.get("name") or "",
+                                    "username": relogin.get("username"),
+                                }
+                                try:
+                                    await page.evaluate(JS_INSTALL)
+                                except Exception:
+                                    pass
+                                self._logged_out_streak = 0
+                                last_session_check = time.time()
+                                self.write_state(
+                                    force=True,
+                                    status="running",
+                                    message="🟢 پل فعال است؛ پیام‌های گروه‌های متصل را دریافت و از حساب شما پاسخ می‌دهد.",
+                                )
+
+                    await self.ensure_installed()
+                    await self.refresh_dialogs()
+                    self.reload_files()
+                    self.tracker.refresh()
+                    try:
+                        await self.process_outbox()
+                    except Exception as exc:
+                        logger.exception("process_outbox failed")
+                        self.add_error(f"صف ارسال پل: {exc}")
+                    try:
+                        await self.retry_pending_heartbeat_deletes()
+                    except Exception as exc:
+                        logger.debug("retry_pending_heartbeat_deletes failed: %s", exc)
+                    try:
+                        await self.retry_pending_replies()
+                    except Exception as exc:
+                        logger.exception("retry_pending_replies failed")
+                        self.add_error(f"تلاش دوباره پاسخ پل: {exc}")
+                    for group_id, binding in list(self.group_map.items()):
+                        try:
+                            peer_id = to_int(binding.get("peer_id"))
+                            if peer_id is not None and peer_id < 0:
+                                gstate = self.ensure_group_state(group_id, binding, peer_id)
+                                if self._heartbeat_due(group_id):
+                                    await self.heartbeat_group(
+                                        group_id, binding, peer_id, gstate
+                                    )
+                            await self.poll_group(group_id, binding)
+                        except Exception as exc:
+                            logger.exception("poll_group(%s) failed", group_id)
+                            gs = self.state.setdefault("groups", {}).setdefault(
+                                group_id, {}
+                            )
+                            gs["last_error"] = _preview(str(exc), 300)
+                            self.add_error(f"گروه {group_id}: {exc}")
+                    self.write_state(
+                        status="running",
+                        message="🟢 پل فعال است؛ پیام‌های گروه‌های متصل را دریافت و از حساب شما پاسخ می‌دهد.",
+                    )
+                except Exception as exc:
+                    text = str(exc)
+                    if page.is_closed() or "closed" in text.lower():
+                        logger.info("Browser page/context closed: %s", text)
+                        return self.finish(
+                            "stopped",
+                            "⏹ پنجره مرورگر بسته شد و پل متوقف شد.",
+                            0,
+                        )
+                    logger.exception("Bridge loop error")
+                    self.add_error(f"خطای حلقه دریافت: {text}")
+                    try:
+                        self.write_state(force=True)
+                    except Exception:
+                        pass
+                await asyncio.sleep(POLL_INTERVAL)
+        except Exception as exc:
+            text = str(exc)
+            if "closed" in text.lower():
+                return self.finish(
+                    "stopped",
+                    "⏹ پنجره مرورگر بسته شد و پل متوقف شد.",
+                    0,
+                )
+            logger.exception("Bridge crashed")
+            return self.finish("error", f"❌ خطای پل: {_preview(text, 250)}", 1)
+        finally:
+            try:
+                if self.http is not None:
+                    await self.http.aclose()
+            except Exception:
+                pass
+            try:
+                if context is not None:
+                    await context.close()
+            except Exception:
+                pass
+            try:
+                await pw_cm.__aexit__(None, None, None)
+            except Exception:
+                pass
+            logger.info("Bridge resources closed (exit_code=%s)", exit_code or 0)
+
+
+def main(argv: Optional[List[str]] = None) -> int:
+    parser = argparse.ArgumentParser(description="Herby Eitaa Web bridge")
+    parser.add_argument(
+        "--login",
+        action="store_true",
+        help="Open a visible Chrome window so the user can sign in to Eitaa Web, then keep running.",
+    )
+    parser.add_argument(
+        "--headed",
+        action="store_true",
+        help="Run the poller with a visible browser window (requires saved session).",
+    )
+    parser.add_argument(
+        "--headless",
+        action="store_true",
+        help="Run the poller without a visible window (default).",
+    )
+    parser.add_argument(
+        "--once",
+        action="store_true",
+        help="Check the session and list dialogs, then exit.",
+    )
+    args = parser.parse_args(argv)
+
+    headed = bool(args.login or args.headed)
+    runner = BridgeRunner(login_mode=bool(args.login), headed=headed, once=bool(args.once))
+    try:
+        return asyncio.run(runner.run())
+    except KeyboardInterrupt:
+        try:
+            runner.write_state(
+                force=True,
+                cleared=True,
+                status="stopped",
+                message="⏹ پل با Ctrl+C متوقف شد.",
+            )
+        except Exception:
+            pass
+        return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

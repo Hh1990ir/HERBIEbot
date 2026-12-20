@@ -1,0 +1,54 @@
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+venv/
+.venv/
+env/
+ENV/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+*~
+
+# OS
+.DS_Store
+Thumbs.db
+
+# Herby
+herby.db
+herby.db-shm
+herby.db-wal
+*.sqlite
+*.sqlite3
+.env
+.env.local
+.env.production
+.pytest_cache/
+test_herby.db
+test_herby.db-shm
+test_herby.db-wal
+
+# Live Eitaa Web bridge data: signed-in browser profile, outbox, cursors,
+# group map and state contain the user's live session and must never be pushed.
+data/
+
+# Docker
+.dockerignore
+
+# Logs
+*.log
+logs/
+
+# Alembic
+alembic/versions/*.py
+!alembic/versions/__init__.py
+!alembic/versions/0001_initial.py
+
+# Uploads / media
+uploads/

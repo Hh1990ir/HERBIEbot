@@ -1,0 +1,32 @@
+{% extends "base.html" %}
+
+{% block title %}ورود به داشبورد هربی{% endblock %}
+
+{% block content %}
+<div class="card" style="max-width: 480px; margin: 60px auto;">
+  <h2>🔐 ورود به داشبورد هربی</h2>
+  <p class="muted">
+    برای ورود، مقدار <code>DASHBOARD_SECRET</code> را از فایل <code>.env</code> وارد کنید.
+  </p>
+
+  {% if error %}
+  <div class="alert show err">{{ error }}</div>
+  {% endif %}
+
+  <form method="post" action="/dashboard/login" style="margin-top: 16px;">
+    <div class="field">
+      <label for="secret">رمز داشبورد</label>
+      <input type="password" id="secret" name="secret" placeholder="رمز داشبورد" required autofocus>
+    </div>
+    <div style="margin-top: 14px;">
+      <button type="submit" class="btn">ورود</button>
+    </div>
+  </form>
+
+  <p class="muted" style="margin-top: 18px;">
+    نکته: می‌توانید مستقیم با آدرس
+    <code>/dashboard?secret=رمز</code>
+    هم وارد شوید.
+  </p>
+</div>
+{% endblock %}

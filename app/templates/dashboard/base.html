@@ -1,0 +1,237 @@
+<!DOCTYPE html>
+<html lang="fa" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{% block title %}هربی{% endblock %}</title>
+<style>
+  * { box-sizing: border-box; }
+  body { font-family: Tahoma, "Segoe UI", sans-serif; margin: 0; background: #f5f7fa; color: #1f2937; direction: rtl; }
+  header { background: linear-gradient(135deg, #0f62fe, #0043ce); color: #fff; padding: 12px 24px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap; }
+  header h1 { margin: 0; font-size: 1.25rem; }
+  nav a { color: #fff; margin-left: 16px; text-decoration: none; font-weight: 600; }
+  nav a:hover { text-decoration: underline; }
+  .container { max-width: 1200px; margin: 24px auto; padding: 0 16px; }
+  .card { background: #fff; border-radius: 10px; padding: 18px; margin-bottom: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+  .card h2, .card h3 { margin-top: 0; }
+  table { width: 100%; border-collapse: collapse; margin-top: 8px; }
+  th, td { text-align: right; padding: 8px 10px; border-bottom: 1px solid #e5e7eb; vertical-align: middle; }
+  th { background: #f3f4f6; font-weight: 700; }
+  .btn { background: #0f62fe; color: #fff; border: none; padding: 8px 14px; border-radius: 6px; cursor: pointer; font-weight: 600; font-family: inherit; text-decoration: none; display: inline-block; }
+  .btn:hover { background: #0d51d1; }
+  .btn:disabled { opacity: .6; cursor: wait; }
+  .btn-outline { background: transparent; border: 1px solid #0f62fe; color: #0f62fe; }
+  .btn-outline:hover { background: #eff6ff; }
+  .btn-danger { background: #dc2626; }
+  .btn-danger:hover { background: #b91c1c; }
+  .btn-sm { padding: 5px 10px; font-size: .85rem; }
+  .badge { display: inline-block; padding: 2px 8px; border-radius: 12px; font-size: 0.85rem; }
+  .badge.on { background: #dcfce7; color: #166534; }
+  .badge.off { background: #fee2e2; color: #991b1b; }
+  .badge.warn { background: #fef3c7; color: #92400e; }
+  .muted { color: #6b7280; font-size: 0.9rem; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; margin-top: 16px; }
+  .stat { background: #fff; border-radius: 8px; padding: 16px; box-shadow: 0 1px 3px rgba(0,0,0,0.08); }
+  .stat .value { font-size: 1.75rem; font-weight: 800; color: #0f62fe; }
+  .stat .label { color: #6b7280; font-size: 0.9rem; }
+  input, select, textarea { padding: 8px 10px; border: 1px solid #d1d5db; border-radius: 6px; width: 100%; max-width: 320px; font-family: inherit; font-size: .95rem; background: #fff; }
+  textarea { max-width: 100%; resize: vertical; line-height: 1.7; }
+  label { font-weight: 600; font-size: .92rem; }
+  label.inline { font-weight: 400; display: inline-flex; align-items: center; gap: 6px; }
+  label.inline input { width: auto; }
+  .row { display: flex; gap: 12px; align-items: flex-end; flex-wrap: wrap; margin-top: 8px; }
+  .field { display: flex; flex-direction: column; gap: 4px; flex: 1; min-width: 200px; }
+  .field input, .field select, .field textarea { max-width: none; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  ul { padding-right: 20px; }
+  code { background: #f3f4f6; padding: 1px 5px; border-radius: 4px; direction: ltr; display: inline-block; }
+  .alert { padding: 10px 12px; border-radius: 8px; margin-top: 10px; display: none; white-space: pre-line; }
+  .alert.show { display: block; }
+  .alert.ok { background: #dcfce7; color: #166534; }
+  .alert.err { background: #fee2e2; color: #991b1b; }
+  .alert.info { background: #e0f2fe; color: #075985; }
+
+  /* Chat */
+  .chat-box { background: #f9fafb; border: 1px solid #e5e7eb; border-radius: 8px; padding: 12px; min-height: 320px; max-height: 520px; overflow-y: auto; display: flex; flex-direction: column; gap: 10px; }
+  .msg { max-width: 88%; padding: 9px 12px; border-radius: 12px; line-height: 1.9; word-break: break-word; position: relative; }
+  .msg.user { background: #dbeafe; color: #1e3a8a; align-self: flex-start; font-weight: 600; }
+  .msg.bot { background: #fff; border: 1px solid #e5e7eb; align-self: flex-end; box-shadow: 0 1px 2px rgba(0,0,0,0.04); }
+  .msg.bot .bubble-content { font-weight: 800; color: #111827; font-size: .96rem; }
+  .msg .bubble-content .para { margin: 2px 0; }
+  .msg .bubble-content .spacer { height: 6px; }
+  .msg .bubble-content strong { font-weight: 900; color: #0b3b8c; }
+  .msg .bubble-content code { direction: ltr; font-weight: 600; }
+  .msg .quoted { background: #eef2ff; border-right: 3px solid #0f62fe; padding: 4px 8px; border-radius: 6px; font-size: .8rem; font-weight: 400; margin-bottom: 5px; color: #374151; white-space: pre-wrap; max-height: 80px; overflow: hidden; }
+  .msg .meta { display: block; font-size: .75rem; color: #6b7280; margin-top: 4px; font-weight: 400; }
+  .table-wrap { overflow-x: auto; margin: 6px 0; }
+  .chat-table { width: 100%; border-collapse: collapse; font-size: .84rem; margin: 0; background: #fff; border-radius: 8px; overflow: hidden; }
+  .chat-table th, .chat-table td { padding: 5px 7px; border: 1px solid #dbeafe; text-align: right; white-space: nowrap; font-weight: 700; }
+  .chat-table th { background: #e0e7ff; color: #1e3a8a; font-weight: 900; }
+  .chat-table tr:nth-child(even) td { background: #f8fafc; }
+  .bubble-content pre.code-block { background: #0f172a; color: #e2e8f0; padding: 8px 10px; border-radius: 8px; direction: ltr; text-align: left; overflow-x: auto; font-size: .82rem; white-space: pre; margin: 6px 0; font-weight: 500; line-height: 1.6; }
+  .msg-reply-btn { margin-top: 6px; background: #f3f4f6; border: 1px solid #d1d5db; color: #374151; border-radius: 6px; padding: 2px 8px; font-size: .78rem; cursor: pointer; font-family: inherit; }
+  .msg-reply-btn:hover { background: #e0e7ff; border-color: #93c5fd; }
+  .reply-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; background: #eef2ff; border-right: 4px solid #0f62fe; border-radius: 8px; padding: 6px 10px; margin-top: 10px; font-size: .85rem; }
+  .reply-bar .reply-text { flex: 1; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; color: #3730a3; }
+  .reply-bar button { background: transparent; border: none; color: #1d4ed8; cursor: pointer; font-weight: 700; font-family: inherit; }
+
+  /* Locks grid */
+  .lock-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 8px; margin-top: 10px; }
+  .lock-item { display: flex; align-items: center; justify-content: space-between; gap: 6px; border: 1px solid #e5e7eb; border-radius: 8px; padding: 6px 8px; background: #fafafa; }
+  .lock-item label { font-weight: 600; font-size: .86rem; cursor: pointer; }
+  .lock-item select { width: auto; max-width: 92px; padding: 3px 6px; font-size: .82rem; }
+
+  /* Welcome */
+  .chip-row { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 8px; }
+  .chip { background: #eef2ff; color: #3730a3; border: 1px solid #c7d2fe; border-radius: 14px; padding: 2px 9px; font-size: .78rem; cursor: pointer; font-family: inherit; }
+  .chip:hover { background: #e0e7ff; }
+  .preview-box { background: #f0fdf4; border: 1px dashed #86efac; border-radius: 10px; padding: 12px 14px; margin-top: 10px; font-weight: 800; line-height: 2; color: #14532d; box-shadow: inset 0 0 0 1px #dcfce7; }
+  .preview-box .para { margin: 2px 0; }
+  .preview-box .spacer { height: 6px; }
+
+  details summary { cursor: pointer; font-weight: 700; color: #0f62fe; }
+  .hidden { display: none; }
+  .tag { display: inline-block; background: #eef2ff; color: #3730a3; border-radius: 6px; padding: 1px 6px; font-size: .78rem; margin-left: 6px; }
+  .filter-item { display: flex; justify-content: space-between; align-items: center; gap: 8px; padding: 6px 0; border-bottom: 1px dashed #e5e7eb; }
+  .chatbot-event { padding: 7px 0; border-bottom: 1px dashed #e5e7eb; line-height: 1.8; }
+  .chatbot-event:last-child { border-bottom: none; }
+  .help-section h4 { margin: 12px 0 4px; color: #1e3a8a; }
+  .help-section ul { margin: 0; line-height: 2; }
+  @media (max-width: 700px) { table { font-size: .85rem; } th, td { padding: 6px; } .msg { max-width: 96%; } }
+</style>
+</head>
+<body>
+<header>
+  <h1>🌿 هربی — دستیار ایتا</h1>
+  <nav>
+    <a href="/dashboard">داشبورد</a>
+    <a href="/docs">مستندات API</a>
+    <a href="/dashboard/logout">خروج</a>
+  </nav>
+</header>
+
+<div class="container">
+  {% block content %}{% endblock %}
+</div>
+
+<footer class="muted" style="padding: 24px 16px; border-top: 1px solid #e5e7eb; text-align: center;">
+  هربی ۲.۲ — سامانه مدیریت گروه‌های ایتا و دستیار هوش مصنوعی Ollama ✨
+</footer>
+
+<script>
+  async function apiFetch(url, options = {}) {
+    const opts = Object.assign({ credentials: "same-origin" }, options);
+    const res = await fetch(url, opts);
+    if (res.status === 401) {
+      window.location.href = "/dashboard";
+      throw new Error("نشست شما منقضی شده است.");
+    }
+    return res;
+  }
+
+  async function readJson(res) {
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) {
+      const detail = data && (data.detail || data.message);
+      throw new Error(typeof detail === "string" ? detail : ("خطای سرور: " + res.status));
+    }
+    return data;
+  }
+
+  function showAlert(id, message, kind = "ok") {
+    const el = document.getElementById(id);
+    if (!el) return;
+    el.className = "alert show " + kind;
+    el.textContent = message;
+  }
+
+  function escapeHtml(text) {
+    const div = document.createElement("div");
+    div.textContent = text == null ? "" : String(text);
+    return div.innerHTML;
+  }
+
+  function inlineMd(text) {
+    let s = escapeHtml(text);
+    s = s.replace(/\*\*(.+?)\*\*/g, "<strong>$1</strong>");
+    s = s.replace(/`([^`]+)`/g, "<code>$1</code>");
+    return s;
+  }
+
+  function isTableSeparator(line) {
+    return /^\s*\|?\s*:?-{2,}:?\s*(\|\s*:?-{2,}:?\s*)*\|?\s*$/.test(line);
+  }
+
+  function splitTableRow(line) {
+    let s = line.trim();
+    if (s.startsWith("|")) s = s.slice(1);
+    if (s.endsWith("|")) s = s.slice(0, -1);
+    return s.split("|").map(c => c.trim());
+  }
+
+  // Renders bold-friendly markdown-lite text (bold, code, markdown tables)
+  // into safe HTML. Input is escaped before any tag is generated.
+  function renderRich(text) {
+    const lines = String(text == null ? "" : text).replace(/\r/g, "").split("\n");
+    const out = [];
+    let paragraph = [];
+    let i = 0;
+
+    function flushParagraph() {
+      if (!paragraph.length) return;
+      out.push('<div class="para">' + paragraph.map(l => inlineMd(l)).join("<br>") + "</div>");
+      paragraph = [];
+    }
+
+    while (i < lines.length) {
+      const line = lines[i];
+      if (/^\s*```/.test(line)) {
+        flushParagraph();
+        i++;
+        const codeLines = [];
+        while (i < lines.length && !/^\s*```/.test(lines[i])) {
+          codeLines.push(lines[i]);
+          i++;
+        }
+        if (i < lines.length) i++;
+        out.push('<pre class="code-block">' + escapeHtml(codeLines.join("\n")) + "</pre>");
+        continue;
+      }
+      if (line.includes("|") && i + 1 < lines.length && isTableSeparator(lines[i + 1])) {
+        flushParagraph();
+        const headers = splitTableRow(line);
+        i += 2;
+        const rows = [];
+        while (i < lines.length && lines[i].includes("|") && lines[i].trim() !== "") {
+          rows.push(splitTableRow(lines[i]));
+          i++;
+        }
+        let html = '<div class="table-wrap"><table class="chat-table"><thead><tr>';
+        headers.forEach(h => { html += "<th>" + inlineMd(h) + "</th>"; });
+        html += "</tr></thead><tbody>";
+        rows.forEach(r => {
+          html += "<tr>";
+          headers.forEach((_, idx) => { html += "<td>" + inlineMd(r[idx] || "") + "</td>"; });
+          html += "</tr>";
+        });
+        html += "</tbody></table></div>";
+        out.push(html);
+        continue;
+      }
+      if (line.trim() === "") {
+        flushParagraph();
+        out.push('<div class="spacer"></div>');
+        i++;
+        continue;
+      }
+      paragraph.push(line);
+      i++;
+    }
+    flushParagraph();
+    return out.join("");
+  }
+</script>
+{% block scripts %}{% endblock %}
+</body>
+</html>

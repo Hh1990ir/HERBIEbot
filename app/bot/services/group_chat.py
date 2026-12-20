@@ -1,0 +1,1105 @@
+"""In-group chatbot engine for Herby.
+
+Herby works through the user's normal signed-in Eitaa Web account.  This module
+does **not** talk to any HTTP bot API; it processes group events that reach it
+through:
+
+* the dashboard simulator (manual test),
+* the local Eitaa Web bridge posting to ``/api/v1/webhook/eitaa/{group_id}``.
+
+For every accepted event it applies the group's chatbot settings, executes
+Herby commands, talks to Ollama when appropriate and returns the answer text
+plus executable account actions.  For bridge events the bridge itself sends
+the answer as a real reply to the triggering message and executes the actions
+(ban, mute, kick, pin, delete, locks, …) through the signed-in account.
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from typing import Any, Deque, Dict, List, Optional, Tuple
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.bot.handlers.natural import parse_natural
+from app.bot.services import eitaa_bridge as bridge_service
+from app.bot.services.herby_agent import load_history, save_history
+from app.bot.services.herby_commands import handle_text_command
+from app.bot.services.ollama_service import OllamaService
+from app.bot.services.welcome import (
+    goodbye_enabled,
+    goodbye_template,
+    preview_welcome,
+    welcome_enabled,
+    welcome_template,
+)
+from app.core.config import settings
+from app.models.group import Group, GroupConfig
+from app.models.member import Member
+from app.models.message import MessageStat
+from app.schemas.chatbot import ChatbotEventRequest
+
+logger = logging.getLogger("herby.chatbot")
+
+CHATBOT_DEFAULTS: Dict[str, Any] = {
+    "enabled": True,
+    "commands_enabled": True,
+    "ai_enabled": True,
+    "trigger": "addressed",
+    "prefix": "هربی",
+    "admin_only_commands": True,
+}
+
+TRIGGER_LABELS: Dict[str, str] = {
+    "all": "همه پیام‌ها",
+    "addressed": "ریپلای/منشن/نام هربی",
+    "prefix": "فقط با پیشوند",
+    "commands_only": "فقط دستورها",
+}
+
+TRIGGER_MODES = tuple(TRIGGER_LABELS)
+
+_ADMIN_ROLES = {"OWNER", "SUPER_ADMIN", "ADMIN", "MODERATOR"}
+
+# Commands that change group settings or moderation lists.  These are the
+# commands protected by ``admin_only_commands`` for inbound group messages.
+_MANAGEMENT_INTENTS = {
+    "rename_group",
+    "set_rules",
+    "set_welcome",
+    "welcome_on",
+    "welcome_off",
+    "add_filter",
+    "remove_filter",
+    "clear_filters",
+    "add_autoreply",
+    "remove_autoreply",
+    "add_admin",
+    "remove_admin",
+    "add_special",
+    "remove_special",
+    "ban_user",
+    "unban_user",
+    "clear_bans",
+    "mute_user",
+    "unmute_user",
+    "clear_mutes",
+    "set_warn_limit",
+    "warn_user",
+    "unwarn_user",
+    "kick_user",
+    "pin_message",
+    "delete_message",
+    "purge_messages",
+    "purge_spam",
+    "clear_lists",
+}
+
+# Recent bot message ids per group let us detect replies even when a bridge
+# cannot mark ``reply_to.from_bot`` itself.  This is intentionally in-memory:
+# it is only a convenience, and the bridge can always send the flag.
+_RECENT_BOT_MESSAGES: Dict[str, Deque[int]] = {}
+# Last events per group, shown in the dashboard (lost on restart by design).
+_RECENT_EVENTS: Dict[str, Deque[Dict[str, Any]]] = {}
+
+
+@dataclass
+class ChatbotResult:
+    handled: bool
+    event: str
+    intent: str
+    reply: Optional[str] = None
+    sent: bool = False
+    send_result: Dict[str, Any] = field(default_factory=dict)
+    detail: Dict[str, Any] = field(default_factory=dict)
+    actions: List[Dict[str, Any]] = field(default_factory=list)
+
+
+# ---------------------------------------------------------------------------
+# Configuration helpers
+# ---------------------------------------------------------------------------
+
+
+def chatbot_config(config: Optional[GroupConfig]) -> Dict[str, Any]:
+    """Return a complete, validated chatbot config (merged with defaults)."""
+
+    raw = getattr(config, "ai_config", None) if config is not None else None
+    raw = raw if isinstance(raw, dict) else {}
+    merged = dict(CHATBOT_DEFAULTS)
+    for key in CHATBOT_DEFAULTS:
+        if key in raw:
+            merged[key] = raw[key]
+
+    merged["enabled"] = bool(merged.get("enabled", True))
+    merged["commands_enabled"] = bool(merged.get("commands_enabled", True))
+    merged["ai_enabled"] = bool(merged.get("ai_enabled", True))
+    merged["admin_only_commands"] = bool(merged.get("admin_only_commands", True))
+
+    trigger = str(merged.get("trigger") or "addressed").strip().lower()
+    merged["trigger"] = trigger if trigger in TRIGGER_MODES else "addressed"
+
+    prefix = str(merged.get("prefix") or "").strip()
+    merged["prefix"] = prefix or "هربی"
+    return merged
+
+
+def recent_events(group_id: str, limit: int = 20) -> List[Dict[str, Any]]:
+    return list(_RECENT_EVENTS.get(group_id, ()))[: max(1, limit)]
+
+
+async def _get_or_create_config(db: AsyncSession, group: Group) -> GroupConfig:
+    result = await db.execute(
+        select(GroupConfig).where(GroupConfig.group_id == group.id)
+    )
+    config = result.scalar_one_or_none()
+    if config is None:
+        config = GroupConfig(
+            group_id=group.id,
+            locks={},
+            anti_spam={},
+            anti_link={},
+            welcome={},
+            goodbye={},
+            ai_config=dict(CHATBOT_DEFAULTS),
+            stats_prefs={},
+            reputation_enabled=True,
+        )
+        db.add(config)
+        await db.flush()
+    return config
+
+
+# ---------------------------------------------------------------------------
+# Address / trigger helpers
+# ---------------------------------------------------------------------------
+
+
+def _prefix_pattern(prefix: str) -> str:
+    return rf"^\s*{re.escape(prefix)}(?=\s|$|[،,:؛;.!؟\-])"
+
+
+def _starts_with_prefix(text: str, prefix: str) -> bool:
+    if not prefix:
+        return False
+    return bool(re.search(_prefix_pattern(prefix), text or "", flags=re.IGNORECASE))
+
+
+def _strip_prefix(text: str, prefix: str) -> str:
+    if not prefix:
+        return (text or "").strip()
+    pattern = rf"^\s*{re.escape(prefix)}\s*[،,:؛;.!؟\-]*\s*"
+    return re.sub(pattern, "", text or "", count=1, flags=re.IGNORECASE).strip()
+
+
+# Cached identity of the signed-in Eitaa Web account (see _bridge_self_identity).
+_BRIDGE_IDENTITY_CACHE: Dict[str, Tuple[float, Dict[str, Any]]] = {}
+
+
+def _bridge_self_identity() -> Dict[str, Any]:
+    """Return the signed-in bridge account (name/username) when available.
+
+    Herby runs through the user's normal Eitaa account, so its mention handle
+    and display name are whatever that account has (for example ``@S1N4AM`` /
+    ``HERBY``), not a hard-coded bot username.
+    """
+
+    try:
+        state_path = str(bridge_service.bridge_state_path())
+    except Exception:
+        state_path = ""
+    now = time.time()
+    cached = _BRIDGE_IDENTITY_CACHE.get(state_path)
+    if cached and now - cached[0] < 10.0:
+        return cached[1]
+    info: Dict[str, Any] = {}
+    try:
+        state = bridge_service.read_bridge_state()
+        self_info = state.get("self") if isinstance(state.get("self"), dict) else {}
+        if isinstance(self_info, dict):
+            username = str(self_info.get("username") or "").strip().lstrip("@")
+            name = " ".join(str(self_info.get("name") or "").split())
+            info = {
+                "id": str(self_info.get("id") or "").strip(),
+                "username": username,
+                "name": name,
+            }
+    except Exception:
+        info = {}
+    _BRIDGE_IDENTITY_CACHE[state_path] = (now, info)
+    return info
+
+
+def _bot_usernames() -> List[str]:
+    names: List[str] = []
+    candidates = (
+        settings.BOT_USERNAME,
+        "herby_eitaa_bot",
+        _bridge_self_identity().get("username"),
+    )
+    for value in candidates:
+        name = (value or "").strip().lstrip("@")
+        if name and name.casefold() not in {item.casefold() for item in names}:
+            names.append(name)
+    return names
+
+
+def _bot_names() -> List[str]:
+    """Display names that address Herby (Persian/English + signed-in account)."""
+
+    names: List[str] = ["هربی", "هربى", "herby", "herbi", "herbee"]
+    account_name = str(_bridge_self_identity().get("name") or "").strip()
+    if account_name:
+        names.append(account_name)
+        for part in account_name.split():
+            if len(part) >= 3:
+                names.append(part)
+    deduped: List[str] = []
+    for name in names:
+        name = name.strip()
+        if name and name.casefold() not in {item.casefold() for item in deduped}:
+            deduped.append(name)
+    return deduped
+
+
+def _mentions_bot(text: str) -> bool:
+    low = (text or "").casefold()
+    if not low:
+        return False
+    for username in _bot_usernames():
+        if f"@{username.casefold()}" in low:
+            return True
+    # «هربی» / «herby» / the signed-in account's own display name as a
+    # standalone word (Persian-aware boundaries; case-insensitive).
+    for name in _bot_names():
+        pattern = (
+            rf"(?<![\w\u0600-\u06FF]){re.escape(name.casefold())}"
+            rf"(?![\w\u0600-\u06FF])"
+        )
+        if re.search(pattern, low, flags=re.IGNORECASE):
+            return True
+    return False
+
+
+def _clean_for_ai(text: str, config: Dict[str, Any]) -> str:
+    """Remove the bot's address/prefix from the beginning of a message."""
+
+    cleaned = (text or "").strip()
+    prefix = str(config.get("prefix") or "")
+    if prefix and _starts_with_prefix(cleaned, prefix):
+        cleaned = _strip_prefix(cleaned, prefix)
+
+    for username in _bot_usernames():
+        cleaned = re.sub(
+            rf"@{re.escape(username)}\b",
+            " ",
+            cleaned,
+            flags=re.IGNORECASE,
+        )
+
+    names = sorted(
+        {name for name in _bot_names() if name}, key=len, reverse=True
+    )
+    if names:
+        alternation = "|".join(re.escape(name) for name in names)
+        cleaned = re.sub(
+            rf"^\s*(?:{alternation})\s*[،,:؛;.!؟\-]*\s*",
+            "",
+            cleaned,
+            count=1,
+            flags=re.IGNORECASE,
+        )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or "سلام"
+
+
+def _is_addressed(
+    text: str,
+    config: Dict[str, Any],
+    *,
+    reply_to_bot: bool,
+) -> bool:
+    trigger = config.get("trigger", "addressed")
+    # In commands-only mode free AI chat is always off, even for replies to the
+    # bot; commands are dispatched separately before this check.
+    if trigger == "commands_only":
+        return False
+    if trigger == "all":
+        return True
+    if reply_to_bot:
+        return True
+    if trigger == "prefix":
+        return _starts_with_prefix(text, str(config.get("prefix") or ""))
+    # ``addressed`` (recommended): mention/name or the prefix.
+    return _mentions_bot(text) or _starts_with_prefix(
+        text, str(config.get("prefix") or "")
+    )
+
+
+def is_management_intent(intent: str) -> bool:
+    return (
+        intent in _MANAGEMENT_INTENTS
+        or intent.startswith("lock_")
+        or intent.startswith("unlock_")
+    )
+
+
+# ---------------------------------------------------------------------------
+# Database / message helpers
+# ---------------------------------------------------------------------------
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _as_utc(value: Optional[datetime]) -> datetime:
+    if value is None:
+        return _now()
+    if value.tzinfo is None:
+        return value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
+def _stat_message_id(value: Optional[int]) -> int:
+    if value is not None:
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            pass
+    return int(time.time() * 1000) % 2_147_483_647
+
+
+def _record_stat(
+    db: AsyncSession,
+    group: Group,
+    *,
+    user_id: str,
+    message_id: Optional[int],
+    date: Optional[datetime],
+    message_type: str = "text",
+    is_ai_response: bool = False,
+) -> MessageStat:
+    stat = MessageStat(
+        group_id=group.id,
+        user_id=user_id or "unknown",
+        message_id=_stat_message_id(message_id),
+        date=_as_utc(date),
+        message_type=(message_type or "text")[:30],
+        is_spam=False,
+        is_deleted=False,
+        is_ai_response=is_ai_response,
+    )
+    db.add(stat)
+    return stat
+
+
+async def _upsert_member(
+    db: AsyncSession,
+    group: Group,
+    *,
+    user_id: str,
+    first_name: Optional[str],
+    last_name: Optional[str],
+    username: Optional[str],
+    is_admin: bool,
+    mark_admin: bool = True,
+) -> Tuple[Member, bool]:
+    result = await db.execute(
+        select(Member).where(
+            Member.group_id == group.id,
+            Member.user_id == user_id,
+        )
+    )
+    member = result.scalar_one_or_none()
+    created = member is None
+    if member is None:
+        member = Member(
+            group_id=group.id,
+            user_id=user_id,
+            first_name=first_name or None,
+            last_name=last_name or None,
+            username=(username or "").lstrip("@") or None,
+            status="member",
+            herby_role="REGULAR_MEMBER",
+            joined_at=_now(),
+        )
+        db.add(member)
+        await db.flush()
+    else:
+        if first_name:
+            member.first_name = first_name
+        if last_name:
+            member.last_name = last_name
+        if username:
+            member.username = username.lstrip("@")
+
+    # Simulator events must not mark fake test users as real group admins in
+    # the database; real webhook events carry the bridge's admin flag.
+    if is_admin and mark_admin:
+        member.is_telegram_admin = True
+        member.status = "administrator"
+    return member, created
+
+
+def _is_admin(
+    member: Optional[Member],
+    event: ChatbotEventRequest,
+    *,
+    source: str = "webhook",
+) -> bool:
+    if event.is_admin or (event.user is not None and event.user.is_admin):
+        return True
+    # The simulator's "role" selector is authoritative so an admin test user
+    # can be switched back to a regular member without editing the DB.
+    if source == "simulator":
+        return False
+    if member is None:
+        return False
+    return bool(
+        member.is_telegram_admin
+        or member.status in {"administrator", "creator"}
+        or member.herby_role in _ADMIN_ROLES
+    )
+
+
+def _resolve_user(event: ChatbotEventRequest) -> Dict[str, Any]:
+    user = event.user
+    user_id = (
+        event.user_id
+        or (user.id if user is not None else None)
+        or (user.user_id if user is not None else None)
+        or ""
+    ).strip()
+    first_name = (
+        event.first_name or (user.first_name if user is not None else None) or ""
+    ).strip() or None
+    last_name = (
+        event.last_name or (user.last_name if user is not None else None) or ""
+    ).strip() or None
+    username = (
+        event.username or (user.username if user is not None else None) or ""
+    ).strip() or None
+    is_admin = bool(event.is_admin or (user is not None and user.is_admin))
+    return {
+        "user_id": user_id,
+        "first_name": first_name,
+        "last_name": last_name,
+        "username": username,
+        "is_admin": is_admin,
+    }
+
+
+def _display_user(user: Dict[str, Any]) -> str:
+    name = " ".join(
+        part for part in (user.get("first_name"), user.get("last_name")) if part
+    ).strip()
+    username = f"@{str(user.get('username')).lstrip('@')}" if user.get("username") else ""
+    if name and username:
+        return f"{name} ({username})"
+    return name or username or str(user.get("user_id") or "عضو")
+
+
+# ---------------------------------------------------------------------------
+# Sending / recent activity
+# ---------------------------------------------------------------------------
+
+
+def _extract_message_id(response: Dict[str, Any]) -> Optional[int]:
+    candidates = [
+        response.get("message_id"),
+        (response.get("result") or {}).get("message_id")
+        if isinstance(response.get("result"), dict)
+        else None,
+        (
+            (response.get("result") or {}).get("message", {}).get("message_id")
+            if isinstance(response.get("result"), dict)
+            and isinstance((response.get("result") or {}).get("message"), dict)
+            else None
+        ),
+    ]
+    for value in candidates:
+        try:
+            if value is not None:
+                return int(value)
+        except (TypeError, ValueError):
+            continue
+    return None
+
+
+def _remember_bot_message(group_id: str, message_id: Optional[int]) -> None:
+    if message_id is None:
+        return
+    _RECENT_BOT_MESSAGES.setdefault(group_id, deque(maxlen=300)).appendleft(message_id)
+
+
+def _is_reply_to_bot(
+    group_id: str, reply_to: Any
+) -> bool:
+    if reply_to is None:
+        return False
+    if getattr(reply_to, "bot", False) or getattr(reply_to, "from_bot", False):
+        return True
+    message_id = getattr(reply_to, "message_id", None)
+    if message_id is None:
+        return False
+    try:
+        return int(message_id) in _RECENT_BOT_MESSAGES.get(group_id, ())
+    except (TypeError, ValueError):
+        return False
+
+
+async def _send_to_group(group: Group, text: str) -> Tuple[bool, Dict[str, Any]]:
+    """Queue a proactive group message for the Eitaa Web bridge.
+
+    The signed-in account sends the message itself; the web server never talks
+    to the Eitaayar HTTP API.  ``ok`` means the item was written to the outbox.
+    """
+
+    try:
+        queued = bridge_service.enqueue_send(
+            group.id, text, chat_id=group.telegram_id
+        )
+    except Exception as exc:  # pragma: no cover - filesystem guard
+        logger.warning("Chatbot outbox enqueue failed for %s: %s", group.id, exc)
+        return False, {"ok": False, "error": str(exc), "description": str(exc)}
+    ok = bool(queued.get("queued"))
+    result: Dict[str, Any] = {
+        "ok": ok,
+        "queued": ok,
+        "outbox_id": queued.get("id"),
+        "via": "eitaa_web_bridge",
+    }
+    if ok:
+        result["description"] = "پیام در صف ارسال پل ایتا وب قرار گرفت."
+    else:
+        message = queued.get("error") or "نوشتن پیام در صف ارسال پل ناموفق بود."
+        result["error"] = message
+        result["description"] = message
+    return ok, result
+
+
+def _log_event(
+    group_id: str,
+    *,
+    source: str,
+    event: str,
+    user: Dict[str, Any],
+    text: str,
+    intent: str,
+    reply: Optional[str],
+    sent: bool,
+    send_error: Optional[str] = None,
+) -> None:
+    _RECENT_EVENTS.setdefault(group_id, deque(maxlen=40)).appendleft(
+        {
+            "at": _now().isoformat(),
+            "source": source,
+            "event": event,
+            "user_name": _display_user(user),
+            "user_id": user.get("user_id") or "",
+            "text": (text or "")[:500],
+            "intent": intent,
+            "reply": (reply or "")[:1000],
+            "sent": sent,
+            "send_error": send_error,
+        }
+    )
+
+
+# ---------------------------------------------------------------------------
+# Main event processor
+# ---------------------------------------------------------------------------
+
+
+async def process_group_event(
+    db: AsyncSession,
+    group: Group,
+    event: ChatbotEventRequest,
+    ollama: OllamaService,
+    *,
+    source: str = "webhook",
+) -> ChatbotResult:
+    """Process one inbound group event and optionally reply in the group."""
+
+    user = _resolve_user(event)
+    if event.is_bot:
+        _log_event(
+            group.id,
+            source=source,
+            event=event.event,
+            user=user,
+            text=event.text,
+            intent="ignored_bot",
+            reply=None,
+            sent=False,
+        )
+        return ChatbotResult(
+            handled=False,
+            event=event.event,
+            intent="ignored_bot",
+            detail={"reason": "پیام از خود ربات است و برای جلوگیری از حلقه نادیده گرفته شد."},
+        )
+
+    if not user["user_id"]:
+        return ChatbotResult(
+            handled=False,
+            event=event.event,
+            intent="missing_user",
+            detail={"reason": "شناسه کاربر (user_id) ارسال نشده است."},
+        )
+
+    if not group.is_active:
+        _log_event(
+            group.id,
+            source=source,
+            event=event.event,
+            user=user,
+            text=event.text,
+            intent="group_inactive",
+            reply=None,
+            sent=False,
+        )
+        return ChatbotResult(
+            handled=False,
+            event=event.event,
+            intent="group_inactive",
+            detail={"reason": "این گروه در هربی غیرفعال است."},
+        )
+
+    config = await _get_or_create_config(db, group)
+    cfg = chatbot_config(config)
+    # A dry-run event (save_stats=False) must not create fake member rows.
+    # Existing members are still looked up so stored admin rights can be used
+    # when a webhook omits ``is_admin``.  Join/leave events always upsert the member.
+    if event.event in {"member_join", "member_leave"} or event.save_stats:
+        member, created = await _upsert_member(
+            db,
+            group,
+            user_id=user["user_id"],
+            first_name=user["first_name"],
+            last_name=user["last_name"],
+            username=user["username"],
+            is_admin=user["is_admin"],
+            mark_admin=source != "simulator",
+        )
+    else:
+        member = (
+            await db.execute(
+                select(Member).where(
+                    Member.group_id == group.id,
+                    Member.user_id == user["user_id"],
+                )
+            )
+        ).scalar_one_or_none()
+        created = False
+
+    # ------------------------------------------------------------------
+    # New member → welcome
+    # ------------------------------------------------------------------
+    if event.event == "member_join":
+        if event.member_count is not None:
+            group.member_count = event.member_count
+        elif created and group.member_count is not None:
+            group.member_count = int(group.member_count) + 1
+        await db.commit()
+
+        if not welcome_enabled(config):
+            _log_event(
+                group.id,
+                source=source,
+                event=event.event,
+                user=user,
+                text=event.text,
+                intent="welcome_disabled",
+                reply=None,
+                sent=False,
+            )
+            return ChatbotResult(
+                handled=False,
+                event=event.event,
+                intent="welcome_disabled",
+                detail={"reason": "پیام خوشامد در تنظیمات این گروه غیرفعال است."},
+            )
+
+        display_name = " ".join(
+            part for part in (user["first_name"], user["last_name"]) if part
+        ).strip()
+        preview = preview_welcome(
+            group,
+            template=welcome_template(config),
+            name=display_name or user["username"] or "عضو جدید",
+            username=user["username"],
+            user_id=user["user_id"],
+            member_count=group.member_count,
+        )
+        sent = False
+        send_result: Dict[str, Any] = {}
+        if event.send_to_group:
+            sent, send_result = await _send_to_group(group, preview.text)
+            if sent:
+                group.bot_is_admin = True
+                await db.commit()
+
+        error = None if sent or not event.send_to_group else (
+            send_result.get("description")
+            or send_result.get("error")
+            or "ارسال به گروه ناموفق بود."
+        )
+        _log_event(
+            group.id,
+            source=source,
+            event=event.event,
+            user=user,
+            text=event.text,
+            intent="member_join",
+            reply=preview.text,
+            sent=sent,
+            send_error=error,
+        )
+        return ChatbotResult(
+            handled=True,
+            event=event.event,
+            intent="member_join",
+            reply=preview.text,
+            sent=sent,
+            send_result=send_result,
+            detail={
+                "source": source,
+                "welcome": True,
+                "member_count": group.member_count,
+                "send_error": error,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Member left → goodbye
+    # ------------------------------------------------------------------
+    if event.event == "member_leave":
+        if member is not None:
+            member.status = "left"
+        if event.member_count is not None:
+            group.member_count = event.member_count
+        elif group.member_count:
+            group.member_count = max(0, int(group.member_count) - 1)
+        await db.commit()
+
+        if not goodbye_enabled(config):
+            _log_event(
+                group.id,
+                source=source,
+                event=event.event,
+                user=user,
+                text=event.text,
+                intent="goodbye_disabled",
+                reply=None,
+                sent=False,
+            )
+            return ChatbotResult(
+                handled=False,
+                event=event.event,
+                intent="goodbye_disabled",
+                detail={"reason": "پیام خداحافظی در تنظیمات این گروه غیرفعال است."},
+            )
+
+        display_name = " ".join(
+            part for part in (user["first_name"], user["last_name"]) if part
+        ).strip()
+        preview = preview_welcome(
+            group,
+            template=goodbye_template(config),
+            name=display_name or user["username"] or "عضو",
+            username=user["username"],
+            user_id=user["user_id"],
+            member_count=group.member_count,
+        )
+        sent = False
+        send_result: Dict[str, Any] = {}
+        if event.send_to_group:
+            sent, send_result = await _send_to_group(group, preview.text)
+            if sent:
+                group.bot_is_admin = True
+                await db.commit()
+
+        error = None if sent or not event.send_to_group else (
+            send_result.get("description")
+            or send_result.get("error")
+            or "ارسال به گروه ناموفق بود."
+        )
+        _log_event(
+            group.id,
+            source=source,
+            event=event.event,
+            user=user,
+            text=event.text,
+            intent="member_leave",
+            reply=preview.text,
+            sent=sent,
+            send_error=error,
+        )
+        return ChatbotResult(
+            handled=True,
+            event=event.event,
+            intent="member_leave",
+            reply=preview.text,
+            sent=sent,
+            send_result=send_result,
+            detail={
+                "source": source,
+                "goodbye": True,
+                "member_count": group.member_count,
+                "send_error": error,
+            },
+        )
+
+    # ------------------------------------------------------------------
+    # Normal message
+    # ------------------------------------------------------------------
+    text = (event.text or "").strip()
+    if not text and (event.message_type or "text") == "text":
+        return ChatbotResult(
+            handled=False,
+            event=event.event,
+            intent="empty_message",
+            detail={"reason": "متن پیام خالی است."},
+        )
+
+    if event.save_stats:
+        _record_stat(
+            db,
+            group,
+            user_id=user["user_id"],
+            message_id=event.message_id,
+            date=event.date,
+            message_type=event.message_type,
+        )
+    await db.commit()
+
+    if not cfg["enabled"]:
+        _log_event(
+            group.id,
+            source=source,
+            event=event.event,
+            user=user,
+            text=text,
+            intent="chatbot_disabled",
+            reply=None,
+            sent=False,
+        )
+        return ChatbotResult(
+            handled=False,
+            event=event.event,
+            intent="chatbot_disabled",
+            detail={"reason": "چت‌بات این گروه غیرفعال است."},
+        )
+
+    reply_to_bot = _is_reply_to_bot(group.id, event.reply_to)
+    clean_text = _clean_for_ai(text, cfg)
+    parsed = parse_natural(clean_text, chat_id=group.telegram_id)
+    raw_is_command = parsed.intent != "unknown"
+    is_command = raw_is_command and cfg["commands_enabled"]
+
+    admin = _is_admin(member, event, source=source)
+    if (
+        is_command
+        and cfg["admin_only_commands"]
+        and is_management_intent(parsed.intent)
+        and not admin
+    ):
+        denial = (
+            "⛔️ **دسترسی نداری.**\n"
+            "این دستور فقط برای مدیران گروه است. برای اجرای آن از مدیر گروه بخواه "
+            "یا در داشبورد هربی انجامش بده. 🙏"
+        )
+        sent = False
+        send_result: Dict[str, Any] = {}
+        if event.send_to_group:
+            sent, send_result = await _send_to_group(group, denial)
+            if sent:
+                group.bot_is_admin = True
+                await db.commit()
+        _log_event(
+            group.id,
+            source=source,
+            event=event.event,
+            user=user,
+            text=text,
+            intent="permission_denied",
+            reply=denial,
+            sent=sent,
+            send_error=None if sent or not event.send_to_group else send_result.get("description"),
+        )
+        return ChatbotResult(
+            handled=True,
+            event=event.event,
+            intent="permission_denied",
+            reply=denial,
+            sent=sent,
+            send_result=send_result,
+            detail={
+                "source": source,
+                "admin": admin,
+                "command": parsed.intent,
+                "send_error": None if sent or not event.send_to_group else send_result.get("description"),
+            },
+        )
+
+    # Use the original text here: ``clean_text`` has the address removed.
+    addressed = _is_addressed(text, cfg, reply_to_bot=reply_to_bot)
+    if not is_command and (not cfg["ai_enabled"] or not addressed):
+        _log_event(
+            group.id,
+            source=source,
+            event=event.event,
+            user=user,
+            text=text,
+            intent="ignored",
+            reply=None,
+            sent=False,
+        )
+        reason = (
+            "پاسخ هوش مصنوعی غیرفعال است."
+            if not cfg["ai_enabled"]
+            else "پیام خطاب به چت‌بات نبود (ریپلای/منشن/پیشوند لازم است)."
+        )
+        return ChatbotResult(
+            handled=False,
+            event=event.event,
+            intent="ignored",
+            detail={
+                "reason": reason,
+                "trigger": cfg["trigger"],
+                "addressed": addressed,
+                "reply_to_bot": reply_to_bot,
+                "admin": admin,
+            },
+        )
+
+    prompt = clean_text
+    reply_to_text: Optional[str] = None
+    history: List[Dict[str, str]] = []
+    if not is_command:
+        history = await load_history(db, group.id, user["user_id"])
+    if not is_command and event.reply_to is not None and event.reply_to.text:
+        if reply_to_bot:
+            # Pass the quoted bot message as an assistant turn; this is the
+            # strongest signal for "reply to the bot" conversations.
+            reply_to_text = event.reply_to.text
+        else:
+            prompt = (
+                f"↩️ در پاسخ به پیام «{event.reply_to.text[:600]}»:\n{prompt}"
+            )
+
+    actor = dict(user)
+    reply_to_mid = (
+        event.reply_to.message_id if event.reply_to is not None else None
+    )
+    reply_to_user: Optional[Dict[str, Any]] = None
+    if (
+        event.reply_to is not None
+        and not reply_to_bot
+        and event.reply_to.user_id
+    ):
+        reply_to_user = {"user_id": str(event.reply_to.user_id)}
+    command_context: Dict[str, Any] = {
+        "message_id": event.message_id,
+        "reply_to_mid": reply_to_mid,
+        "reply_to_user": reply_to_user,
+        "reply_to_is_bot": bool(reply_to_bot),
+        "is_admin": bool(admin),
+        "from_group": True,
+    }
+
+    result = await handle_text_command(
+        db,
+        group,
+        prompt,
+        ollama,
+        history=history,
+        reply_to=reply_to_text,
+        allow_commands=is_command,
+        actor=actor,
+        context=command_context,
+    )
+
+    if result.intent == "chat" and (result.detail or {}).get("provider"):
+        await save_history(
+            db, group.id, user["user_id"], clean_text, result.reply or ""
+        )
+
+    actions = [
+        dict(item)
+        for item in (result.actions or [])
+        if isinstance(item, dict) and item.get("action")
+    ]
+    sent = False
+    send_result: Dict[str, Any] = {}
+    # Bridge events are answered by the bridge itself (a real MTProto reply to
+    # the triggering message); only non-bridge callers queue an outbox send.
+    if event.send_to_group and not event.bridge and result.reply:
+        sent, send_result = await _send_to_group(group, result.reply)
+        if sent:
+            group.bot_is_admin = True
+
+    reply_message_id = _extract_message_id(send_result) if send_result else None
+    if sent:
+        _remember_bot_message(group.id, reply_message_id)
+        if result.intent == "chat" and event.save_stats:
+            _record_stat(
+                db,
+                group,
+                user_id="herby",
+                message_id=reply_message_id,
+                date=_now(),
+                message_type="text",
+                is_ai_response=True,
+            )
+    await db.commit()
+
+    error = None
+    if event.send_to_group and not sent:
+        error = (
+            send_result.get("description")
+            or send_result.get("error")
+            or "ارسال پاسخ به گروه ناموفق بود."
+        )
+    _log_event(
+        group.id,
+        source=source,
+        event=event.event,
+        user=user,
+        text=text,
+        intent=result.intent,
+        reply=result.reply,
+        sent=sent,
+        send_error=error,
+    )
+    detail = dict(result.detail or {})
+    detail.update(
+        {
+            "source": source,
+            "trigger": cfg["trigger"],
+            "addressed": addressed,
+            "reply_to_bot": reply_to_bot,
+            "reply_to_used": bool(reply_to_text),
+            "admin": admin,
+            "send_error": error,
+        }
+    )
+    if actions:
+        detail["actions"] = actions
+    return ChatbotResult(
+        handled=True,
+        event=event.event,
+        intent=result.intent,
+        reply=result.reply,
+        sent=sent,
+        send_result=send_result,
+        detail=detail,
+        actions=actions,
+    )
