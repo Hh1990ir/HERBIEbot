@@ -38,9 +38,6 @@ test_herby.db-wal
 # group map and state contain the user's live session and must never be pushed.
 data/
 
-# Docker
-.dockerignore
-
 # Logs
 *.log
 logs/
