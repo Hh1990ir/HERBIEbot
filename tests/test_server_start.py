@@ -1898,9 +1898,10 @@ def test_bridge_poll_group_replies_to_asker_and_runs_actions(tmp_path, monkeypat
         await runner.poll_group(group_id, runner.group_map[group_id])
         # Cursor advanced to the triggering message.
         assert runner.cursors[f"{group_id}:{peer_id}"] == str(ask_mid)
-        # Reply goes to the asker's message, NOT the older quoted message.
+        # Reply goes to the asker's message using the plain server id (100),
+        # NOT the older quoted message and NOT Eitaa Web's 2^32+id mid.
         assert send_calls == [
-            {"peer_id": peer_id, "text": "سلام سارا! 👋", "reply_to_mid": ask_mid}
+            {"peer_id": peer_id, "text": "سلام سارا! 👋", "reply_to_mid": 100}
         ]
         assert action_calls == [
             {
@@ -2139,17 +2140,17 @@ def test_bridge_retries_failed_reply_to_triggering_message(tmp_path, monkeypatch
     async def scenario():
         await runner.poll_group(group_id, binding)
         # The immediate send failed after JS retries; the reply is queued and
-        # still targets the asker's triggering message.
-        assert runner._pending_replies[group_id][0]["reply_to_mid"] == ask_mid
+        # still targets the asker's triggering message via its plain server id.
+        assert runner._pending_replies[group_id][0]["reply_to_mid"] == 101
         assert send_calls == [
-            {"peer_id": peer_id, "text": "سلام سارا!", "reply_to_mid": ask_mid}
+            {"peer_id": peer_id, "text": "سلام سارا!", "reply_to_mid": 101}
         ]
         await runner.retry_pending_replies()
         assert group_id not in runner._pending_replies
         assert send_calls[-1] == {
             "peer_id": peer_id,
             "text": "سلام سارا!",
-            "reply_to_mid": ask_mid,
+            "reply_to_mid": 101,
         }
         assert runner.cursors[f"{group_id}:{peer_id}"] == str(ask_mid)
 

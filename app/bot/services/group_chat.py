@@ -105,6 +105,8 @@ _MANAGEMENT_INTENTS = {
 # cannot mark ``reply_to.from_bot`` itself.  This is intentionally in-memory:
 # it is only a convenience, and the bridge can always send the flag.
 _RECENT_BOT_MESSAGES: Dict[str, Deque[int]] = {}
+# Cached incremental reader for the sent log (reply-to-bot fallback).
+_SENT_TRACKER: Optional[Tuple[str, Any]] = None
 # Last events per group, shown in the dashboard (lost on restart by design).
 _RECENT_EVENTS: Dict[str, Deque[Dict[str, Any]]] = {}
 
@@ -538,6 +540,23 @@ def _remember_bot_message(group_id: str, message_id: Optional[int]) -> None:
     _RECENT_BOT_MESSAGES.setdefault(group_id, deque(maxlen=300)).appendleft(message_id)
 
 
+def _sent_tracker_for_current_log() -> Any:
+    """Return an incrementally-updated SentTracker for the current sent log."""
+
+    from app.bot.services.sent_log import sent_log_path
+
+    global _SENT_TRACKER
+    path = str(sent_log_path())
+    cached = _SENT_TRACKER
+    if cached is None or cached[0] != path:
+        tracker = bridge_service.SentTracker(path=sent_log_path())
+        tracker.refresh()
+        _SENT_TRACKER = (path, tracker)
+        return tracker
+    cached[1].refresh()
+    return cached[1]
+
+
 def _is_reply_to_bot(
     group_id: str, reply_to: Any
 ) -> bool:
@@ -549,8 +568,20 @@ def _is_reply_to_bot(
     if message_id is None:
         return False
     try:
-        return int(message_id) in _RECENT_BOT_MESSAGES.get(group_id, ())
+        if int(message_id) in _RECENT_BOT_MESSAGES.get(group_id, ()):
+            return True
     except (TypeError, ValueError):
+        return False
+    # Bridge replies are sent directly by the bridge (not queued through the
+    # outbox), so they never reach _RECENT_BOT_MESSAGES.  The sent-log has
+    # every message Herby sent with its server/mid id; consult it so a reply
+    # to Herby still counts even when the quoted message could not be loaded.
+    try:
+        tracker = _sent_tracker_for_current_log()
+        return (
+            tracker.is_tracked(mid=message_id, server_id=message_id) is not None
+        )
+    except Exception:
         return False
 
 

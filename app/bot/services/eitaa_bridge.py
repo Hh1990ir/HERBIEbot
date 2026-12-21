@@ -514,6 +514,37 @@ def stop_bridge(pid: Optional[int] = None, timeout: float = 8.0) -> Dict[str, An
 # ---------------------------------------------------------------------------
 
 
+_CHANNEL_MID_OFFSET = 4294967296
+
+
+def _id_variants(value: Any) -> set[str]:
+    """Return comparable id spellings for a web mid / per-channel server id.
+
+    Eitaa Web channel messages use ``4294967296 + server_id`` as their mid,
+    while the MTProto API (and the bridge's sent-log) use the plain server id
+    (and temporary pending mids look like ``<base>.0001``).
+    """
+
+    if value is None:
+        return set()
+    raw = str(value).strip()
+    if not raw:
+        return set()
+    variants = {raw}
+    try:
+        num = int(raw)
+    except (TypeError, ValueError):
+        try:
+            num = int(float(raw))
+        except (TypeError, ValueError):
+            return variants
+    if num >= _CHANNEL_MID_OFFSET:
+        variants.add(str(num - _CHANNEL_MID_OFFSET))
+    else:
+        variants.add(str(num + _CHANNEL_MID_OFFSET))
+    return variants
+
+
 def _to_int(value: Any) -> Optional[int]:
     if value is None or isinstance(value, bool):
         return None
@@ -626,18 +657,23 @@ class SentTracker:
 
         mid_s = str(mid).strip() if mid not in (None, "") else None
         sid_s = str(server_id).strip() if server_id not in (None, "") else None
-        if mid_s or sid_s:
+        wanted: set[str] = set()
+        if mid_s:
+            wanted |= _id_variants(mid_s)
+        if sid_s:
+            wanted |= _id_variants(sid_s)
+        if wanted:
             for entry in recent:
-                if entry.message_id and (
-                    entry.message_id == mid_s or entry.message_id == sid_s
-                ):
+                if entry.message_id and wanted & _id_variants(entry.message_id):
                     return entry
 
         norm = normalize_text(text)
-        if not norm:
+        # Very short texts ("." heartbeats, "سلام") are too ambiguous for
+        # text-only echo matching; those are matched by message id instead.
+        if len(norm) < 3:
             return None
         for entry in recent:
-            if norm == entry.norm:
+            if norm == entry.norm and len(entry.norm) >= 3:
                 return entry
             if (
                 len(norm) >= 12
@@ -889,10 +925,18 @@ def convert_web_message(
     else:
         reply_id = _to_int(raw.get("reply_to_msg_id"))
         if reply_id is not None:
+            # The quoted message itself may be unavailable (cold cache, deleted
+            # heartbeat dot, ...).  The sent-log still knows every message Herby
+            # sent, so a reply targeting one of those ids is a reply to Herby.
+            rid_tracked = (
+                tracker.is_tracked(mid=reply_id, server_id=reply_id)
+                if tracker is not None
+                else None
+            )
             reply_to = {
                 "message_id": reply_id,
-                "from_bot": False,
-                "is_bot": False,
+                "from_bot": rid_tracked is not None,
+                "is_bot": rid_tracked is not None,
             }
 
     payload = {

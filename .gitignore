@@ -35,6 +35,8 @@ test_herby.db-shm
 test_herby.db-wal
 .runflare_token
 .runflare/
+# Cloud env file generated from local .env (contains real secrets; never commit)
+deploy/runflare.env
 
 # Live Eitaa Web bridge data: signed-in browser profile, outbox, cursors,
 # group map and state contain the user's live session and must never be pushed.

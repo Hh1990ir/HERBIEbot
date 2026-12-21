@@ -60,7 +60,11 @@ from app.bot.services.eitaa_bridge import (  # noqa: E402
     write_outbox_result,
 )
 
-from app.bot.services.formatting import strip_markdown  # noqa: E402
+from app.bot.services.formatting import (  # noqa: E402
+    MAX_EITAA_LENGTH,
+    strip_markdown,
+)
+from app.bot.services.sent_log import record_sent  # noqa: E402
 
 LOG_DIR = ROOT / "logs"
 LOG_FILE = Path(os.getenv("EITAA_BRIDGE_LOG_FILE") or (LOG_DIR / "eitaa_bridge.log"))
@@ -126,6 +130,46 @@ JS_INSTALL = r"""
     cache: new Map(), users: new Map(), chats: new Map()
   });
   const mgr = () => window.rootScope && window.rootScope.managers;
+  const CHANNEL_MID_OFFSET = 4294967296;
+
+  // Eitaa Web stores channel messages as ``4294967296 + server_id`` (and
+  // temporary pending messages as ``<base>.<seq>``).  The MTProto API
+  // (messages.sendMessage, channels.deleteMessages, ...) expects the plain
+  // per-channel server id instead.
+  bridge.toServerMsgId = (value) => {
+    const n = Number(value);
+    if (!Number.isFinite(n) || !Number.isInteger(n) || n <= 0) return null;
+    return n >= CHANNEL_MID_OFFSET ? n - CHANNEL_MID_OFFSET : n;
+  };
+  bridge.toMid = (serverId, isChannel) => {
+    const n = Number(serverId);
+    if (!Number.isFinite(n) || n <= 0) return null;
+    return String(isChannel ? n + CHANNEL_MID_OFFSET : n);
+  };
+  bridge.getPeerInput = async (peerId) => {
+    const m = mgr();
+    const chatId = Math.abs(Number(peerId));
+    if (!Number.isFinite(chatId)) return null;
+    try {
+      const input = await m.appChatsManager.getInputPeer(chatId);
+      if (input && input._ && input._ !== 'inputPeerEmpty') return input;
+    } catch (e) {}
+    try {
+      const chat = await bridge.ensureChat(peerId);
+      if (chat && chat.id !== undefined && chat.id !== null) {
+        const isChannel = chat._ === 'channel' || chat._ === 'channelForbidden'
+          || Boolean(chat.pFlags && (chat.pFlags.megagroup || chat.pFlags.broadcast || chat.pFlags.gigagroup));
+        if (isChannel && chat.access_hash !== undefined && chat.access_hash !== null) {
+          return { _: 'inputPeerChannel', channel_id: Number(chat.id), access_hash: chat.access_hash };
+        }
+        return { _: 'inputPeerChat', chat_id: Number(chat.id) };
+      }
+    } catch (e) {}
+    return null;
+  };
+  bridge.isChannelInput = (input) => Boolean(
+    input && (input._ === 'inputPeerChannel' || input._ === 'inputPeerChannelFromMessage')
+  );
 
   bridge.loginState = async () => {
     const m = mgr();
@@ -429,40 +473,76 @@ JS_INSTALL = r"""
     const text = String(arg.text === null || arg.text === undefined ? '' : arg.text);
     if (!Number.isFinite(peerId) || peerId >= 0) return { ok: false, error: 'شناسه گفتگو نامعتبر است.' };
     if (!text.trim()) return { ok: false, error: 'متن پیام خالی است.' };
-    let before = [];
-    try { before = await bridge.historyMids(peerId, 15); } catch (e) {}
-    const opts = { peerId, text };
+    const input = await bridge.getPeerInput(peerId);
+    if (!input) return { ok: false, error: 'گفتگو در حافظه ایتا وب پیدا نشد؛ چند لحظه بعد دوباره تلاش کنید.' };
+    const isChannel = bridge.isChannelInput(input);
+    let replyServerId = null;
     if (arg.replyToMid !== null && arg.replyToMid !== undefined && arg.replyToMid !== '') {
-      const rid = Number(arg.replyToMid);
-      if (Number.isFinite(rid)) opts.replyToMsgId = rid;
+      replyServerId = bridge.toServerMsgId(arg.replyToMid);
     }
-    // Eitaa Web occasionally returns transient network errors / times out on a
-    // flaky connection.  Retry those a couple of times before giving up.
+    // Every message Herby sends goes out bold via a native Eitaa entity.
+    // Markdown markers are stripped on the Python side first.  JS string
+    // length is UTF-16 code units, which is exactly what Eitaa entities use.
+    const entities = arg.bold === false ? [] : [{ _: 'messageEntityBold', offset: 0, length: text.length }];
     const attempts = 3;
     let lastError = 'ارسال پیام ناموفق بود';
     for (let attempt = 0; attempt < attempts; attempt++) {
-      if (attempt > 0) await new Promise(r => setTimeout(r, 800 * attempt));
+      if (attempt > 0) await new Promise(r => setTimeout(r, 700 * attempt));
+      const randomId = Math.floor(Math.random() * 4000000000000) + 1000000000;
+      const payload = {
+        peer: input,
+        message: text,
+        random_id: randomId,
+        entities,
+        clear_draft: true,
+      };
+      if (arg.silent) payload.silent = true;
+      if (replyServerId !== null && replyServerId > 0) payload.reply_to_msg_id = replyServerId;
+      let res = null;
       try {
-        await Promise.race([
-          m.appMessagesManager.sendText(opts),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT sendText')), 25000)),
+        res = await Promise.race([
+          m.apiManager.invokeApi('messages.sendMessage', payload),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT messages.sendMessage')), 30000)),
         ]);
       } catch (e) {
         lastError = String((e && (e.type || e.message)) || e);
         if (!bridge.isTransientError(e) || attempt === attempts - 1) {
-          return { ok: false, error: lastError };
+          return { ok: false, error: lastError, attempts: attempt + 1 };
         }
         continue;
       }
-      let found = null;
-      try { found = await bridge.waitNewOutgoing(peerId, before, arg.timeoutMs || 15000); } catch (e) {}
+      let serverId = null;
+      if (res && res._ === 'updateShortSentMessage' && res.id !== undefined && res.id !== null) {
+        serverId = Number(res.id);
+      } else if (res && Array.isArray(res.updates)) {
+        for (const u of res.updates) {
+          if (!u || typeof u !== 'object') continue;
+          if (u._ === 'updateMessageID'
+              && (u.random_id === undefined || u.random_id === null || String(u.random_id) === String(randomId))) {
+            if (u.id !== undefined && u.id !== null) serverId = Number(u.id);
+          }
+          const msg = u.message && typeof u.message === 'object' ? u.message : null;
+          if (msg && msg._ === 'message' && msg.id !== undefined && msg.id !== null) {
+            if (serverId === null) serverId = Number(msg.id);
+          }
+        }
+      }
+      if (res && res._ === 'updates') {
+        try {
+          m.apiUpdatesManager.processUpdateMessage(res, { ignoreSyncLoading: true });
+        } catch (e) {}
+      }
+      const mid = serverId !== null ? bridge.toMid(serverId, isChannel) : null;
       return {
         ok: true,
-        mid: found ? found.mid : null,
-        id: found ? found.id : null,
-        unverified: Boolean(found && found.unverified),
-        warning: found ? null : 'پیام ارسال شد ولی شناسه پیام تازه پیدا نشد.',
-        replyToMid: opts.replyToMsgId ?? null,
+        mid,
+        id: serverId,
+        server_id: serverId,
+        unverified: serverId === null,
+        warning: serverId === null ? 'پیام ارسال شد ولی شناسه سرور از پاسخ دریافت نشد.' : null,
+        replyToMid: replyServerId,
+        bold: entities.length > 0,
+        attempts: attempt + 1,
       };
     }
     return { ok: false, error: lastError };
@@ -470,18 +550,77 @@ JS_INSTALL = r"""
 
   bridge.deleteMessages = async (peerId, mids, revoke) => {
     const m = mgr();
-    const list = (mids || []).map(Number).filter(Number.isFinite);
-    if (!list.length) return { ok: true, deleted: [] };
+    const rawList = (mids || []).filter(v => v !== null && v !== undefined && v !== '');
+    const pairs = [];
+    const seen = new Set();
+    for (const raw of rawList) {
+      const serverId = bridge.toServerMsgId(raw);
+      if (serverId === null || serverId <= 0 || seen.has(serverId)) continue;
+      seen.add(serverId);
+      pairs.push({ raw: String(raw), serverId });
+    }
+    if (!pairs.length) {
+      return { ok: true, deleted: [], note: 'شناسه قابل حذفی پیدا نشد (پیام موقت/محلی بود).' };
+    }
+    const peerIdNum = Number(peerId);
+    const chatId = Math.abs(peerIdNum);
+    const input = await bridge.getPeerInput(peerIdNum);
+    if (!input) return { ok: false, error: 'گفتگو در حافظه ایتا وب پیدا نشد.' };
+    const isChannel = bridge.isChannelInput(input);
+    const ids = pairs.map(p => p.serverId);
     const attempts = 3;
     let lastError = 'حذف پیام ناموفق بود';
     for (let attempt = 0; attempt < attempts; attempt++) {
-      if (attempt > 0) await new Promise(r => setTimeout(r, 800 * attempt));
+      if (attempt > 0) await new Promise(r => setTimeout(r, 700 * attempt));
       try {
-        await Promise.race([
-          m.appMessagesManager.deleteMessages(Number(peerId), list, revoke !== false),
-          new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT deleteMessages')), 15000)),
-        ]);
-        return { ok: true, deleted: list.map(String), attempts: attempt + 1 };
+        let res = null;
+        if (isChannel) {
+          // ``appChatsManager`` methods are worker-proxied and may return a
+          // Promise; the channel input MUST be awaited before it is passed to
+          // invokeApi, otherwise TL serialization of the Promise hangs until
+          // the request times out.
+          let channelInput = null;
+          try {
+            const chat = await bridge.ensureChat(peerIdNum);
+            if (chat && chat.access_hash !== undefined && chat.access_hash !== null) {
+              channelInput = { _: 'inputChannel', channel_id: chatId, access_hash: chat.access_hash };
+            }
+          } catch (e) {}
+          if (!channelInput) {
+            try {
+              const raw = await m.appChatsManager.getChannelInput(chatId);
+              if (raw && raw._ === 'inputChannel' && raw.access_hash !== undefined && String(raw.access_hash) !== '0') {
+                channelInput = raw;
+              }
+            } catch (e) {}
+          }
+          if (!channelInput) return { ok: false, error: 'ورودی کانال برای حذف پیدا نشد.' };
+          res = await Promise.race([
+            m.apiManager.invokeApi('channels.deleteMessages', { channel: channelInput, id: ids }),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT channels.deleteMessages')), 20000)),
+          ]);
+          if (res && res.pts !== undefined && res.pts !== null) {
+            try {
+              m.apiUpdatesManager.processLocalUpdate({
+                _: 'updateDeleteChannelMessages', channel_id: chatId,
+                messages: ids, pts: res.pts, pts_count: res.pts_count || 0,
+              });
+            } catch (e) {}
+          }
+        } else {
+          res = await Promise.race([
+            m.apiManager.invokeApi('messages.deleteMessages', { revoke: revoke !== false, id: ids }),
+            new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT messages.deleteMessages')), 20000)),
+          ]);
+          if (res && res.pts !== undefined && res.pts !== null) {
+            try {
+              m.apiUpdatesManager.processLocalUpdate({
+                _: 'updateDeleteMessages', messages: ids, pts: res.pts, pts_count: res.pts_count || 0,
+              });
+            } catch (e) {}
+          }
+        }
+        return { ok: true, deleted: pairs.map(p => p.raw), server_ids: ids, attempts: attempt + 1 };
       } catch (e) {
         lastError = String((e && (e.type || e.message)) || e);
         if (!bridge.isTransientError(e) || attempt === attempts - 1) break;
@@ -491,10 +630,10 @@ JS_INSTALL = r"""
   };
 
   bridge.heartbeat = async (peerId) => {
-    const sent = await bridge.sendText({ peerId, text: '.', timeoutMs: 12000 });
+    const sent = await bridge.sendText({ peerId, text: '.', timeoutMs: 12000, silent: true });
     if (!sent || !sent.ok) return { ok: false, error: (sent && sent.error) || 'ارسال نقطه ناموفق بود' };
     if (!sent.mid) return { ok: false, error: sent.warning || 'شناسه نقطه پیدا نشد', sent_mid: null };
-    await new Promise(r => setTimeout(r, 250));
+    await new Promise(r => setTimeout(r, 150));
     const removed = await bridge.deleteMessages(peerId, [sent.mid], true);
     if (!removed.ok) {
       return {
@@ -699,11 +838,19 @@ JS_INSTALL = r"""
       }
       if (name === 'pin_message' || name === 'unpin_message') {
         const mid = Number(a.message_id);
-        if (!Number.isFinite(mid)) return fail('شناسه پیام برای پین مشخص نیست.');
+        const serverId = bridge.toServerMsgId(a.message_id);
+        if (!Number.isFinite(mid) || serverId === null || serverId <= 0) return fail('شناسه پیام برای پین مشخص نیست.');
         const can = await m.appPeersManager.canPinMessage(pid);
         if (!can) return fail('حساب پل اجازه پین کردن در این گروه را ندارد.');
-        await run(m.appMessagesManager.updatePinnedMessage(pid, mid, name === 'unpin_message', true, false), 15000, name);
-        return { ok: true, action: name, message_id: mid };
+        const peerInput = await bridge.getPeerInput(pid);
+        if (!peerInput) return fail('گفتگو در حافظه ایتا وب پیدا نشد؛ چند لحظه بعد دوباره تلاش کنید.');
+        const pinRes = await run(m.apiManager.invokeApi('messages.updatePinnedMessage', {
+          peer: peerInput, id: serverId, unpin: name === 'unpin_message', silent: false,
+        }), 15000, name);
+        try {
+          if (pinRes) m.apiUpdatesManager.processUpdateMessage(pinRes, { ignoreSyncLoading: true });
+        } catch (e) {}
+        return { ok: true, action: name, message_id: mid, server_id: serverId };
       }
       if (name === 'sync_locks') {
         return await bridge.syncLocks(pid, a.flags || {});
@@ -866,24 +1013,22 @@ JS_INSTALL = r"""
           }
         }
         if (!quoted) {
-          try {
-            const qm = await bridge.getMsg(peerId, rid);
-            if (qm && qm._ !== 'messageEmpty' && !qm.deleted) quoted = bridge.shape(qm);
-          } catch (e) {}
-        }
-        if (!quoted) {
-          try {
-            const recent = await m.appMessagesManager.getHistory({ peerId, limit: 100 });
-            for (const rm of (recent && recent.history) || []) {
-              try {
-                const qm = await bridge.getMsg(peerId, rm);
-                if (qm && qm._ !== 'messageEmpty' && !qm.deleted && qm.id !== null && qm.id !== undefined && String(qm.id) === String(rid)) {
-                  quoted = bridge.shape(qm);
-                  break;
-                }
-              } catch (e) {}
-            }
-          } catch (e) {}
+          // Reply headers may carry the per-channel server id while the web
+          // cache is keyed by the ``2^32 + id`` mid (or vice versa); try both.
+          const lookup = [rid];
+          const ridNum = Number(rid);
+          if (Number.isFinite(ridNum)) {
+            lookup.push(ridNum >= CHANNEL_MID_OFFSET ? ridNum - CHANNEL_MID_OFFSET : ridNum + CHANNEL_MID_OFFSET);
+          }
+          for (const candidate of lookup) {
+            try {
+              const qm = await bridge.getMsg(peerId, candidate);
+              if (qm && qm._ !== 'messageEmpty' && !qm.deleted) {
+                quoted = bridge.shape(qm);
+                break;
+              }
+            } catch (e) {}
+          }
         }
         if (quoted) {
           reply = {
@@ -1175,15 +1320,19 @@ class BridgeRunner:
         reply_to_mid: Optional[int] = None,
         timeout_ms: int = 15000,
     ) -> Dict[str, Any]:
-        # Eitaa Web's sendText sends plain text, so remove markdown markers
-        # (``**bold**``, tables) before sending; dashboard rendering keeps them.
+        # Eitaa Web's markdown markers are stripped first; the actual bold
+        # formatting is added as a native ``messageEntityBold`` entity in the
+        # page script so every Herby message renders bold in Eitaa clients.
         raw_text = str(text or "")
         plain = strip_markdown(raw_text)
-        clean_text = plain if plain.strip() else raw_text
+        clean_text = plain if plain.strip() else raw_text.strip()
+        if len(clean_text) > MAX_EITAA_LENGTH:
+            clean_text = clean_text[: MAX_EITAA_LENGTH - 1].rstrip() + "…"
         arg: Dict[str, Any] = {
             "peerId": int(peer_id),
             "text": clean_text,
             "timeoutMs": int(timeout_ms),
+            "bold": True,
         }
         if reply_to_mid is not None:
             arg["replyToMid"] = int(reply_to_mid)
@@ -1191,7 +1340,23 @@ class BridgeRunner:
             res = await self.js(JS_SEND, arg)
         except Exception as exc:
             return {"ok": False, "error": _preview(exc, 300)}
-        return self._norm_js_result(res)
+        out = self._norm_js_result(res)
+        if out.get("ok"):
+            try:
+                record_sent(
+                    str(peer_id),
+                    clean_text,
+                    {
+                        "message_id": (
+                            out.get("id")
+                            if out.get("id") is not None
+                            else out.get("mid")
+                        )
+                    },
+                )
+            except Exception as exc:  # pragma: no cover - logging guard
+                logger.debug("record_sent failed: %s", exc)
+        return out
 
     async def _run_action(self, peer_id: int, action: Dict[str, Any]) -> Dict[str, Any]:
         act = dict(action or {})
@@ -1855,8 +2020,18 @@ class BridgeRunner:
                         if is_message:
                             # Always reply to the asker's own message (the
                             # triggering message), never to an older message
-                            # they may have quoted.
-                            reply_mid = m_mid_int
+                            # they may have quoted.  The raw TL API expects the
+                            # plain per-channel server id, not Eitaa Web's
+                            # ``4294967296 + id`` mid.
+                            raw_sid = to_int(raw.get("id"))
+                            if raw_sid is not None:
+                                reply_mid = raw_sid
+                            elif m_mid_int is not None:
+                                reply_mid = (
+                                    m_mid_int - 4294967296
+                                    if m_mid_int >= 4294967296
+                                    else m_mid_int
+                                )
                         sent_res = await self._send_text(
                             peer_id, reply_text, reply_to_mid=reply_mid
                         )
