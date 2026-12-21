@@ -318,6 +318,8 @@ def enqueue_photo(
     filename: str = "",
     chat_id: Optional[str] = None,
     reply_to_mid: Optional[int] = None,
+    width: Optional[int] = None,
+    height: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Queue a generated photo (base64) for the signed-in Eitaa account."""
 
@@ -333,6 +335,10 @@ def enqueue_photo(
     }
     if reply_to_mid is not None:
         item["reply_to_mid"] = int(reply_to_mid)
+    if width:
+        item["width"] = int(width)
+    if height:
+        item["height"] = int(height)
     return enqueue_outbox(item)
 
 

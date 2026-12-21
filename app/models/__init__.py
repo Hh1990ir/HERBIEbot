@@ -15,6 +15,16 @@ from app.models.wordfilter import WordFilter
 from app.models.ai import AIConversation
 from app.models.invite import InviteLink
 from app.models.stats import GroupStat
+from app.models.features import (
+    ActivityLog,
+    ApiSetting,
+    AudioGeneration,
+    ErrorLog,
+    GroupMemory,
+    ImageGeneration,
+    MemberEvent,
+    ScheduledAction,
+)
 
 __all__ = [
     "Base",
@@ -33,4 +43,12 @@ __all__ = [
     "AIConversation",
     "InviteLink",
     "GroupStat",
+    "GroupMemory",
+    "ScheduledAction",
+    "ImageGeneration",
+    "AudioGeneration",
+    "ApiSetting",
+    "ErrorLog",
+    "ActivityLog",
+    "MemberEvent",
 ]

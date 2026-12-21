@@ -26,6 +26,7 @@ class WordFilter(Base, TimestampMixin):
     case_insensitive: Mapped[bool] = mapped_column(Boolean, default=True)
     persian_normalized: Mapped[bool] = mapped_column(Boolean, default=True)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    category: Mapped[str] = mapped_column(String(30), default="other", nullable=False)
 
     group = relationship("Group", back_populates="word_filters")
 

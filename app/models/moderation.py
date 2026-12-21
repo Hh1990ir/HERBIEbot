@@ -67,5 +67,7 @@ class Restriction(Base, TimestampMixin):
     until_date: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     created_by: Mapped[str] = mapped_column(String, nullable=False)
     reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    lifted_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    lift_reason: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     group = relationship("Group", back_populates="restrictions")

@@ -45,5 +45,7 @@ class AutoReply(Base, TimestampMixin):
     cooldown_seconds: Mapped[int] = mapped_column(Integer, default=30)
     min_role: Mapped[str] = mapped_column(String, default="REGULAR_MEMBER")
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    delay_seconds: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    reply_to_original: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
 
     group = relationship("Group", back_populates="auto_replies")

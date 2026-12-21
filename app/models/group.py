@@ -37,6 +37,10 @@ class Group(Base, TimestampMixin):
     invite_links = relationship("InviteLink", back_populates="group", cascade="all, delete-orphan")
     bans = relationship("Ban", back_populates="group", cascade="all, delete-orphan")
     restrictions = relationship("Restriction", back_populates="group", cascade="all, delete-orphan")
+    memories = relationship("GroupMemory", back_populates="group", cascade="all, delete-orphan")
+    scheduled_actions = relationship(
+        "ScheduledAction", back_populates="group", cascade="all, delete-orphan"
+    )
 
     def __repr__(self) -> str:
         return f"<Group telegram_id={self.telegram_id} title={self.title!r}>"
@@ -60,6 +64,7 @@ class GroupConfig(Base, TimestampMixin):
     ai_config: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
     stats_prefs: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
     reputation_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
+    feature_settings: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
 
     group = relationship("Group", back_populates="config")
 

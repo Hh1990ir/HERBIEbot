@@ -46,10 +46,8 @@ data/
 *.log
 logs/
 
-# Alembic
-alembic/versions/*.py
-!alembic/versions/__init__.py
-!alembic/versions/0001_initial.py
+# Alembic (migration files MUST be committed so deployments can run them)
+alembic/versions/__pycache__/
 
 # Uploads / media
 uploads/

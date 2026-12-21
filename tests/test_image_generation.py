@@ -516,8 +516,11 @@ def test_bridge_outbox_processes_photo_item(tmp_path, monkeypatch):
         mime="image/png",
         filename="herby.png",
         reply_to_mid=55,
+        width=640,
+        height=480,
     )
     assert item["queued"] is True and item["kind"] == "photo"
+    assert item["width"] == 640 and item["height"] == 480
 
     asyncio.run(runner.process_outbox())
     assert bridge_service.read_outbox_items() == []
@@ -534,8 +537,8 @@ def test_bridge_outbox_processes_photo_item(tmp_path, monkeypatch):
             "caption": "🎨 **تصویر**",
             "mime": "image/png",
             "filename": "herby.png",
-            "width": None,
-            "height": None,
+            "width": 640,
+            "height": 480,
             "reply_to_mid": 55,
         }
     ]
