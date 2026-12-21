@@ -551,6 +551,16 @@ async def handle_text_command(
         return CommandResult(reply=fun_service.get_fact(), intent=intent)
     if intent == "fun_hafez":
         return CommandResult(reply=fun_service.get_hafez(), intent=intent)
+    if intent == "fun_quote":
+        return CommandResult(reply=fun_service.get_daily_quote(), intent=intent)
+    if intent == "fun_weather":
+        return CommandResult(
+            reply=await fun_service.get_weather(parsed.text_arg or ""), intent=intent
+        )
+    if intent == "fun_math":
+        return CommandResult(
+            reply=fun_service.get_math(parsed.text_arg or ""), intent=intent
+        )
     if intent == "fun_currency":
         return CommandResult(reply=await fun_service.get_currency(), intent=intent)
     if intent == "fun_bourse":

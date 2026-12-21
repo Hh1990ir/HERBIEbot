@@ -107,8 +107,18 @@ _COMMAND_TOKENS: Dict[str, str] = {
     "help": "راهنما",
     "reload": "لود",
     "joke": "جوک",
+    "jokes": "جوک",
+    "lotife": "لطیفه",
+    "latife": "لطیفه",
     "fact": "فکت",
+    "facts": "فکت",
     "fuck": "فکت",
+    "danestani": "دانستنی",
+    "quote": "عبارت",
+    "quotes": "عبارت",
+    "daily": "روزانه",
+    "weather": "هوا",
+    "forecast": "هوا",
     "ghoflkon": "قفل کن",
 }
 
@@ -553,12 +563,217 @@ def _is_show_rules(low: str) -> bool:
     )
 
 
+# ---------------------------------------------------------------------------
+# Daily quote / joke / fact helpers
+# ---------------------------------------------------------------------------
+
+_QUOTE_FILL = r"(?:یه|یک|برام|برایم|برای|من|لطفا|لطفاً|بگو|بگید|بده|بدهید|بفرست|نشان\s+بده|را|رو|امروز|الان)"
+_QUOTE_HEAD = r"(?:عبارت|عرض|جمله|سخن|نقل\s*قول|نقلقول)"
+_QUOTE_DAY = r"(?:روزانه|روزمره|روز|امروز|حکیمانه|زیبا|قشنگ|کوتاه|تازه|انگیزشی|امیدبخش)"
+
+
+def _is_quote_command(low_cmd: str) -> bool:
+    return bool(
+        re.fullmatch(
+            rf"(?:{_QUOTE_FILL}\s+)*(?:{_QUOTE_HEAD}(?:\s+{_QUOTE_DAY})*|روزمره|روزانه)"
+            rf"(?:\s+{_QUOTE_FILL})*",
+            low_cmd,
+        )
+    )
+
+
+_BASE_FILLERS = {
+    "یه", "یک", "برام", "برایم", "برای", "من", "واسه", "لطفا", "لطفاً",
+    "بگو", "بگید", "بگویید", "بده", "بدهید", "بفرست", "بفرستید", "نشان",
+    "را", "رو", "از", "این", "اینو", "اون", "اونو", "دیگه", "کن", "کنید",
+}
+_JOKE_FILLERS = _BASE_FILLERS | {
+    "کوتاه", "قشنگ", "بامزه", "خنده", "دار", "خندهدار", "خنده‌دار",
+    "جالب", "باحال", "جدید", "امروز", "الان", "واقعی", "قربون", "شیرین",
+}
+_FACT_FILLERS = _BASE_FILLERS | {
+    "کوتاه", "قشنگ", "جالب", "باحال", "جدید", "علمی", "واقعی", "جدی",
+    "امروز", "الان", "قابل", "توجه", "شگفت", "انگیز", "شگفتانگیز",
+}
+
+
+def _strip_command_fillers(text: str, fillers: set[str]) -> str:
+    tokens = [t for t in text.split() if t]
+    while tokens and tokens[0] in fillers:
+        tokens.pop(0)
+    while tokens and tokens[-1] in fillers:
+        tokens.pop()
+    return " ".join(tokens)
+
+
+def _is_joke_command(low_cmd: str) -> bool:
+    core = _strip_command_fillers(low_cmd, _JOKE_FILLERS)
+    return core in {"جوک", "لطیفه", "جوک خنده دار", "جوک خنده‌دار"}
+
+
+def _is_fact_command(low_cmd: str) -> bool:
+    core = _strip_command_fillers(low_cmd, _FACT_FILLERS)
+    return core in {
+        "فکت", "دانستنی", "ایا میدانستید", "ایا میدانید", "میدانستید",
+        "فکت علمی", "فکت جالب",
+    }
+
+
+# ---------------------------------------------------------------------------
+# Weather command helper
+# ---------------------------------------------------------------------------
+
+_WEATHER_PREFIX = (
+    r"(?:آب\s*و\s*هوای|آب\s*و\s*هوا|وضعیت\s+هوای|وضعیت\s+هوا|"
+    r"اوضاع\s+هوای|اوضاع\s+هوا|دمای\s+هوای|دمای\s+هوا|دمای|هوای|هوا)"
+)
+_WEATHER_TAILS = (
+    "چطوره", "چطور است", "چگونه است", "چطوری", "چیه", "چیست", "چی هست",
+    "چند است", "چنده", "چقدره", "بگو", "بگید", "بده", "بدهید", "بفرست",
+    "نشان بده", "را بگو", "رو بگو", "امروز", "الان", "فردا", "این هفته",
+    "لطفا", "لطفاً", "را", "رو",
+)
+_WEATHER_BAD_WORDS = {
+    "سرد", "سرده", "گرم", "گرمه", "شده", "هست", "است", "بود", "میشه",
+    "میشود", "می‌شود", "بارونی", "بارانی", "بارون", "بارونیه", "باران",
+    "بارونه", "آفتابی", "آفتابیه", "برفی", "برفیه", "برف", "ابری", "ابریه",
+    "مه", "خنک", "داغ", "شرجی", "خیلی", "چقدر", "چطور", "چطوری", "چرا",
+    "که", "ولی", "اما", "میاد", "می‌آید", "میباره", "می‌بارد", "داره",
+    "دارد", "عوض", "تغییر", "بدن", "اتاق", "خونه", "خانه", "بیرون",
+}
+
+
+def _parse_weather_command(low_cmd: str) -> Tuple[bool, Optional[str]]:
+    match = re.fullmatch(rf"(?:(?:امروز|الان|فردا)\s+)?{_WEATHER_PREFIX}(?:\s+(.*))?", low_cmd)
+    if not match:
+        return False, None
+    arg = (match.group(1) or "").strip()
+    arg = re.sub(r"^(?:در|از|برای|تو|توی|in|for)\s+", "", arg).strip()
+    changed = True
+    while changed and arg:
+        changed = False
+        for tail in _WEATHER_TAILS:
+            if arg == tail or arg.endswith(" " + tail):
+                arg = "" if arg == tail else arg[: -(len(tail) + 1)].strip()
+                changed = True
+                break
+    if not arg:
+        return True, None
+    tokens = arg.split()
+    if len(tokens) > 6 or len(arg) > 60:
+        return False, None
+    if any(token.casefold() in _WEATHER_BAD_WORDS for token in tokens):
+        return False, None
+    return True, arg
+
+
+# ---------------------------------------------------------------------------
+# Math command helper
+# ---------------------------------------------------------------------------
+
+_ALLOWED_MATH_IDS = {
+    "sqrt", "abs", "round", "floor", "ceil", "sin", "cos", "tan", "asin",
+    "acos", "atan", "log", "ln", "log10", "log2", "exp", "factorial",
+    "pi", "e", "tau",
+}
+
+
+def _parse_math_request(raw: str) -> Optional[str]:
+    text = _strip_bot_address((raw or "").strip())
+    if not text:
+        return None
+    text = text.translate(_PERSIAN_DIGITS).strip()
+    match = re.match(
+        r"^(?:حساب\s*کن(?:ید)?|محاسبه\s*کن(?:ید)?|محاسبه|حساب|کالک|"
+        r"calc|calculate|compute|math)\s*[:=]?\s*(.+)$",
+        text,
+        flags=re.IGNORECASE,
+    )
+    explicit = False
+    if match:
+        candidate = match.group(1).strip()
+        explicit = True
+    else:
+        candidate = text
+
+    candidate = re.sub(r"[?؟!.\s]+$", "", candidate).strip()
+    previous = None
+    while candidate and candidate != previous:
+        previous = candidate
+        candidate = re.sub(
+            r"\s*(?:چند\s*(?:می\s*شود|می‌شود|میشه|میشود|است|هست|بود)|"
+            r"چقدر\s*(?:می\s*شود|می‌شود|میشه|میشود|هست|است)|"
+            r"برابر\s*چند(?:\s*(?:است|میشه|میشود))?|چنده|چقدره|چیه|چیست|"
+            r"چی\s*هست|هست|است)\s*$",
+            "",
+            candidate,
+            flags=re.IGNORECASE,
+        ).strip()
+        candidate = re.sub(r"\s*=\s*$", "", candidate).strip()
+        candidate = re.sub(r"[?؟!]+\s*$", "", candidate).strip()
+    if not candidate:
+        return None
+
+    probe = candidate
+    for pattern, repl in (
+        (r"به\s*علاوه|بعلاوه", "+"),
+        (r"ضرب\s*در|ضربدر", "*"),
+        (r"تقسیم\s*بر|تقسیم", "/"),
+        (r"منهای|منها", "-"),
+        (r"ریشه\s*دوم|ریشه|جذر", "sqrt"),
+        (r"فاکتوریل", "factorial"),
+        (r"سینوس", "sin"),
+        (r"کسینوس", "cos"),
+        (r"تانژانت", "tan"),
+        (r"لگاریتم", "log"),
+        (r"قدر\s*مطلق", "abs"),
+        (r"π", "pi"),
+        (r"√\s*(?:\d+(?:\.\d+)?|\([^()]*\))", "sqrt"),
+    ):
+        probe = re.sub(pattern, repl, probe, flags=re.IGNORECASE)
+
+    looks_arith = bool(re.search(r"[+\-*/^%×÷−!]", probe))
+    identifiers = re.findall(r"[A-Za-z_]+", probe)
+    if any(ident.casefold() not in _ALLOWED_MATH_IDS for ident in identifiers):
+        return None
+    if not re.fullmatch(r"[0-9A-Za-z_+\-*/%^().,\s]+", probe):
+        return None
+    if not looks_arith and not identifiers:
+        return None
+    if not explicit:
+        if len(candidate) > 40:
+            return None
+        # Do not treat dates like 2026-12-21 or 1402/05/12 as calculations.
+        if re.fullmatch(r"\d{2,4}[-/]\d{1,2}[-/]\d{1,2}", probe.replace(" ", "")):
+            return None
+    if explicit:
+        # Explicit trigger with a non-math sentence is left to the AI.
+        if not looks_arith and not identifiers and not re.fullmatch(r"\d+(?:\.\d+)?", probe.strip()):
+            return None
+    return candidate
+
+
+def _preprocess_phrases(text: str) -> str:
+    """Rewrite common multi-word Finglish/English phrases to Persian."""
+
+    text = re.sub(r"\bquote\s+of\s+the\s+day\b", "عبارت روزانه", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bdaily\s+quote\b", "عبارت روزانه", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bab\s*o\s+havaye\b", "هوای", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bab\s*o\s+hava\b", "هوا", text, flags=re.IGNORECASE)
+    text = re.sub(r"\babo\s*havaye\b", "هوای", text, flags=re.IGNORECASE)
+    text = re.sub(r"\babo\s*hava\b", "هوا", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bhavaye\b", "هوای", text, flags=re.IGNORECASE)
+    text = re.sub(r"\bhava\b", "هوا", text, flags=re.IGNORECASE)
+    return text
+
+
 def parse_natural(text: str, chat_id: Optional[str] = None) -> ParsedCommand:
     raw = (text or "").strip()
     raw_answer = _answer_normalize(raw)
     normalized = _normalize(raw)
     low = normalized.casefold()
-    low_cmd = _canonical_command(_strip_bot_address(low))
+    stripped_low = _strip_bot_address(low)
+    low_cmd = _canonical_command(_preprocess_phrases(stripped_low))
     compact = _compact(low_cmd)
     base = {"group": chat_id, "raw": raw}
 
@@ -635,6 +850,10 @@ def parse_natural(text: str, chat_id: Optional[str] = None) -> ParsedCommand:
     # ------------------------------------------------------------------
     # 2) Short utility commands (whole-sentence matches only)
     # ------------------------------------------------------------------
+    math_expr = _parse_math_request(raw)
+    if math_expr is not None:
+        return _intent_result("fun_math", text_arg=math_expr, **base)
+
     if low_cmd in {"راهنما", "کمک", "دستورات", "دستورها", "منو", "پنل", "panel", "?"} or re.fullmatch(
         r"(?:راهنما|کمک|دستورات)\s+(?:هربی|ربات)", low_cmd
     ):
@@ -643,15 +862,17 @@ def parse_natural(text: str, chat_id: Optional[str] = None) -> ParsedCommand:
     if _is_group_stats(low_cmd):
         return _intent_result("group_stats", **base)
 
-    if low_cmd in {"جوک", "لطیفه", "یک جوک", "یه جوک", "جوک بگو", "یک جوک بگو"}:
+    is_weather, weather_city = _parse_weather_command(low_cmd)
+    if is_weather:
+        return _intent_result("fun_weather", text_arg=weather_city, **base)
+
+    if _is_quote_command(low_cmd):
+        return _intent_result("fun_quote", **base)
+    if _is_joke_command(low_cmd):
         return _intent_result("fun_joke", **base)
     if low_cmd in {"فال", "فال حافظ", "حافظ", "فال بگو", "یک فال", "یه فال"}:
         return _intent_result("fun_hafez", **base)
-    if low_cmd in {
-        "فکت", "fact", "facts", "دانستنی", "یک فکت", "یه فکت", "فکت بگو",
-        "یک فکت بگو", "یه فکت بگو", "یک فکت بگو برایم", "برام یک فکت بگو",
-        "ایا میدانستید", "ایا میدانید", "میدانستید",
-    }:
+    if _is_fact_command(low_cmd):
         return _intent_result("fun_fact", **base)
     if low_cmd in {"بورس", "بورسی", "قیمت بورس", "بورس چطوره", "بورس چطور است"}:
         return _intent_result("fun_bourse", **base)
@@ -954,9 +1175,13 @@ HELP_SECTIONS: List[Dict[str, object]] = [
         ],
     },
     {
-        "title": "🎲 سرگرمی و امتیازدهی (الهام‌گرفته از DIGI ANTI)",
+        "title": "🎲 سرگرمی، آب‌وهوا و محاسبه (الهام‌گرفته از DIGI ANTI)",
         "commands": [
-            "«جوک» / «فکت» / «فال حافظ» / «ارز» / «بورس» / «اخبار»",
+            "«جوک» / «یه جوک بگو» / «فکت» / «یه فکت بگو» / «فال حافظ»",
+            "«عبارت روزانه» / «عرض روزانه» / «جمله روزمره» → نقل‌قول روز",
+            "«هوا تهران» / «آب و هوای استانبول» / «weather London» → وضعیت هوا و پیش‌بینی ۳ روزه هر شهر یا کشور",
+            "«۲+۲» / «حساب کن (۱۲+۳)*۴» / «جذر ۱۶» / «فاکتوریل ۵» → محاسبه دقیق و امن",
+            "«ارز» / «بورس» / «اخبار»",
             "«+ @user» / «- @user» / «لیست امتیاز»",
             "«لود» → بررسی آماده‌بودن هربی",
         ],
