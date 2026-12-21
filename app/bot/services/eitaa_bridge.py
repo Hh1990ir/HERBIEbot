@@ -309,6 +309,33 @@ def enqueue_action(
     )
 
 
+def enqueue_photo(
+    group_id: Optional[str],
+    image_b64: str,
+    *,
+    caption: str = "",
+    mime: str = "image/jpeg",
+    filename: str = "",
+    chat_id: Optional[str] = None,
+    reply_to_mid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Queue a generated photo (base64) for the signed-in Eitaa account."""
+
+    item: Dict[str, Any] = {
+        "kind": "photo",
+        "group_id": str(group_id) if group_id else None,
+        "chat_id": str(chat_id) if chat_id else None,
+        "caption": str(caption or ""),
+        "text": str(caption or ""),
+        "image_b64": str(image_b64 or ""),
+        "mime": str(mime or "image/jpeg"),
+        "filename": str(filename or ""),
+    }
+    if reply_to_mid is not None:
+        item["reply_to_mid"] = int(reply_to_mid)
+    return enqueue_outbox(item)
+
+
 def read_outbox_items() -> List[Dict[str, Any]]:
     directory = bridge_outbox_dir()
     if not directory.exists():

@@ -753,6 +753,124 @@ def _parse_math_request(raw: str) -> Optional[str]:
     return candidate
 
 
+# ---------------------------------------------------------------------------
+# Image generation command helper
+# ---------------------------------------------------------------------------
+
+_IMAGE_NOUN = (
+    r"(?:عکس|تصویر|نقاشی|طرح|aks|ax|tasvir|naghashi|"
+    r"images?|pictures?|photos?|pics?|drawings?|paintings?|artwork|art)"
+)
+_IMAGE_VERB = (
+    r"(?:بساز(?:ید|ین|د)?|درست\s*کن(?:ید|ین)?|بکش(?:ید|ین)?|"
+    r"تولید\s*کن(?:ید|ین)?|رندر\s*کن(?:ید|ین)?|"
+    r"besaz(?:id|in|ad)?|bekesh(?:id|in)?|bekash(?:id|in)?|"
+    r"draw|create|generate|make)"
+)
+_IMAGE_FILL = (
+    r"(?:یه|یک|برام|برایم|برای|من|لطفا|لطفاً|بگو|بگید|yek|ye|baram|please)"
+)
+_IMAGE_FROM = r"(?:از|az|of|from)"
+_IMAGE_BAD_PROMPTS = {
+    "این", "اون", "اینو", "اونو", "همین", "قبلی", "چیه", "چیست", "چی",
+    "رو", "را", "عکس", "تصویر", "نقاشی", "طرح", "this", "that", "it",
+}
+
+
+def _clean_image_prompt(value: Optional[str]) -> Optional[str]:
+    prompt = " ".join(str(value or "").split()).strip()
+    prompt = prompt.strip("«»\"'“”`")
+    prompt = re.sub(
+        r"\s+(?:رو|را|لطفا|لطفاً|please)\s*$", "", prompt, flags=re.IGNORECASE
+    ).strip()
+    prompt = prompt.strip("«»\"'“”`.,،؛;:!؟?")
+    if len(prompt) < 2:
+        return None
+    if prompt.casefold() in _IMAGE_BAD_PROMPTS:
+        return None
+    return prompt[:500]
+
+
+def _parse_image_command(raw: str) -> Tuple[bool, Optional[str]]:
+    """Detect explicit «عکس ... بساز» / "draw an image of ..." requests.
+
+    Returns ``(True, prompt)`` for a valid image command, ``(True, None)`` when
+    the user asked for an image without describing it, and ``(False, None)``
+    for ordinary conversation mentioning photos.
+    """
+
+    text = _strip_bot_address(_answer_normalize(raw or "").strip())
+    text = text.replace("ي", "ی").replace("ك", "ک").translate(_PERSIAN_DIGITS)
+    text = re.sub(r"\s+", " ", text).strip().strip("،؛;.!؟?")
+    if not text:
+        return False, None
+    fill = rf"(?:{_IMAGE_FILL}\s+)*"
+
+    # «عکس بساز» / «یه نقاشی بکش»
+    if re.fullmatch(
+        rf"{fill}{_IMAGE_NOUN}\s+{_IMAGE_VERB}", text, flags=re.IGNORECASE
+    ):
+        return True, None
+
+    # «عکس بساز از یک گربه فضانورد»
+    match = re.fullmatch(
+        rf"{fill}{_IMAGE_NOUN}\s+{_IMAGE_VERB}\s+(?:{_IMAGE_FROM}\s+)?(.+)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        return True, _clean_image_prompt(match.group(1))
+
+    # «یه عکس از یک گربه فضانورد بساز» / «عکس گربه بکش»
+    match = re.fullmatch(
+        rf"{fill}{_IMAGE_NOUN}\s+(?:{_IMAGE_FROM}\s+)?(.+?)\s+"
+        rf"(?:رو\s+|را\s+)?{_IMAGE_VERB}",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        return True, _clean_image_prompt(match.group(1))
+
+    # «از یک گربه فضانورد عکس بساز»
+    match = re.fullmatch(
+        rf"{fill}{_IMAGE_FROM}\s+(.+?)\s+(?:رو\s+|را\s+)?{_IMAGE_NOUN}\s+{_IMAGE_VERB}",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        return True, _clean_image_prompt(match.group(1))
+
+    # «بساز یه عکس» / «draw an image» / «generate a picture» (no prompt yet)
+    if re.fullmatch(
+        rf"{fill}{_IMAGE_VERB}\s+(?:(?:یه|یک|an?|the)\s+)?{_IMAGE_NOUN}",
+        text,
+        flags=re.IGNORECASE,
+    ):
+        return True, None
+
+    # «بساز یه عکس از گربه» / «draw an image of a cat» / «create a picture of ...»
+    match = re.fullmatch(
+        rf"{fill}{_IMAGE_VERB}\s+(?:(?:یه|یک|an?|the)\s+)?{_IMAGE_NOUN}\s+"
+        rf"(?:{_IMAGE_FROM}\s+)?(.+)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        return True, _clean_image_prompt(match.group(1))
+
+    # «draw me a cat» / «draw a sunset over the sea»
+    match = re.fullmatch(
+        r"(?:please\s+)?(?:draw|generate|create)\s+(?:me\s+)?(.+)",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        prompt = _clean_image_prompt(match.group(1))
+        if prompt:
+            return True, prompt
+    return False, None
+
+
 def _preprocess_phrases(text: str) -> str:
     """Rewrite common multi-word Finglish/English phrases to Persian."""
 
@@ -865,6 +983,10 @@ def parse_natural(text: str, chat_id: Optional[str] = None) -> ParsedCommand:
     is_weather, weather_city = _parse_weather_command(low_cmd)
     if is_weather:
         return _intent_result("fun_weather", text_arg=weather_city, **base)
+
+    is_image, image_prompt = _parse_image_command(raw)
+    if is_image:
+        return _intent_result("fun_image", text_arg=image_prompt, **base)
 
     if _is_quote_command(low_cmd):
         return _intent_result("fun_quote", **base)
@@ -1181,6 +1303,7 @@ HELP_SECTIONS: List[Dict[str, object]] = [
             "«عبارت روزانه» / «عرض روزانه» / «جمله روزمره» → نقل‌قول روز",
             "«هوا تهران» / «آب و هوای استانبول» / «weather London» → وضعیت هوا و پیش‌بینی ۳ روزه هر شهر یا کشور",
             "«۲+۲» / «حساب کن (۱۲+۳)*۴» / «جذر ۱۶» / «فاکتوریل ۵» → محاسبه دقیق و امن",
+            "«عکس از یک گربه فضانورد بساز» / «draw an image of a cat» → ساخت و ارسال تصویر با هوش مصنوعی NVIDIA NIM",
             "«ارز» / «بورس» / «اخبار»",
             "«+ @user» / «- @user» / «لیست امتیاز»",
             "«لود» → بررسی آماده‌بودن هربی",

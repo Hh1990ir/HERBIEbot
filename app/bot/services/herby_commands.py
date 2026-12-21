@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.handlers.natural import HELP_TEXT, parse_natural
 from app.bot.services import fun as fun_service
+from app.bot.services import image_gen as image_service
 from app.bot.services.formatting import fa_digits, fa_number
 from app.bot.services.locks import (
     GROUP_MEMBER_RIGHTS,
@@ -560,6 +561,20 @@ async def handle_text_command(
     if intent == "fun_math":
         return CommandResult(
             reply=fun_service.get_math(parsed.text_arg or ""), intent=intent
+        )
+    if intent == "fun_image":
+        image_prompt = (parsed.text_arg or "").strip()
+        if not image_prompt:
+            return CommandResult(reply=image_service.IMAGE_USAGE, intent=intent)
+        outcome = await image_service.generate_image_for_command(
+            image_prompt, gateway=ollama, from_reply=True
+        )
+        return CommandResult(
+            reply=outcome.caption,
+            intent=intent,
+            applied=outcome.ok,
+            actions=[outcome.action] if outcome.action else [],
+            detail=dict(outcome.detail or {}),
         )
     if intent == "fun_currency":
         return CommandResult(reply=await fun_service.get_currency(), intent=intent)

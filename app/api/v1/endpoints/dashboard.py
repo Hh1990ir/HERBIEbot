@@ -1085,8 +1085,11 @@ async def api_chat(payload: ChatRequest, db: AsyncSession = Depends(get_db)):
             for item in (result.actions or [])
             if isinstance(item, dict) and item.get("action")
         ]
+        from app.bot.services.image_gen import public_action
+
+        public_actions = [public_action(item) for item in actions]
         if actions:
-            detail["actions"] = actions
+            detail["actions"] = public_actions
         queued_actions: List[Dict[str, Any]] = []
         if group is not None and actions:
             for action in actions:
@@ -1100,11 +1103,22 @@ async def api_chat(payload: ChatRequest, db: AsyncSession = Depends(get_db)):
                     }
                 )
             detail["queued_actions"] = queued_actions
+        photo_caption_queued = any(
+            action.get("action") == "send_photo"
+            and action.get("caption_from_reply")
+            and qa.get("queued")
+            for action, qa in zip(actions, queued_actions)
+        )
         if payload.send_to_group and group is not None:
-            send_res = _queue_group_send(group, result.reply)
-            sent_to_group = bool(send_res.get("ok"))
-            detail["send_result"] = send_res
-            detail["queued_to_group"] = sent_to_group
+            if photo_caption_queued:
+                sent_to_group = True
+                detail["queued_to_group"] = True
+                detail["queued_photo_caption"] = True
+            else:
+                send_res = _queue_group_send(group, result.reply)
+                sent_to_group = bool(send_res.get("ok"))
+                detail["send_result"] = send_res
+                detail["queued_to_group"] = sent_to_group
         elif payload.send_to_group and group is None:
             detail["send_error"] = "برای ارسال به گروه، ابتدا یک گروه انتخاب کنید."
 
@@ -1113,7 +1127,7 @@ async def api_chat(payload: ChatRequest, db: AsyncSession = Depends(get_db)):
             intent=result.intent,
             applied=result.applied,
             sent_to_group=sent_to_group,
-            actions=actions,
+            actions=public_actions,
             detail=detail,
         )
     finally:

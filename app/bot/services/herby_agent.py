@@ -269,6 +269,34 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "generate_image",
+            "description": (
+                "Create a brand-new image from a text prompt with NVIDIA NIM "
+                "(FLUX.2 Klein) and send it to the group as a photo. Call this "
+                "whenever the user asks to draw, make, create or generate a "
+                "picture/image/photo. Write a clear visual prompt (English "
+                "works best: subject, setting, style, lighting). Never use "
+                "sexual, violent or otherwise unsafe subjects."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": "Detailed visual description of the image to generate.",
+                    },
+                    "caption": {
+                        "type": "string",
+                        "description": "Optional short Persian caption shown under the photo.",
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
 ]
 
 _MANAGEMENT_TOOLS = {
@@ -341,7 +369,9 @@ def build_agent_system_prompt(
         "فارسی مناسب همان گروه بنویس و در rules قرار بده.\n"
         "۵) lock_group همه ۷ مجوز اعضای عادی را می‌بندد؛ unlock_group دقیقاً ۴ مجوز (ارسال پیام، فوروارد، رسانه، استیکر) را باز می‌کند.\n"
         "۶) پس از اجرای ابزارها، نتیجه واقعی را در یک پاسخ کوتاه فارسی به کاربر گزارش بده.\n"
-        "۷) اگر پاسخ عمومی را نمی‌دانی صادقانه بگو «اطلاع دقیقی ندارم» و حدس نزن.\n"
+        "۷) اگر کاربر خواست عکس/تصویر/نقاشی بسازد، ابزار generate_image را با یک پرامپت "
+        "تصویری دقیق (ترجیحاً انگلیسی) فراخوانی کن و بعد کوتاه بگو تصویر ساخته و ارسال شد.\n"
+        "۸) اگر پاسخ عمومی را نمی‌دانی صادقانه بگو «اطلاع دقیقی ندارم» و حدس نزن.\n"
         f"\nاطلاعات فعلی گروه:\n"
         f"- نام فعلی: «{group.title}»\n"
         f"- شناسه: {group.telegram_id} • نوع: {group.type}\n"
@@ -543,6 +573,38 @@ async def _execute_tool(
             "message": "یادداشت در حافظه پایدار گروه ذخیره شد.",
             "detail": {"note": note},
             "actions": [],
+        }
+
+    if tool == "generate_image":
+        from app.bot.services.image_gen import generate_image_for_command
+
+        prompt = " ".join(
+            str(args.get("prompt") or args.get("description") or args.get("text") or "").split()
+        ).strip()
+        caption = " ".join(str(args.get("caption") or "").split()).strip() or None
+        if not prompt:
+            return {
+                "ok": False,
+                "message": "توضیح تصویر خالی است؛ یک پرامپت تصویری دقیق بنویس.",
+                "detail": {"error": "empty_image_prompt"},
+                "actions": [],
+            }
+        outcome = await generate_image_for_command(
+            prompt, caption=caption, from_reply=False
+        )
+        if not outcome.ok or not outcome.action:
+            return {
+                "ok": False,
+                "message": outcome.caption,
+                "detail": {"error": "image_generation_failed", "prompt": prompt},
+                "actions": [],
+            }
+        detail = dict(outcome.detail or {})
+        return {
+            "ok": True,
+            "message": "تصویر ساخته شد و برای ارسال به گروه آماده است.",
+            "detail": detail,
+            "actions": [outcome.action],
         }
 
     return {

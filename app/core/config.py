@@ -69,6 +69,22 @@ class Settings(BaseSettings):
     )
     NVIDIA_TIMEOUT_SECONDS: float = 35.0
 
+    # Free NVIDIA NIM image generation (FLUX.2 Klein).  Image generation is
+    # available whenever NVIDIA_API_KEY is set; extra fields in the request
+    # body are rejected by the endpoint, so only ``prompt`` is sent.
+    IMAGE_GENERATION_ENABLED: bool = Field(
+        True, description="Enable image generation commands/tools globally"
+    )
+    NVIDIA_IMAGE_ENABLED: bool = Field(
+        True, description="Enable NVIDIA NIM image generation when API key is set"
+    )
+    NVIDIA_IMAGE_URL: str = (
+        "https://ai.api.nvidia.com/v1/genai/black-forest-labs/flux.2-klein-4b"
+    )
+    NVIDIA_IMAGE_MODEL: str = "black-forest-labs/flux.2-klein-4b"
+    NVIDIA_IMAGE_TIMEOUT_SECONDS: float = 60.0
+    NVIDIA_IMAGE_MAX_PROMPT_CHARS: int = 800
+
     # OpenCode inference (OpenAI-compatible OAuth/API key gateway)
     OPENCODE_ENABLED: bool = Field(True, description="Enable OpenCode inference when token/key is set")
     OPENCODE_API_KEY: str = ""

@@ -1070,9 +1070,21 @@ async def process_group_event(
     ]
     sent = False
     send_result: Dict[str, Any] = {}
+    photo_caption_pending = any(
+        isinstance(item, dict)
+        and item.get("action") == "send_photo"
+        and item.get("caption_from_reply")
+        for item in actions
+    )
     # Bridge events are answered by the bridge itself (a real MTProto reply to
     # the triggering message); only non-bridge callers queue an outbox send.
-    if event.send_to_group and not event.bridge and result.reply:
+    # For generated photos the caption on the photo replaces the text reply.
+    if (
+        event.send_to_group
+        and not event.bridge
+        and result.reply
+        and not photo_caption_pending
+    ):
         sent, send_result = await _send_to_group(group, result.reply)
         if sent:
             group.bot_is_admin = True
@@ -1123,7 +1135,9 @@ async def process_group_event(
         }
     )
     if actions:
-        detail["actions"] = actions
+        from app.bot.services.image_gen import public_action
+
+        detail["actions"] = [public_action(item) for item in actions]
     return ChatbotResult(
         handled=True,
         event=event.event,

@@ -548,6 +548,161 @@ JS_INSTALL = r"""
     return { ok: false, error: lastError };
   };
 
+  bridge.sendPhoto = async (arg) => {
+    const m = mgr();
+    const peerId = Number(arg.peerId);
+    if (!Number.isFinite(peerId) || peerId >= 0) return { ok: false, error: 'شناسه گفتگو نامعتبر است.' };
+    const b64 = String((arg.image_b64 || arg.b64 || '')).replace(/\s+/g, '');
+    if (!b64) return { ok: false, error: 'داده تصویر برای ارسال خالی است.' };
+    let bytes;
+    try {
+      const bin = atob(b64);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    } catch (e) {
+      return { ok: false, error: 'داده تصویر نامعتبر است.' };
+    }
+    if (!bytes.length) return { ok: false, error: 'داده تصویر خالی است.' };
+    const mime = String(arg.mime || 'image/jpeg');
+    const name = String(arg.name || arg.filename || (mime === 'image/png' ? 'herby.png' : 'herby.jpg'));
+    const caption = String(arg.caption === null || arg.caption === undefined ? '' : arg.caption);
+    const width = Math.max(1, Math.min(8000, Number(arg.width) || 1024));
+    const height = Math.max(1, Math.min(8000, Number(arg.height) || 1024));
+    const file = new File([bytes], name, { type: mime });
+    const input = await bridge.getPeerInput(peerId);
+    if (!input) return { ok: false, error: 'گفتگو در حافظه ایتا وب پیدا نشد؛ چند لحظه بعد دوباره تلاش کنید.' };
+    let before = [];
+    try {
+      const h = await Promise.race([
+        m.appMessagesManager.getHistory({ peerId, limit: 8 }),
+        new Promise(resolve => setTimeout(() => resolve(null), 8000)),
+      ]);
+      before = ((h && h.history) || []).map(String);
+    } catch (e) {}
+    const known = new Set(before);
+    const opts = {
+      file,
+      peerId,
+      isMedia: true,
+      caption,
+      entities: (arg.bold === false || !caption)
+        ? []
+        : [{ _: 'messageEntityBold', offset: 0, length: caption.length }],
+      width,
+      height,
+    };
+    let replyServerId = null;
+    if (arg.replyToMid !== null && arg.replyToMid !== undefined && arg.replyToMid !== '') {
+      replyServerId = bridge.toServerMsgId(arg.replyToMid);
+      if (replyServerId !== null && replyServerId > 0) opts.replyToMsgId = replyServerId;
+    }
+    let sendError = null;
+    let sendResult = null;
+    try {
+      sendResult = await Promise.race([
+        Promise.resolve(m.appMessagesManager.sendFile(opts)),
+        new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT sendFile')), 20000)),
+      ]);
+    } catch (e) {
+      sendError = String((e && (e.type || e.message)) || e);
+    }
+    if (!sendError && sendResult && sendResult.promise && typeof sendResult.promise.then === 'function') {
+      try {
+        await Promise.race([
+          Promise.resolve(sendResult.promise),
+          new Promise((_, reject) => setTimeout(() => reject(new Error('TIMEOUT upload')), 60000)),
+        ]);
+      } catch (e) {
+        sendError = String((e && (e.type || e.message)) || e);
+      }
+    }
+    // The pending message uses a fractional mid (e.g. 4295005347.0001) and is
+    // replaced by the real server mid once the upload/send settles, so poll
+    // history briefly to learn the real id (needed for later delete/reply).
+    let pendingMid = null;
+    const sentMsg = sendResult && (sendResult.message || sendResult);
+    if (sentMsg && typeof sentMsg === 'object' && sentMsg.mid !== undefined && sentMsg.mid !== null) {
+      pendingMid = String(sentMsg.mid);
+    }
+    const isPendingMid = (value) => {
+      const s = String(value || '');
+      if (!s || s.indexOf('.') !== -1) return true;
+      const n = Number(s);
+      return !Number.isFinite(n) || !Number.isInteger(n);
+    };
+    let found = null;
+    const deadline = Date.now() + 15000;
+    while (Date.now() < deadline) {
+      let hist = [];
+      try {
+        const h = await m.appMessagesManager.getHistory({ peerId, limit: 12 });
+        hist = ((h && h.history) || []).map(String);
+      } catch (e) { hist = []; }
+      let candidate = null;
+      for (const mid of hist) {
+        if (known.has(mid)) continue;
+        candidate = mid;
+        break;
+      }
+      if (!candidate && pendingMid && !known.has(pendingMid)) candidate = pendingMid;
+      if (!candidate) {
+        await new Promise(r => setTimeout(r, 450));
+        continue;
+      }
+      if (isPendingMid(candidate)) {
+        pendingMid = candidate;
+        await new Promise(r => setTimeout(r, 450));
+        continue;
+      }
+      let msg = null;
+      try { msg = await bridge.getMsg(peerId, candidate); } catch (e) {}
+      if (msg && bridge.isOutgoing(msg)) {
+        const realId = Number.isFinite(Number(msg.id)) ? Number(msg.id) : null;
+        found = {
+          mid: String(msg.mid !== undefined && msg.mid !== null ? msg.mid : candidate),
+          id: realId,
+          server_id: realId,
+          text: typeof msg.message === 'string' ? msg.message : caption,
+          media: Boolean(msg.media),
+        };
+        break;
+      }
+      pendingMid = candidate;
+      await new Promise(r => setTimeout(r, 450));
+    }
+    if (!found && pendingMid && !isPendingMid(pendingMid)) {
+      let msg = null;
+      try { msg = await bridge.getMsg(peerId, pendingMid); } catch (e) {}
+      if (msg && bridge.isOutgoing(msg)) {
+        const realId = Number.isFinite(Number(msg.id)) ? Number(msg.id) : null;
+        found = {
+          mid: String(msg.mid !== undefined && msg.mid !== null ? msg.mid : pendingMid),
+          id: realId,
+          server_id: realId,
+          text: typeof msg.message === 'string' ? msg.message : caption,
+          media: Boolean(msg.media),
+        };
+      }
+    }
+    if (found) {
+      return {
+        ok: true,
+        mid: found.mid,
+        id: found.id,
+        server_id: found.server_id,
+        unverified: found.id === null,
+        caption,
+        bold: caption.length > 0,
+        replyToMid: replyServerId,
+        warning: found.id === null ? 'تصویر ارسال شد ولی شناسه سرور از پاسخ دریافت نشد.' : null,
+      };
+    }
+    if (sendError) {
+      return { ok: false, error: sendError, caption, bold: caption.length > 0 };
+    }
+    return { ok: false, error: 'نتیجه ارسال تصویر از ایتا وب دریافت نشد؛ چند لحظه بعد دوباره تلاش کنید.' };
+  };
+
   bridge.deleteMessages = async (peerId, mids, revoke) => {
     const m = mgr();
     const rawList = (mids || []).filter(v => v !== null && v !== undefined && v !== '');
@@ -791,6 +946,19 @@ JS_INSTALL = r"""
       if (name === 'send_message') {
         const sent = await bridge.sendText({ peerId: pid, text: a.text, replyToMid: a.reply_to_mid });
         return sent;
+      }
+      if (name === 'send_photo') {
+        return await bridge.sendPhoto({
+          peerId: pid,
+          b64: a.image_b64 || a.b64 || '',
+          caption: a.caption || a.text || '',
+          mime: a.mime,
+          name: a.filename,
+          width: a.width,
+          height: a.height,
+          replyToMid: a.reply_to_mid,
+          bold: a.bold !== false,
+        });
       }
       if (name === 'delete_message') {
         const mids = Array.isArray(a.message_ids) ? a.message_ids : (a.message_id !== undefined && a.message_id !== null ? [a.message_id] : []);
@@ -1065,6 +1233,7 @@ JS_CHAT = "(peerId) => window.__herbyBridge.getChat(peerId)"
 JS_ADMINS = "(peerId) => window.__herbyBridge.getAdmins(peerId)"
 JS_POLL = "(arg) => window.__herbyBridge.pollPeer(arg)"
 JS_SEND = "(arg) => window.__herbyBridge.sendText(arg)"
+JS_PHOTO = "(arg) => window.__herbyBridge.sendPhoto(arg)"
 JS_HEARTBEAT = "(peerId) => window.__herbyBridge.heartbeat(peerId)"
 JS_DELETE = "(arg) => window.__herbyBridge.deleteMessages(arg.peerId, arg.mids, true)"
 JS_EXEC = "(arg) => window.__herbyBridge.executeAction(arg.peerId, arg.action)"
@@ -1358,11 +1527,99 @@ class BridgeRunner:
                 logger.debug("record_sent failed: %s", exc)
         return out
 
+    async def _send_photo(
+        self,
+        peer_id: int,
+        image_b64: str,
+        *,
+        caption: str = "",
+        mime: str = "image/jpeg",
+        filename: str = "",
+        width: Optional[int] = None,
+        height: Optional[int] = None,
+        reply_to_mid: Optional[int] = None,
+        timeout_ms: int = 115000,
+    ) -> Dict[str, Any]:
+        """Upload a generated image through the signed-in Eitaa Web account.
+
+        The caption is stripped of markdown and sent bold via a native
+        ``messageEntityBold`` entity.  Returns the real ``mid``/``id`` once
+        Eitaa Web swaps the temporary pending message for the server message.
+        """
+
+        raw_caption = str(caption or "")
+        plain = strip_markdown(raw_caption)
+        clean_caption = plain if plain.strip() else raw_caption.strip()
+        if len(clean_caption) > MAX_EITAA_LENGTH:
+            clean_caption = clean_caption[: MAX_EITAA_LENGTH - 1].rstrip() + "…"
+        b64 = "".join(str(image_b64 or "").split())
+        if not b64:
+            return {"ok": False, "error": "داده تصویر برای ارسال خالی است."}
+        mime = str(mime or "image/jpeg").strip() or "image/jpeg"
+        if not filename:
+            filename = "herby-image.png" if mime == "image/png" else "herby-image.jpg"
+        arg: Dict[str, Any] = {
+            "peerId": int(peer_id),
+            "b64": b64,
+            "mime": mime,
+            "name": filename,
+            "caption": clean_caption,
+            "bold": True,
+            "width": int(width) if width else 1024,
+            "height": int(height) if height else 1024,
+        }
+        if reply_to_mid is not None:
+            arg["replyToMid"] = int(reply_to_mid)
+        try:
+            res = await self.js(JS_PHOTO, arg)
+        except Exception as exc:
+            return {"ok": False, "error": _preview(exc, 300)}
+        out = self._norm_js_result(res)
+        if out.get("ok"):
+            try:
+                record_sent(
+                    str(peer_id),
+                    clean_caption or "🎨 تصویر هربی",
+                    {
+                        "message_id": (
+                            out.get("id")
+                            if out.get("id") is not None
+                            else out.get("mid")
+                        )
+                    },
+                )
+            except Exception as exc:  # pragma: no cover - logging guard
+                logger.debug("record_sent failed: %s", exc)
+        return out
+
     async def _run_action(self, peer_id: int, action: Dict[str, Any]) -> Dict[str, Any]:
         act = dict(action or {})
         name = str(act.get("action") or "").strip()
         if not name:
             return {"ok": False, "error": "نام اقدام مشخص نیست."}
+        if name == "send_photo":
+            res = await self._send_photo(
+                peer_id,
+                str(act.get("image_b64") or act.get("b64") or ""),
+                caption=str(act.get("caption") or act.get("text") or ""),
+                mime=str(act.get("mime") or "image/jpeg"),
+                filename=str(act.get("filename") or ""),
+                width=to_int(act.get("width")),
+                height=to_int(act.get("height")),
+                reply_to_mid=to_int(act.get("reply_to_mid")),
+            )
+            out = self._norm_js_result(res)
+            out.setdefault("action", name)
+            if out.get("ok"):
+                logger.info(
+                    "Action ok peer=%s action=%s mid=%s", peer_id, name, out.get("mid")
+                )
+            else:
+                logger.warning(
+                    "Action failed peer=%s action=%s error=%s",
+                    peer_id, name, out.get("error"),
+                )
+            return out
         try:
             if name == "sync_locks":
                 profile = str(act.get("profile") or "").strip().lower()
@@ -1500,6 +1757,26 @@ class BridgeRunner:
                 result["ok"] = bool(res.get("ok"))
                 if not result["ok"] and not result.get("error"):
                     result["error"] = "ارسال پیام ناموفق بود."
+            elif kind == "photo":
+                caption = str(item.get("caption") or item.get("text") or "")
+                res = await self._send_photo(
+                    peer_id,
+                    str(item.get("image_b64") or ""),
+                    caption=caption,
+                    mime=str(item.get("mime") or "image/jpeg"),
+                    filename=str(item.get("filename") or ""),
+                    width=to_int(item.get("width")),
+                    height=to_int(item.get("height")),
+                    reply_to_mid=to_int(item.get("reply_to_mid")),
+                )
+                result.update(res)
+                local_id = res.get("id")
+                if local_id is not None:
+                    result["message_id"] = local_id
+                result["id"] = item_id
+                result["ok"] = bool(res.get("ok"))
+                if not result["ok"] and not result.get("error"):
+                    result["error"] = "ارسال تصویر ناموفق بود."
             elif kind == "action":
                 action = item.get("action") if isinstance(item.get("action"), dict) else {}
                 res = await self._run_action(peer_id, action)
@@ -1518,6 +1795,8 @@ class BridgeRunner:
             if result["ok"]:
                 if kind == "send":
                     summary = f"پیام از صف پل ارسال شد (mid={result.get('mid')})."
+                elif kind == "photo":
+                    summary = f"تصویر از صف پل ارسال شد (mid={result.get('mid')})."
                 else:
                     summary = f"اقدام «{result.get('action') or kind}» از صف پل اجرا شد."
             else:
@@ -1527,10 +1806,18 @@ class BridgeRunner:
                     "group_id": group_id,
                     "kind": "outbox" if result["ok"] else "outbox_error",
                     "note": _preview(summary, 240),
-                    "text": _preview(item.get("text"), 160) if kind == "send" else None,
+                    "text": (
+                        _preview(item.get("caption") or item.get("text"), 160)
+                        if kind in ("send", "photo")
+                        else None
+                    ),
                     "intent": f"outbox:{kind}" if kind != "action" else f"outbox:{result.get('action') or 'action'}",
-                    "sent": bool(result["ok"]) if kind == "send" else False,
-                    "reply": _preview(item.get("text"), 200) if kind == "send" else None,
+                    "sent": bool(result["ok"]) if kind in ("send", "photo") else False,
+                    "reply": (
+                        _preview(item.get("caption") or item.get("text"), 200)
+                        if kind in ("send", "photo")
+                        else None
+                    ),
                     "error": None if result["ok"] else _preview(result.get("error"), 200),
                 }
             )
@@ -1975,24 +2262,65 @@ class BridgeRunner:
                     reply_mid: Optional[int] = None
                     reply_error: Optional[str] = None
                     action_results: List[Dict[str, Any]] = []
+                    trigger_server_id: Optional[int] = None
+                    if is_message:
+                        # The raw TL API expects the plain per-channel server id,
+                        # not Eitaa Web's ``4294967296 + id`` mid.
+                        raw_sid = to_int(raw.get("id"))
+                        if raw_sid is not None:
+                            trigger_server_id = raw_sid
+                        elif m_mid_int is not None:
+                            trigger_server_id = (
+                                m_mid_int - 4294967296
+                                if m_mid_int >= 4294967296
+                                else m_mid_int
+                            )
+                    photo_caption_sent = False
                     # Execute real account actions before replying so the reply
                     # can mention a real failure instead of claiming success.
                     if bridge_mode and raw_actions:
                         for act in raw_actions:
                             if not isinstance(act, dict) or not act.get("action"):
                                 continue
+                            if (
+                                str(act.get("action")) == "send_photo"
+                                and trigger_server_id is not None
+                                and not act.get("reply_to_mid")
+                            ):
+                                act = dict(act)
+                                act["reply_to_mid"] = trigger_server_id
                             ares = await self._run_action(peer_id, act)
+                            action_ok = bool(ares.get("ok"))
                             action_results.append(
                                 {
                                     "action": ares.get("action") or act.get("action"),
-                                    "ok": bool(ares.get("ok")),
+                                    "ok": action_ok,
                                     "error": (
                                         _preview(ares.get("error"), 200)
-                                        if not ares.get("ok")
+                                        if not action_ok
+                                        else None
+                                    ),
+                                    "mid": (
+                                        str(ares.get("mid"))
+                                        if ares.get("mid") is not None
                                         else None
                                     ),
                                 }
                             )
+                            if (
+                                action_ok
+                                and (ares.get("action") or act.get("action")) == "send_photo"
+                                and act.get("caption_from_reply")
+                            ):
+                                photo_caption_sent = True
+                                sent_ok = True
+                                photo_server_id = to_int(
+                                    ares.get("id")
+                                    if ares.get("id") is not None
+                                    else ares.get("mid")
+                                )
+                                if photo_server_id is not None:
+                                    reply_mid = photo_server_id
                         logger.info(
                             "Actions group=%s results=%s",
                             group_id,
@@ -2016,22 +2344,17 @@ class BridgeRunner:
                             reply_text.rstrip()
                             + f"\n⚠️ اجرای واقعی در ایتا ناموفق بود: {failed_text}"
                         )
-                    if bridge_mode and isinstance(reply_text, str) and reply_text.strip():
+                    if (
+                        bridge_mode
+                        and isinstance(reply_text, str)
+                        and reply_text.strip()
+                        and not photo_caption_sent
+                    ):
                         if is_message:
                             # Always reply to the asker's own message (the
                             # triggering message), never to an older message
-                            # they may have quoted.  The raw TL API expects the
-                            # plain per-channel server id, not Eitaa Web's
-                            # ``4294967296 + id`` mid.
-                            raw_sid = to_int(raw.get("id"))
-                            if raw_sid is not None:
-                                reply_mid = raw_sid
-                            elif m_mid_int is not None:
-                                reply_mid = (
-                                    m_mid_int - 4294967296
-                                    if m_mid_int >= 4294967296
-                                    else m_mid_int
-                                )
+                            # they may have quoted.
+                            reply_mid = trigger_server_id
                         sent_res = await self._send_text(
                             peer_id, reply_text, reply_to_mid=reply_mid
                         )
