@@ -24,6 +24,7 @@ Thumbs.db
 herby.db
 herby.db-shm
 herby.db-wal
+herby.db-journal
 *.sqlite
 *.sqlite3
 .env

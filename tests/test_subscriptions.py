@@ -273,7 +273,7 @@ def test_pv_free_plan_skips_optional_steps(tmp_path, monkeypatch, db_factory):
     monkeypatch.setenv("EITAA_BRIDGE_OUTBOX_DIR", str(tmp_path / "outbox"))
     user = f"72{uuid.uuid4().int % 1000000:06d}"
 
-    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None):
+    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None, token=None):
         return {
             "ok": True,
             "file_path": str(tmp_path / f"{entry.get('id')}.mp4"),

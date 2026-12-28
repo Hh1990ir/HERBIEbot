@@ -63,8 +63,34 @@ PV_MENU_STATUSES = (
     "awaiting_destination_link",
     "awaiting_tag",
 )
+# Request states where a download is actually running or waiting to send; the
+# user can still cancel the whole request or a single numbered item here.
+PV_LIVE_STATUSES = PV_MENU_STATUSES + ("downloading", "queued")
 
 _CANCEL_WORDS = {"لغو", "انصراف", "کنسل", "لغو کن", "cancel"}
+# Words that cancel (or stop) the whole current download request.
+_CANCEL_ALL_WORDS = _CANCEL_WORDS | {
+    "توقف", "استاپ", "stop", "لغو دانلود", "لغو همه", "لغو کل", "لغو تمام",
+    "توقف دانلود", "متوقف کن", "لغو کن همه",
+}
+# Status/list request words (exact match after Persian normalisation).
+_STATUS_WORDS = {
+    "وضعیت دانلود", "وضعیت دانلودها", "دانلودها", "دانلود ها", "صف دانلود",
+    "وضعیت صف", "لیست دانلود", "دانلودهای من", "downloads", "download status",
+    "downloads status", "status",
+}
+# Item-cancel patterns: «لغو 14»، «لغو شماره 14»، «لغو پست 14»، «لغو ویدیو 14».
+_CANCEL_ITEM_RE = re.compile(
+    r"(?:لغو|کنسل|انصراف|توقف|استاپ|cancel|stop)\s*(?:کردن)?\s*"
+    r"(?:شماره|پست|ویدیو|ویدئو|فایل|آیتم|ایتم|قسمت|item|#)?\s*(\d+)"
+)
+# Reverse form: «14 رو لغو کن»، «پست 14 را لغو کن».
+_CANCEL_ITEM_REV_RE = re.compile(
+    r"(?:شماره|پست|ویدیو|ویدئو|فایل|آیتم|ایتم|قسمت|item|#)?\s*(\d+)\s*"
+    r"(?:رو|را|و)?\s*(?:لغو|کنسل|انصراف|توقف|استاپ|cancel|stop)"
+)
+# Persian/Arabic digits -> ASCII so «لغو ۱۴» and «14 رو لغو کن» both parse.
+_DIGIT_TRANS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
 # Strict help triggers: an exact match (after Persian normalisation) so ordinary
 # chat is never hijacked.  "کمک"/"help" both work as the user requested.
 _HELP_WORDS = {
@@ -463,6 +489,7 @@ def download_item_dict(item: PvDownloadItem) -> Dict[str, Any]:
         "sent_at": _iso(item.sent_at),
         "error": item.error,
         "created_at": _iso(item.created_at),
+        "cancellable": str(item.status or "") in pv_downloader.CANCELLABLE_ITEM_STATUSES,
     }
 
 
@@ -769,6 +796,161 @@ async def _active_download_request(
             .limit(1)
         )
     ).scalar_one_or_none()
+
+
+async def _live_download_request(
+    db: AsyncSession, contact: PrivateChatContact
+) -> Optional[PvDownloadRequest]:
+    """The request the user can still act on (a menu, or a running download).
+
+    A menu request is returned as-is; otherwise the newest request that still
+    has at least one *cancellable* item (pending/downloading/queued/…​) is
+    returned so the chat can list numbers and cancel a specific post.  A fully
+    sent/failed/cancelled request is never returned, so ordinary chat is not
+    hijacked once the download is over.
+    """
+
+    menu = await _active_download_request(db, contact)
+    if menu is not None:
+        return menu
+    item = (
+        await db.execute(
+            select(PvDownloadItem)
+            .where(
+                PvDownloadItem.contact_id == contact.id,
+                PvDownloadItem.status.in_(pv_downloader.CANCELLABLE_ITEM_STATUSES),
+            )
+            .order_by(PvDownloadItem.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if item is None:
+        return None
+    return await db.get(PvDownloadRequest, item.request_id)
+
+
+def _parse_cancel_target(text: str) -> Optional[Tuple[str, Optional[int]]]:
+    """Parse a cancel command.
+
+    Returns ``("all", None)`` to cancel the whole request, ``("item", n)`` to
+    cancel item number *n*, or ``None`` when the text is not a cancel command.
+    Persian/Arabic digits are folded to ASCII so «لغو ۱۴» works too.
+    """
+
+    raw = _normalize_persian(text).casefold()
+    if not raw:
+        return None
+    raw = raw.translate(_DIGIT_TRANS)
+    if raw in {_normalize_persian(w).casefold() for w in _CANCEL_ALL_WORDS}:
+        return ("all", None)
+    if len(raw) > 40:
+        return None
+    match = _CANCEL_ITEM_RE.search(raw) or _CANCEL_ITEM_REV_RE.search(raw)
+    if match:
+        try:
+            return ("item", int(match.group(1)))
+        except (TypeError, ValueError):
+            return None
+    return None
+
+
+def _is_status_request(text: str) -> bool:
+    """True only for an exact status/list request (never partial)."""
+
+    return _normalize_persian(text).casefold() in {
+        _normalize_persian(w).casefold() for w in _STATUS_WORDS
+    }
+
+
+_DOWNLOAD_STATUS_LABELS = {
+    "pending": "در انتظار",
+    "downloading": "در حال دانلود",
+    "downloaded": "دانلود شد",
+    "uploading": "در حال ارسال",
+    "queued": "در صف ارسال",
+    "retrying": "در انتظار تلاش دوباره",
+    "sent": "ارسال شد ✅",
+    "failed": "ناموفق ❌",
+    "cancelled": "لغو شد 🚫",
+}
+
+
+async def _request_items(
+    db: AsyncSession, request: PvDownloadRequest
+) -> List[PvDownloadItem]:
+    return (
+        await db.execute(
+            select(PvDownloadItem)
+            .where(PvDownloadItem.request_id == request.id)
+            .order_by(PvDownloadItem.position.asc())
+        )
+    ).scalars().all()
+
+
+def _download_status_text(items: List[PvDownloadItem]) -> str:
+    if not items:
+        return "هنوز پستی برای این درخواست انتخاب نشده است."
+    lines = [f"📋 وضعیت دانلود ({len(items)} پست):"]
+    for item in items:
+        num = int(item.position or 0)
+        label = _DOWNLOAD_STATUS_LABELS.get(str(item.status or ""), str(item.status or ""))
+        title = str(item.title or item.source_url or "بدون عنوان")[:60]
+        lines.append(f"{num}) «{title}» — {label}")
+    lines.append("برای لغو یک پست، شمارهٔ آن را بفرست: مثلاً «لغو 14». برای لغو کل «لغو».")
+    return "\n".join(lines)
+
+
+async def _handle_status_command(
+    db: AsyncSession, request: PvDownloadRequest
+) -> Tuple[str, str]:
+    items = await _request_items(db, request)
+    return (_download_status_text(items), "download_status")
+
+
+async def _handle_cancel_command(
+    db: AsyncSession,
+    contact: PrivateChatContact,
+    request: PvDownloadRequest,
+    text: str,
+) -> Tuple[str, str]:
+    """Cancel the whole download or a single numbered post (chat side)."""
+
+    target = _parse_cancel_target(text) or ("all", None)
+    mode, number = target
+    if mode == "all":
+        summary = await pv_downloader.cancel_download_request(
+            db, request, reason="توسط کاربر در پیوی لغو شد."
+        )
+        await db.commit()
+        return (
+            f"🚫 دانلود لغو شد. {int(summary.get('cancelled_items') or 0)} مورد از صف حذف شد "
+            "(فایل‌هایی که هنوز ارسال نشده بودند ارسال نمی‌شوند).",
+            "download_cancelled",
+        )
+    items = await _request_items(db, request)
+    wanted = int(number or 0)
+    item = next((i for i in items if int(i.position or 0) == wanted), None)
+    if item is None:
+        return (
+            f"پستی با شمارهٔ {wanted} پیدا نشد. برای دیدن شماره‌ها «وضعیت دانلود» را بفرست.",
+            "download_cancel_invalid",
+        )
+    outcome = await pv_downloader.cancel_download_item(
+        db, item, reason="توسط کاربر در پیوی لغو شد."
+    )
+    await db.commit()
+    if not outcome.get("ok"):
+        return (
+            f"مورد شمارهٔ {wanted} قبلاً تمام یا لغو شده بود و قابل لغو نیست.",
+            "download_cancel_noop",
+        )
+    title = str(item.title or item.source_url or "")[:60]
+    return (
+        f"🚫 پست شمارهٔ {wanted} «{title}» لغو شد"
+        + (" (دانلود در حال اجرا هم متوقف شد)" if outcome.get("was_downloading") else "")
+        + ". اگر هنوز ارسال نشده بود، از صف ارسال هم حذف شد.",
+        "download_item_cancelled",
+    )
 
 
 def _entry_line(index: int, entry: Dict[str, Any]) -> str:
@@ -1158,6 +1340,12 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
         "«دانلود https://youtu.be/XXXX» یا «پست‌های اینستاگرام https://instagram.com/Page». "
         "برای لغو کار جاری «لغو» را بفرست."
     )
+    if bool(getattr(settings_row, "downloader_enabled", False)) and bool(settings.PV_DOWNLOADER_ENABLED):
+        lines.append(
+            "🛑 لغو و توقف دانلود: در هر مرحله با «لغو» کل درخواست لغو می‌شود. برای لغو یک پست "
+            "خاص (حتی وسط دانلود)، «وضعیت دانلود» را بفرست تا شماره‌ها را ببینی، سپس مثلاً "
+            "«لغو 14» را بفرست تا همان پست شمارهٔ ۱۴ متوقف و از صف ارسال حذف شود."
+        )
     lines.append(
         "📎 پیام‌های غیرمتنی (عکس/ویدیو/فایل/صوت) تحلیل نمی‌شوند؛ برای ارسال فایل از "
         "«دانلود ویدیو» استفاده کن."
@@ -1178,9 +1366,11 @@ def _parse_selection(text: str, count: int) -> Optional[List[int]]:
                 start, end = int(parts[0].strip()), int(parts[1].strip())
             except ValueError:
                 continue
-            if start > end:
-                start, end = end, start
-            picked.extend(i for i in range(start, end + 1) if 1 <= i <= count)
+            # Respect the user's direction: «5 تا 1» selects 5,4,3,2,1.
+            step = 1 if start <= end else -1
+            picked.extend(
+                i for i in range(start, end + step, step) if 1 <= i <= count
+            )
         else:
             try:
                 value = int(parts[0].strip())
@@ -1987,6 +2177,16 @@ async def process_private_event(
             elif _is_help_request(text):
                 reply = _help_text(settings_row)
                 intent = "help"
+            elif (live_download := await _live_download_request(db, contact)) is not None and _is_status_request(text):
+                reply, intent = await _handle_status_command(db, live_download)
+                detail["download_request_id"] = live_download.id
+                detail["download_status"] = live_download.status
+            elif active_download is None and live_download is not None and _parse_cancel_target(text) is not None:
+                # A running download (not a menu): cancel the whole request or a
+                # single numbered post right from the chat.
+                reply, intent = await _handle_cancel_command(db, contact, live_download, text)
+                detail["download_request_id"] = live_download.id
+                detail["download_status"] = live_download.status
             elif active_download is not None:
                 reply, intent = await _handle_download_menu(db, contact, active_download, text)
                 detail["download_request_id"] = active_download.id

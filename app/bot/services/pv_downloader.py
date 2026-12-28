@@ -36,6 +36,57 @@ from app.models.private_chat import PvDownloadItem, PvDownloadRequest
 
 logger = logging.getLogger("herby.pv_downloader")
 
+# ---------------------------------------------------------------------------
+# In-flight cancellation registry
+# ---------------------------------------------------------------------------
+# A cancel request (from the PV chat or the dashboard) must be able to stop a
+# download that is already running.  The worker runs yt-dlp as a subprocess
+# keyed by the download *request* id (items in one request download one after
+# another), so a cancel can terminate the currently running process and the
+# worker can skip the item instead of sending it.  Everything lives in the
+# single web-server event loop, so a plain dict/set is safe here.
+_RUNNING_PROCS: Dict[str, Any] = {}
+_CANCELLED_TOKENS: set = set()
+
+# Item statuses that can still be stopped (everything not terminal).  ``sent``,
+# ``failed`` and ``cancelled`` are final and must never be re-opened.
+CANCELLABLE_ITEM_STATUSES: Tuple[str, ...] = (
+    "pending",
+    "downloading",
+    "downloaded",
+    "uploading",
+    "queued",
+    "retrying",
+)
+_TERMINAL_ITEM_STATUSES: Tuple[str, ...] = ("sent", "failed", "cancelled")
+
+
+def request_cancel_token(token: Optional[str]) -> None:
+    """Flag ``token`` (a download request id) as cancelled and kill its process."""
+
+    key = str(token or "").strip()
+    if not key:
+        return
+    _CANCELLED_TOKENS.add(key)
+    proc = _RUNNING_PROCS.get(key)
+    if proc is not None:
+        try:
+            proc.kill()
+        except Exception:  # pragma: no cover - kill guard
+            pass
+
+
+def clear_cancel_token(token: Optional[str]) -> None:
+    key = str(token or "").strip()
+    if key:
+        _CANCELLED_TOKENS.discard(key)
+
+
+def is_cancel_token(token: Optional[str]) -> bool:
+    key = str(token or "").strip()
+    return bool(key) and key in _CANCELLED_TOKENS
+
+
 _URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
 _WWW_RE = re.compile(r"\bwww\.[^\s<>\"']+", re.IGNORECASE)
 _ATTR_RE = re.compile(r"(youtu\.be|youtube\.com|instagram\.com|twitter\.com|x\.com|tiktok\.com|aparat\.com|vimeo\.com|facebook\.com|dailymotion\.com)", re.IGNORECASE)
@@ -366,7 +417,16 @@ def _common_args(*, sleep: bool = False) -> List[str]:
     return args
 
 
-async def _run(args: List[str], *, timeout: int, sleep: bool = False) -> Tuple[int, str, str]:
+async def _run(
+    args: List[str],
+    *,
+    timeout: int,
+    sleep: bool = False,
+    token: Optional[str] = None,
+) -> Tuple[int, str, str]:
+    key = str(token or "").strip()
+    if key and key in _CANCELLED_TOKENS:
+        return 1, "", "cancelled"
     cmd = _base_cmd() + _common_args(sleep=sleep) + list(args)
     try:
         proc = await asyncio.create_subprocess_exec(
@@ -376,6 +436,8 @@ async def _run(args: List[str], *, timeout: int, sleep: bool = False) -> Tuple[i
         )
     except Exception as exc:  # pragma: no cover - spawn guard
         return 1, "", f"اجرای yt-dlp ناموفق بود: {exc}"
+    if key:
+        _RUNNING_PROCS[key] = proc
     try:
         out, err = await asyncio.wait_for(proc.communicate(), timeout=max(10, int(timeout)))
     except asyncio.TimeoutError:
@@ -384,6 +446,11 @@ async def _run(args: List[str], *, timeout: int, sleep: bool = False) -> Tuple[i
         except Exception:
             pass
         return 1, "", "زمان دانلود به پایان رسید."
+    finally:
+        if key:
+            _RUNNING_PROCS.pop(key, None)
+    if key and key in _CANCELLED_TOKENS:
+        return 1, "", "cancelled"
     return (
         int(proc.returncode or 0),
         (out or b"").decode("utf-8", "replace"),
@@ -946,6 +1013,7 @@ async def download_item(
     caption_lang: Optional[str] = None,
     request_id: str = "",
     max_height: Optional[int] = None,
+    token: Optional[str] = None,
 ) -> Dict[str, Any]:
     """Download one entry to disk and return its metadata (no caption yet)."""
 
@@ -954,6 +1022,9 @@ async def download_item(
     url = str(entry.get("url") or "").strip()
     if not url:
         return {"ok": False, "error": "missing_url", "message": "لینک این پست مشخص نیست."}
+    key = str(token or "").strip()
+    if key and key in _CANCELLED_TOKENS:
+        return {"ok": False, "error": "cancelled", "message": "دانلود لغو شد."}
     root = _ensure_root()
     folder = root / (request_id or "tmp")
     folder.mkdir(parents=True, exist_ok=True)
@@ -966,11 +1037,15 @@ async def download_item(
     code, out, err = 1, "", ""
     raw_text = ""
     for index, args in enumerate(attempts):
-        code, out, err = await _run(args, timeout=timeout, sleep=True)
+        if key and key in _CANCELLED_TOKENS:
+            return {"ok": False, "error": "cancelled", "message": "دانلود لغو شد."}
+        code, out, err = await _run(args, timeout=timeout, sleep=True, token=key or None)
         if code == 0:
             raw_text = ""
             break
         raw_text = (err or out or "").strip()
+        if raw_text == "cancelled" or (key and key in _CANCELLED_TOKENS):
+            return {"ok": False, "error": "cancelled", "message": "دانلود لغو شد."}
         # Only bot-check/403/format failures are worth another player client.
         if not is_retryable_download_error(raw_text) and not is_rate_limit_error(raw_text):
             break
@@ -1462,16 +1537,144 @@ async def _finalize_request(db: AsyncSession, request: PvDownloadRequest) -> Non
     request.done_items = sum(1 for i in items if i.status in {"queued", "sent"})
     request.failed_items = sum(1 for i in items if i.status == "failed")
     active = [i for i in items if i.status in _ACTIVE_ITEM_STATUSES]
+    cancelled = sum(1 for i in items if i.status == "cancelled")
     if not items:
         request.status = "failed"
         request.error = request.error or "هیچ پستی برای دانلود انتخاب نشد."
     elif active:
         # Still downloading, or waiting out a rate-limit retry window.
         request.status = "downloading"
+    elif request.status == "cancelled":
+        # A whole-request cancel (or every remaining item cancelled) stays
+        # cancelled even when some items were already sent.
+        request.status = "cancelled"
+    elif cancelled and cancelled == len(items):
+        request.status = "cancelled"
     elif request.failed_items == len(items):
         request.status = "failed"
     else:
         request.status = "queued"
+
+
+async def _item_is_cancelled(db: AsyncSession, item: PvDownloadItem) -> bool:
+    """Re-read only the item's status and report whether it was cancelled.
+
+    Only the ``status`` column is refreshed so pending in-memory fields (path,
+    caption, …) that have not been committed yet are never discarded.
+    """
+
+    try:
+        await db.refresh(item, attribute_names=["status"])
+    except Exception:  # pragma: no cover - detached/row guard
+        return False
+    return str(item.status or "") == "cancelled"
+
+
+def _item_outbox_ids(item: PvDownloadItem) -> List[str]:
+    """All bridge outbox ids queued for this item (single file + parts)."""
+
+    ids: List[str] = []
+    if item.outbox_item_id:
+        ids.append(str(item.outbox_item_id))
+    detail = _item_detail(item)
+    parts = detail.get("parts") if isinstance(detail.get("parts"), list) else None
+    if parts:
+        for part in parts:
+            if isinstance(part, dict) and part.get("outbox_id"):
+                ids.append(str(part["outbox_id"]))
+    return ids
+
+
+def _remove_outbox_ids(ids: List[str]) -> int:
+    """Remove not-yet-sent outbox files for these ids. Returns removed count."""
+
+    wanted = {str(i) for i in (ids or []) if i}
+    if not wanted:
+        return 0
+    removed = 0
+    try:
+        for entry in bridge_service.read_outbox_items():
+            if str(entry.get("id") or "") in wanted:
+                bridge_service.remove_outbox_item(entry)
+                removed += 1
+    except Exception as exc:  # pragma: no cover - filesystem guard
+        logger.debug("Outbox cancel cleanup failed: %s", exc)
+    return removed
+
+
+async def cancel_download_item(
+    db: AsyncSession, item: PvDownloadItem, *, reason: str = "لغو شد."
+) -> Dict[str, Any]:
+    """Stop one downloaded/queued item mid-flight (from the chat or dashboard).
+
+    Removes any not-yet-sent bridge outbox files, kills the in-flight yt-dlp
+    process when this item is the one currently downloading, and marks the item
+    ``cancelled``.  An already-``sent``/``failed``/``cancelled`` item is left
+    untouched (nothing to stop).  Delivery is never faked: a cancelled item is
+    reported as cancelled, never sent.
+    """
+
+    current = str(item.status or "")
+    if current in _TERMINAL_ITEM_STATUSES:
+        return {
+            "ok": False,
+            "status": current,
+            "message": "این مورد قبلاً تمام شده یا لغو شده است.",
+        }
+    was_downloading = current == "downloading"
+    removed = _remove_outbox_ids(_item_outbox_ids(item))
+    item.status = "cancelled"
+    item.error = str(reason or "لغو شد.")[:300]
+    item.outbox_item_id = None
+    detail = _item_detail(item)
+    detail["cancelled_at"] = _now().isoformat()
+    detail["cancel_removed_outbox"] = removed
+    detail["need_resend"] = False
+    item.result_detail = detail
+    if was_downloading:
+        request_cancel_token(item.request_id)
+    await db.flush()
+    request = await db.get(PvDownloadRequest, item.request_id)
+    if request is not None:
+        await _finalize_request(db, request)
+        await db.flush()
+    return {
+        "ok": True,
+        "status": "cancelled",
+        "removed_outbox": removed,
+        "was_downloading": was_downloading,
+    }
+
+
+async def cancel_download_request(
+    db: AsyncSession, request: PvDownloadRequest, *, reason: str = "لغو شد."
+) -> Dict[str, Any]:
+    """Stop every still-active item of a request and cancel the request."""
+
+    request_cancel_token(request.id)
+    items = (
+        await db.execute(
+            select(PvDownloadItem).where(PvDownloadItem.request_id == request.id)
+        )
+    ).scalars().all()
+    cancelled = 0
+    for item in items:
+        if str(item.status or "") in _TERMINAL_ITEM_STATUSES:
+            continue
+        removed = _remove_outbox_ids(_item_outbox_ids(item))
+        item.status = "cancelled"
+        item.error = str(reason or "لغو شد.")[:300]
+        item.outbox_item_id = None
+        detail = _item_detail(item)
+        detail["cancelled_at"] = _now().isoformat()
+        detail["cancel_removed_outbox"] = removed
+        detail["need_resend"] = False
+        item.result_detail = detail
+        cancelled += 1
+    request.status = "cancelled"
+    request.error = str(reason or "لغو شد.")[:300]
+    await db.flush()
+    return {"ok": True, "status": "cancelled", "cancelled_items": cancelled}
 
 
 def _request_destination(request: PvDownloadRequest) -> Optional[Dict[str, Any]]:
@@ -1529,14 +1732,23 @@ def _queue_file(
     )
 
 
-def _part_caption(base_caption: str, index: int, total: int) -> str:
-    """Append a «پارت i از N» note to a part's caption (only when split)."""
+def _part_caption(base_caption: str, index: int, total: int, tag: str = "") -> str:
+    """Build a file caption in order: base caption, then «پارت i از N», then tag.
 
-    caption = base_caption or ""
-    if total <= 1:
-        return caption
-    note = f"📦 پارت {index} از {total}"
-    return f"{caption}\n\n{note}" if caption else note
+    The user's tag always stays last; the «پارت» note sits between the caption
+    and the tag so a split post reads caption → part → tag.
+    """
+
+    blocks: List[str] = []
+    base = str(base_caption or "").strip()
+    if base:
+        blocks.append(base)
+    if total > 1:
+        blocks.append(f"📦 پارت {index} از {total}")
+    extra = str(tag or "").strip()
+    if extra:
+        blocks.append(extra)
+    return "\n\n".join(blocks)
 
 
 def _queue_parts(
@@ -1544,12 +1756,15 @@ def _queue_parts(
     destination: Optional[Dict[str, Any]],
     parts: List[Dict[str, Any]],
     base_caption: str,
+    tag: str = "",
 ) -> List[Dict[str, Any]]:
     """Queue one bridge file per part and return per-part queue records.
 
     ``parts`` entries carry ``path``/``name``/``mime`` and optional ``index`` /
     ``total`` (kept when re-sending only some parts).  Each part gets its own
-    outbox item so the bridge uploads them as separate file messages.
+    outbox item so the bridge uploads them as separate file messages, and the
+    caption is built in order (caption → «پارت i از N» → tag); if a part already
+    carries a caption (a re-send) that exact caption is reused.
     """
 
     total = max(len(parts), max((int(p.get("total") or 0) for p in parts), default=0))
@@ -1557,7 +1772,8 @@ def _queue_parts(
     for position, part in enumerate(parts, start=1):
         index = int(part.get("index") or position)
         part_total = int(part.get("total") or total or len(parts))
-        caption = _part_caption(base_caption, index, part_total)
+        stored_caption = str(part.get("caption") or "").strip()
+        caption = stored_caption or _part_caption(base_caption, index, part_total, tag)
         queued = _queue_file(
             item,
             caption,
@@ -1658,6 +1874,10 @@ async def process_download_queue(
         part_minutes = (request.entries or {}).get("part_minutes")
         part_mb = (request.entries or {}).get("part_mb")
         for item in items:
+            # A cancel from the chat/dashboard may have arrived since the list
+            # was loaded; re-read the row and skip anything already cancelled.
+            if await _item_is_cancelled(db, item):
+                continue
             # A rate-limited item waits out its window; skip until it is due.
             if item.status == "retrying" and not _retry_due(item):
                 continue
@@ -1682,13 +1902,25 @@ async def process_download_queue(
                                 "mime": part.get("mime"),
                                 "index": part.get("index"),
                                 "total": part.get("total"),
+                                # Keep the exact caption the part was built with
+                                # so a re-send does not reorder/re-tag it.
+                                "caption": part.get("caption"),
                             }
                         )
                 if not payload:
                     payload = [
                         {"path": item.file_path, "name": item.file_name, "mime": item.mime_type}
                     ]
-                queued_parts = _queue_parts(item, destination, payload, caption)
+                # Rebuild a part caption in the right order from the stored base
+                # caption (falling back to the item caption with the tag removed).
+                resend_base = str(detail.get("base_caption") or "")
+                if not resend_base:
+                    resend_base = caption
+                    if tag and resend_base.endswith(tag):
+                        resend_base = resend_base[: -len(tag)].rstrip()
+                queued_parts = _queue_parts(
+                    item, destination, payload, resend_base, tag=tag
+                )
             else:
                 item.status = "downloading"
                 await db.commit()
@@ -1699,13 +1931,20 @@ async def process_download_queue(
                     "duration": item.duration_seconds,
                     "is_short": item.is_short,
                 }
+                # Fresh cancel window for this item; a cancel during the
+                # download kills the process and this item is skipped below.
+                clear_cancel_token(request.id)
                 result = await download_item(
                     entry,
                     quality=request.quality or "best",
                     caption_lang=request.caption_lang or "fa",
                     request_id=request.id,
                     max_height=max_height,
+                    token=request.id,
                 )
+                clear_cancel_token(request.id)
+                if await _item_is_cancelled(db, item):
+                    continue
                 if not result.get("ok"):
                     detect_text = (
                         result.get("raw_error")
@@ -1738,20 +1977,21 @@ async def process_download_queue(
                 if result.get("duration") is not None:
                     item.duration_seconds = float(result["duration"])
                 if caption_style == "none":
-                    caption = ""
+                    base_caption = ""
                 elif caption_style == "simple":
-                    caption = str(item.title or "").strip()
+                    base_caption = str(item.title or "").strip()
                 else:
-                    caption = await generate_caption(
+                    base_caption = await generate_caption(
                         engine,
                         title=item.title or "",
                         subtitle_text=str(result.get("subtitle_text") or ""),
                         language=request.caption_lang or "fa",
                         kind="short" if item.is_short else "video",
                     )
-                if tag and caption_style != "none":
-                    caption = compose_caption(caption, tag)
-                item.caption = caption or None
+                tag_text = tag if caption_style != "none" else ""
+                # The stored caption keeps the tag, but each file's caption is
+                # rebuilt in order: caption, then «پارت i از N», then the tag.
+                item.caption = compose_caption(base_caption, tag_text) or None
                 # A file above the Eitaa single-file upload cap is split into
                 # parts (forced); the user picked the part size in the form.
                 parts_payload: List[Dict[str, Any]] = [
@@ -1783,10 +2023,20 @@ async def process_download_queue(
                         continue
                     if split.get("split"):
                         parts_payload = _parts_payload_from_split(list(split.get("parts") or []))
-                item.result_detail = {**_item_detail(item), "need_resend": False}
+                item.result_detail = {
+                    **_item_detail(item),
+                    "need_resend": False,
+                    "base_caption": base_caption,
+                }
                 if header_enabled:
                     _queue_header(item, destination)
-                queued_parts = _queue_parts(item, destination, parts_payload, caption)
+                queued_parts = _queue_parts(
+                    item, destination, parts_payload, base_caption, tag=tag_text
+                )
+            # A cancel may have arrived while we were splitting/queueing; never
+            # mark a cancelled item as queued.
+            if await _item_is_cancelled(db, item):
+                continue
             all_queued = bool(queued_parts) and all(p.get("queued") for p in queued_parts)
             if all_queued:
                 item.outbox_item_id = str(queued_parts[0].get("outbox_id") or "")

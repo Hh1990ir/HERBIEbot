@@ -2998,34 +2998,74 @@ async def api_private_downloads(request: Request, db: AsyncSession = Depends(get
 async def api_private_cancel_download(
     request: Request, request_id: str, db: AsyncSession = Depends(get_db)
 ):
+    """Cancel a whole download request (stops the running download too)."""
+
     principal = _require_global_pv(request)
     row = await db.get(PvDownloadRequest, request_id)
     if row is None:
         raise HTTPException(status_code=404, detail="درخواست دانلود پیدا نشد.")
-    if row.status in {"cancelled", "queued", "failed"}:
-        return {"ok": True, "status": row.status, "note": "این درخواست دیگر فعال نیست."}
-    row.status = "cancelled"
-    row.error = "توسط مدیر لغو شد."
-    items = (
-        await db.execute(
-            select(PvDownloadItem).where(
-                PvDownloadItem.request_id == row.id,
-                PvDownloadItem.status.in_(("pending", "downloading")),
-            )
-        )
-    ).scalars().all()
-    for item in items:
-        item.status = "cancelled"
+    outcome = await pv_downloader.cancel_download_request(
+        db, row, reason="توسط مدیر از داشبورد لغو شد."
+    )
     await db.commit()
     await audit_event(
         db,
         "private.download_cancelled",
         actor=principal,
-        detail={"request_id": request_id, "cancelled_items": len(items)},
+        detail={"request_id": request_id, "cancelled_items": outcome.get("cancelled_items")},
         source="dashboard_private",
     )
     await db.commit()
-    return {"ok": True, "status": "cancelled", "cancelled_items": len(items)}
+    return {
+        "ok": True,
+        "status": "cancelled",
+        "cancelled_items": int(outcome.get("cancelled_items") or 0),
+    }
+
+
+@router.post(
+    "/api/private/downloads/items/{item_id}/cancel",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_cancel_download_item(
+    request: Request, item_id: str, db: AsyncSession = Depends(get_db)
+):
+    """Cancel one post/item of a download (stops it mid-flight if running)."""
+
+    principal = _require_global_pv(request)
+    item = await db.get(PvDownloadItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="این مورد دانلود پیدا نشد.")
+    outcome = await pv_downloader.cancel_download_item(
+        db, item, reason="توسط مدیر از داشبورد لغو شد."
+    )
+    await db.commit()
+    if not outcome.get("ok"):
+        return {
+            "ok": False,
+            "status": outcome.get("status"),
+            "note": outcome.get("message") or "این مورد دیگر فعال نیست.",
+        }
+    await audit_event(
+        db,
+        "private.download_item_cancelled",
+        actor=principal,
+        detail={
+            "item_id": item_id,
+            "request_id": item.request_id,
+            "removed_outbox": outcome.get("removed_outbox"),
+            "was_downloading": outcome.get("was_downloading"),
+        },
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "status": "cancelled",
+        "item_id": item_id,
+        "removed_outbox": int(outcome.get("removed_outbox") or 0),
+        "was_downloading": bool(outcome.get("was_downloading")),
+    }
 
 
 # ---------------------------------------------------------------------------

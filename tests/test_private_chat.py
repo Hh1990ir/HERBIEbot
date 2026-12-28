@@ -775,7 +775,7 @@ def test_pv_downloader_menu_flow_and_queue(tmp_path, monkeypatch, db_factory):
 
     monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
 
-    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None):
+    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None, token=None):
         root = Path(pv_downloader.download_root()) / request_id
         root.mkdir(parents=True, exist_ok=True)
         out = root / ((entry.get("id") or "x") + ".mp4")
@@ -940,7 +940,7 @@ def test_pv_downloader_rate_limit_retry(tmp_path, monkeypatch, db_factory):
 
     calls = {"n": 0}
 
-    async def flaky_download(entry, *, quality, caption_lang=None, request_id="", max_height=None):
+    async def flaky_download(entry, *, quality, caption_lang=None, request_id="", max_height=None, token=None):
         calls["n"] += 1
         root = Path(pv_downloader.download_root()) / request_id
         root.mkdir(parents=True, exist_ok=True)
@@ -1054,7 +1054,7 @@ def test_pv_download_destination_flow(tmp_path, monkeypatch, db_factory):
     )
     monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
 
-    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None):
+    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None, token=None):
         root = Path(pv_downloader.download_root()) / request_id
         root.mkdir(parents=True, exist_ok=True)
         out = root / ((entry.get("id") or "x") + ".mp4")
@@ -1583,7 +1583,7 @@ def test_pv_download_long_parts_flow_and_reconcile(tmp_path, monkeypatch, db_fac
     _write_pv_state(tmp_path)
     monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
 
-    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None):
+    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None, token=None):
         root = Path(pv_downloader.download_root()) / request_id
         root.mkdir(parents=True, exist_ok=True)
         out = root / ((entry.get("id") or "x") + ".mp4")
@@ -1814,7 +1814,7 @@ def test_pv_download_item_player_client_fallback(tmp_path, monkeypatch):
     calls = {"n": 0}
     folder = tmp_path / "dl" / "req1"
 
-    async def fake_run(args, *, timeout, sleep=False):
+    async def fake_run(args, *, timeout, sleep=False, token=None):
         calls["n"] += 1
         if calls["n"] == 1:
             return 1, "", "ERROR: [youtube] Sign in to confirm you're not a bot. Use --cookies"
@@ -1836,7 +1836,7 @@ def test_pv_download_item_player_client_fallback(tmp_path, monkeypatch):
 
     # When every attempt fails with a bot-check, an honest message is returned
     # and the raw text is preserved for the rate-limit scheduler.
-    async def always_fail(args, *, timeout, sleep=False):
+    async def always_fail(args, *, timeout, sleep=False, token=None):
         return 1, "", "ERROR: Sign in to confirm you're not a bot."
 
     monkeypatch.setattr(pv_downloader, "_run", always_fail)
@@ -1849,6 +1849,418 @@ def test_pv_download_item_player_client_fallback(tmp_path, monkeypatch):
     )
     assert failed["ok"] is False and failed["error"] == "bot_check"
     assert "کوکی" in failed["message"] and "bot" in failed["raw_error"].casefold()
+
+
+# ---------------------------------------------------------------------------
+# Mid-flight download cancellation (chat + dashboard)
+# ---------------------------------------------------------------------------
+
+
+def test_pv_cancel_command_parsing():
+    from app.bot.services import private_chat as pv
+
+    # Whole-request cancel words.
+    assert pv._parse_cancel_target("لغو") == ("all", None)
+    assert pv._parse_cancel_target("توقف") == ("all", None)
+    assert pv._parse_cancel_target("stop") == ("all", None)
+    assert pv._parse_cancel_target("لغو دانلود") == ("all", None)
+    assert pv._parse_cancel_target("لغو کل") == ("all", None)
+    # Single-item cancel (ASCII + Persian digits, several word orders).
+    assert pv._parse_cancel_target("لغو 14") == ("item", 14)
+    assert pv._parse_cancel_target("لغو شماره 14") == ("item", 14)
+    assert pv._parse_cancel_target("لغو پست ۱۴") == ("item", 14)
+    assert pv._parse_cancel_target("لغو ویدیو 3") == ("item", 3)
+    assert pv._parse_cancel_target("14 رو لغو کن") == ("item", 14)
+    assert pv._parse_cancel_target("پست 5 را کنسل کن") == ("item", 5)
+    # Ordinary chat / non-cancel text is never hijacked.
+    assert pv._parse_cancel_target("سلام خوبی؟") is None
+    assert pv._parse_cancel_target("ویدیو شماره 14") is None
+    assert pv._parse_cancel_target("") is None
+
+    assert pv._is_status_request("وضعیت دانلود") is True
+    assert pv._is_status_request("دانلودها") is True
+    assert pv._is_status_request("وضعیت دانلود عالیه") is False
+    assert pv._is_status_request("سلام") is False
+
+
+def test_pv_cancel_item_and_request(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, "74001", type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            req = PvDownloadRequest(
+                contact_id=contact.id, user_id=contact.user_id,
+                peer_id=contact.peer_id, status="downloading", selected=[],
+            )
+            db.add(req)
+            await db.flush()
+            items = []
+            for pos in range(1, 4):
+                it = PvDownloadItem(
+                    request_id=req.id, contact_id=contact.id, user_id=contact.user_id,
+                    peer_id=contact.peer_id, position=pos, title=f"پست {pos}",
+                    source_url=f"https://youtu.be/p{pos}", status="pending",
+                )
+                db.add(it)
+                items.append(it)
+            await db.commit()
+
+            # Cancel one item only; the others stay untouched.
+            res = await pv_downloader.cancel_download_item(db, items[1], reason="test")
+            await db.commit()
+            assert res["ok"] is True and res["status"] == "cancelled"
+            await db.refresh(items[1])
+            assert items[1].status == "cancelled"
+            await db.refresh(items[0])
+            assert items[0].status == "pending"
+            # Re-cancelling a terminal item is an honest no-op.
+            again = await pv_downloader.cancel_download_item(db, items[1], reason="x")
+            assert again["ok"] is False
+
+            # Whole-request cancel stops the remaining active items.
+            summary = await pv_downloader.cancel_download_request(db, req, reason="test")
+            await db.commit()
+            assert summary["cancelled_items"] == 2
+            for it in items:
+                await db.refresh(it)
+                assert it.status == "cancelled"
+            await db.refresh(req)
+            assert req.status == "cancelled"
+
+    asyncio.run(scenario())
+
+
+def test_pv_cancel_removes_queued_outbox(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, "74002", type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            req = PvDownloadRequest(
+                contact_id=contact.id, user_id=contact.user_id,
+                peer_id=contact.peer_id, status="downloading", selected=[],
+            )
+            db.add(req)
+            await db.flush()
+            media = tmp_path / "video.mp4"
+            media.write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+            it = PvDownloadItem(
+                request_id=req.id, contact_id=contact.id, user_id=contact.user_id,
+                peer_id=contact.peer_id, position=1, title="v",
+                source_url="https://youtu.be/v", status="queued",
+                file_path=str(media), file_name="video.mp4", mime_type="video/mp4",
+            )
+            db.add(it)
+            await db.flush()
+            queued = bridge_service.enqueue_private_file(
+                contact.user_id, contact.peer_id, media_path=str(media), caption="c",
+                filename="video.mp4", mime="video/mp4", download_item_id=it.id,
+            )
+            it.outbox_item_id = str(queued["id"])
+            await db.commit()
+            assert any(o.get("id") == str(queued["id"]) for o in bridge_service.read_outbox_items())
+
+            res = await pv_downloader.cancel_download_item(db, it, reason="test")
+            await db.commit()
+            assert res["removed_outbox"] == 1
+            assert not any(
+                o.get("id") == str(queued["id"]) for o in bridge_service.read_outbox_items()
+            )
+            assert it.status == "cancelled" and it.outbox_item_id is None
+
+    asyncio.run(scenario())
+
+
+def test_pv_handle_cancel_and_status_commands(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import private_chat as pv
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, "74003", type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            req = PvDownloadRequest(
+                contact_id=contact.id, user_id=contact.user_id,
+                peer_id=contact.peer_id, status="downloading", selected=[],
+            )
+            db.add(req)
+            await db.flush()
+            items = []
+            for pos in range(1, 4):
+                it = PvDownloadItem(
+                    request_id=req.id, contact_id=contact.id, user_id=contact.user_id,
+                    peer_id=contact.peer_id, position=pos, title=f"ویدیو {pos}",
+                    source_url=f"https://youtu.be/v{pos}", status="pending",
+                )
+                db.add(it)
+                items.append(it)
+            await db.commit()
+
+            reply, intent = await pv._handle_status_command(db, req)
+            assert intent == "download_status"
+            assert "1)" in reply and "3)" in reply and "ویدیو 2" in reply
+
+            reply2, intent2 = await pv._handle_cancel_command(db, contact, req, "لغو 2")
+            assert intent2 == "download_item_cancelled"
+            await db.refresh(items[1])
+            assert items[1].status == "cancelled"
+
+            reply3, intent3 = await pv._handle_cancel_command(db, contact, req, "لغو 99")
+            assert intent3 == "download_cancel_invalid"
+
+            reply4, intent4 = await pv._handle_cancel_command(db, contact, req, "لغو")
+            assert intent4 == "download_cancelled"
+            await db.refresh(req)
+            assert req.status == "cancelled"
+            for it in items:
+                await db.refresh(it)
+                assert it.status == "cancelled"
+
+    asyncio.run(scenario())
+
+
+def test_pv_process_event_routes_cancel_while_downloading(tmp_path, monkeypatch, db_factory):
+    from sqlalchemy import select as _select
+
+    from app.bot.services import private_chat as pv
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+    from app.schemas.chatbot import ChatbotEventRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    user = f"74{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            req = PvDownloadRequest(
+                contact_id=contact.id, user_id=contact.user_id,
+                peer_id=contact.peer_id, status="downloading", selected=[],
+            )
+            db.add(req)
+            await db.flush()
+            for pos in range(1, 16):
+                db.add(
+                    PvDownloadItem(
+                        request_id=req.id, contact_id=contact.id, user_id=contact.user_id,
+                        peer_id=contact.peer_id, position=pos, title=f"ویدیو {pos}",
+                        source_url=f"https://youtu.be/v{pos}", status="pending",
+                    )
+                )
+            await db.commit()
+            req_id = req.id
+
+            status_payload = ChatbotEventRequest(
+                event="message", private_chat=True, peer_id=user, user_id=user,
+                text="وضعیت دانلود", message_type="text", bridge_mid="c1",
+            )
+            out = await pv.process_private_event(db, user, status_payload, engine=None)
+            assert out["intent"] == "download_status"
+            assert "14" in out["reply"]
+
+            cancel_payload = ChatbotEventRequest(
+                event="message", private_chat=True, peer_id=user, user_id=user,
+                text="لغو 14", message_type="text", bridge_mid="c2",
+            )
+            out2 = await pv.process_private_event(db, user, cancel_payload, engine=None)
+            assert out2["intent"] == "download_item_cancelled"
+
+            item14 = (
+                await db.execute(
+                    _select(PvDownloadItem).where(
+                        PvDownloadItem.request_id == req_id,
+                        PvDownloadItem.position == 14,
+                    )
+                )
+            ).scalar_one()
+            await db.refresh(item14)
+            assert item14.status == "cancelled"
+            # The other items are still pending (only #14 was cancelled).
+            remaining = (
+                await db.execute(
+                    _select(PvDownloadItem).where(
+                        PvDownloadItem.request_id == req_id,
+                        PvDownloadItem.status == "pending",
+                    )
+                )
+            ).scalars().all()
+            assert len(remaining) == 14
+
+    asyncio.run(scenario())
+
+
+def test_pv_dashboard_cancel_endpoints(tmp_path, monkeypatch, db_factory):
+    from app.api.deps import get_db
+    from app.bot.services import private_chat as pv
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    user = f"75{uuid.uuid4().int % 100000:05d}"
+
+    async def setup():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            req = PvDownloadRequest(
+                contact_id=contact.id, user_id=contact.user_id,
+                peer_id=contact.peer_id, status="downloading", selected=[],
+            )
+            db.add(req)
+            await db.flush()
+            it_one = PvDownloadItem(
+                request_id=req.id, contact_id=contact.id, user_id=contact.user_id,
+                peer_id=contact.peer_id, position=1, title="v1",
+                source_url="https://youtu.be/v1", status="pending",
+            )
+            it_two = PvDownloadItem(
+                request_id=req.id, contact_id=contact.id, user_id=contact.user_id,
+                peer_id=contact.peer_id, position=2, title="v2",
+                source_url="https://youtu.be/v2", status="pending",
+            )
+            db.add_all([it_one, it_two])
+            await db.commit()
+            return req.id, it_one.id, it_two.id
+
+    req_id, item_one, item_two = asyncio.run(setup())
+
+    async def get_status(item_id: str) -> str:
+        async with db_factory() as db:
+            it = await db.get(PvDownloadItem, item_id)
+            await db.refresh(it)
+            return str(it.status)
+
+    # Point the app's DB dependency at the isolated factory so the real routes
+    # are exercised without touching the shared session-wide engine.
+    async def override_get_db():
+        async with db_factory() as session:
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        with TestClient(app) as client:
+            _login(client)
+            # Cancel a single item from the dashboard.
+            resp = client.post(f"/api/private/downloads/items/{item_one}/cancel")
+            assert resp.status_code == 200 and resp.json()["ok"] is True
+            assert asyncio.run(get_status(item_one)) == "cancelled"
+            assert asyncio.run(get_status(item_two)) == "pending"
+
+            # Cancel the whole request (cancels the remaining item).
+            resp2 = client.post(f"/api/private/downloads/{req_id}/cancel")
+            assert resp2.status_code == 200 and resp2.json()["ok"] is True
+            assert asyncio.run(get_status(item_two)) == "cancelled"
+
+            # Cancelling a missing item reports 404 honestly.
+            assert client.post("/api/private/downloads/items/nope/cancel").status_code == 404
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
+def test_pv_part_caption_order_caption_then_part_then_tag():
+    from app.bot.services import pv_downloader
+
+    # caption -> «پارت i از N» -> tag (the tag is always last).
+    assert pv_downloader._part_caption("کپشن", 1, 3, "‎#تگ من") == (
+        "کپشن\n\n📦 پارت 1 از 3\n\n‎#تگ من"
+    )
+    # No tag: caption -> part only.
+    assert pv_downloader._part_caption("کپشن", 2, 2) == "کپشن\n\n📦 پارت 2 از 2"
+    # Single file (no split): caption -> tag (no part note).
+    assert pv_downloader._part_caption("کپشن", 1, 1, "#tag") == "کپشن\n\n#tag"
+    # Tag only, no caption.
+    assert pv_downloader._part_caption("", 1, 2, "#tag") == "📦 پارت 1 از 2\n\n#tag"
+
+
+def test_pv_queue_parts_orders_caption_and_reuses_stored(tmp_path, monkeypatch):
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import pv_downloader
+    from app.models.private_chat import PvDownloadItem
+
+    monkeypatch.setenv("EITAA_BRIDGE_OUTBOX_DIR", str(tmp_path / "outbox"))
+    media_dir = tmp_path / "media"
+    monkeypatch.setenv("MEDIA_DIR", str(media_dir))
+
+    item = PvDownloadItem(
+        request_id="r1", contact_id="c1", user_id="1", peer_id="1",
+        position=1, title="t", source_url="https://youtu.be/x", status="downloading",
+    )
+    parts = [
+        {"path": str(media_dir / "a.mp4"), "name": "a.mp4", "mime": "video/mp4", "index": 1, "total": 2},
+        {"path": str(media_dir / "b.mp4"), "name": "b.mp4", "mime": "video/mp4", "index": 2, "total": 2},
+    ]
+    records = pv_downloader._queue_parts(item, None, parts, "کپشن", tag="#تگ")
+    assert [r["caption"] for r in records] == [
+        "کپشن\n\n📦 پارت 1 از 2\n\n#تگ",
+        "کپشن\n\n📦 پارت 2 از 2\n\n#تگ",
+    ]
+    # A re-send reuses the exact stored caption (never re-orders/re-tags).
+    resent = pv_downloader._queue_parts(
+        item, None, [{"path": parts[0]["path"], "name": "a.mp4", "mime": "video/mp4",
+                      "index": 1, "total": 2, "caption": records[0]["caption"]}],
+        "IGNORED", tag="#DIFFERENT",
+    )
+    assert resent[0]["caption"] == records[0]["caption"]
+
+
+def test_pv_outbox_items_preserve_enqueue_order(tmp_path, monkeypatch):
+    from app.bot.services import eitaa_bridge as bridge_service
+
+    monkeypatch.setenv("EITAA_BRIDGE_OUTBOX_DIR", str(tmp_path / "outbox"))
+    ids = [
+        str(bridge_service.enqueue_private_text(1, f"msg-{i}")["id"])
+        for i in range(1, 26)
+    ]
+    read_ids = [str(o["id"]) for o in bridge_service.read_outbox_items()]
+    # Files sort in creation order, so parts/posts are sent in the queued order.
+    assert read_ids == ids
+
+
+def test_pv_parse_selection_preserves_user_order():
+    from app.bot.services import private_chat as pv
+
+    # Plain list keeps the exact user order.
+    assert pv._parse_selection("3,1,2", 5) == [3, 1, 2]
+    # Descending range stays descending.
+    assert pv._parse_selection("5-1", 5) == [5, 4, 3, 2, 1]
+    # Ascending range stays ascending; duplicates dropped in first-seen order.
+    assert pv._parse_selection("1 تا 3", 5) == [1, 2, 3]
+    assert pv._parse_selection("2,2,1", 5) == [2, 1]
+
 
 
 

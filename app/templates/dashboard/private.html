@@ -475,6 +475,7 @@
       var active = requests.filter(function (r) {
         return r.status && r.status.indexOf("awaiting") === 0 || r.status === "downloading";
       });
+      var livens = items.filter(function (it) { return it.cancellable; });
       info.textContent = requests.length
         ? (requests.length + " درخواست دانلود • " + active.length + " در جریان • " + items.length + " فایل در آرشیو")
         : "هنوز درخواست دانلودی ثبت نشده است.";
@@ -485,18 +486,25 @@
       wrap.innerHTML = "<p class='muted'>هیچ فایل دانلودشده‌ای در آرشیو نیست.</p>";
       return;
     }
-    var html = "<table><thead><tr><th>کاربر</th><th>عنوان</th><th>کیفیت</th><th>کپشن</th><th>حجم</th><th>وضعیت</th><th>زمان</th><th>خطا</th></tr></thead><tbody>";
+    var html = "<table><thead><tr><th>کاربر</th><th>#</th><th>عنوان</th><th>کیفیت</th><th>کپشن</th><th>حجم</th><th>وضعیت</th><th>زمان</th><th>خطا</th><th>عملیات</th></tr></thead><tbody>";
     items.forEach(function (it) {
       var mb = it.size_bytes ? (Math.round(it.size_bytes / (1024 * 1024) * 10) / 10 + " MB") : "—";
+      var action = it.cancellable
+        ? ("<button type='button' class='btn btn-outline btn-sm' data-cancel-item='" +
+            escapeHtml(it.id) + "' data-cancel-label='" +
+            escapeHtml((it.title || it.source_url || ("#" + (it.position || "")))) + "'>🚫 لغو</button>")
+        : "<span class='muted'>—</span>";
       html += "<tr>" +
         "<td dir='ltr'>" + escapeHtml(it.user_id) + "</td>" +
+        "<td>" + escapeHtml(String(it.position || "—")) + "</td>" +
         "<td>" + escapeHtml(it.title || it.source_url || "—") + "</td>" +
         "<td>" + escapeHtml(it.quality || "—") + "</td>" +
         "<td>" + escapeHtml(it.caption || "—") + "</td>" +
         "<td>" + escapeHtml(mb) + "</td>" +
         "<td>" + pvStatusBadge(it.status) + "</td>" +
         "<td>" + escapeHtml(pvFmt(it.sent_at || it.created_at)) + "</td>" +
-        "<td>" + escapeHtml(it.error || "—") + "</td></tr>";
+        "<td>" + escapeHtml(it.error || "—") + "</td>" +
+        "<td>" + action + "</td></tr>";
     });
     wrap.innerHTML = html + "</tbody></table>";
   }
@@ -737,6 +745,35 @@
           body: JSON.stringify({ approve: Boolean(approveId) }),
         }));
         pvShow(approveId ? "✅ درخواست تأیید شد." : "❌ درخواست رد شد.", "ok");
+        await pvRefresh();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { target.disabled = false; }
+    });
+  }
+
+  /* Delegated per-item download cancel (chat + dashboard parity) */
+  var downloadsWrap = $("pvDownloadsWrap");
+  if (downloadsWrap) {
+    downloadsWrap.addEventListener("click", async function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var itemId = target.getAttribute("data-cancel-item");
+      if (!itemId) return;
+      var label = target.getAttribute("data-cancel-label") || "";
+      var ok = window.confirm("لغو دانلود «" + label + "»؟ اگر هنوز ارسال نشده باشد، از صف ارسال حذف می‌شود.");
+      if (!ok) return;
+      target.disabled = true;
+      try {
+        var data = await readJson(await apiFetch(
+          "/api/private/downloads/items/" + encodeURIComponent(itemId) + "/cancel",
+          { method: "POST" }
+        ));
+        if (data && data.ok === false) {
+          pvShow("⚠️ " + (data.note || "این مورد دیگر فعال نیست."), "warn");
+        } else {
+          pvShow("🚫 مورد لغو شد" + (data.was_downloading ? " (دانلود در حال اجرا متوقف شد)" : "") + ".", "ok");
+        }
         await pvRefresh();
       } catch (err) {
         pvShow("❌ " + err.message, "err");

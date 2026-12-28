@@ -21,6 +21,7 @@ tested and reused by the dashboard endpoints:
 
 from __future__ import annotations
 
+import itertools
 import json
 import os
 import subprocess
@@ -294,13 +295,20 @@ def _safe_outbox_id(value: Any) -> str:
     return raw[:80]
 
 
+# Monotonic per-process sequence so outbox file names sort in creation order.
+# ``read_outbox_items`` sorts by file name, and the bridge drains items in that
+# order, so without this two items queued in the same millisecond (e.g. the
+# parts of a split long post) could be sent out of order.
+_OUTBOX_SEQ = itertools.count(1)
+
+
 def enqueue_outbox(item: Dict[str, Any]) -> Dict[str, Any]:
     """Queue one send/action item for the Eitaa Web bridge. Never raises."""
 
     import uuid
 
     item_id = _safe_outbox_id(item.get("id")) or (
-        f"{int(time.time() * 1000)}-{uuid.uuid4().hex[:10]}"
+        f"{int(time.time() * 1000):013d}-{next(_OUTBOX_SEQ):08d}-{uuid.uuid4().hex[:6]}"
     )
     payload = dict(item)
     payload["id"] = item_id

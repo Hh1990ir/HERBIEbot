@@ -668,5 +668,37 @@ config: PV_DOWNLOAD_COOKIES_FILE · _COOKIES_FROM_BROWSER · _USER_AGENT · _IMP
 
 - Files: `app/core/config.py`, `app/bot/services/pv_downloader.py`, `app/templates/dashboard/private.html`, `tests/test_private_chat.py`, `.env.example`, `requirements.txt`. **No schema/migration change.** Honesty: without cookies the bot-check may persist and without `curl_cffi` impersonation is skipped — the message says so rather than faking success. `yt-dlp-ejs` (0.9.0) + `curl-cffi` (0.17.1) were installed into the local venv; `node` is auto-detected. Offline `tests/test_private_chat.py` **35 passed** (adds classifier/`_common_args`/cookies/player-client-fallback tests). No live bridge/provider/download call; needs an app-server restart to load live.
 
+## 27. Mid-Flight Download Cancellation + Long-Post Ordering & Caption Order (2026-12-29)
+
+```text
+Cancel registry (app/bot/services/pv_downloader.py, in-process, keyed by request id):
+  request_cancel_token(request_id)  → adds to _CANCELLED_TOKENS + proc.kill() of _RUNNING_PROCS[request_id]
+  clear_cancel_token(request_id)    → discard token (fresh window before each item)
+  is_cancel_token(request_id) / _RUNNING_PROCS  ·  CANCELLABLE_ITEM_STATUSES / _TERMINAL_ITEM_STATUSES
+  _run(argv, …, token=…)  registers the running yt-dlp subprocess; returns "cancelled" when flagged
+  cancel_download_item(db, item, *, reason)  → _remove_outbox_ids(_item_outbox_ids(item)); status="cancelled";
+      flags the token when it was the downloading item; _finalize_request()
+  cancel_download_request(db, request, *, reason) → cancel every non-terminal item + request
+  process_download_queue: clear_cancel_token → download_item(token=request.id) → _item_is_cancelled (status-only
+      db.refresh) after download and again after split/queue → skip cancelled
+
+Chat (app/bot/services/private_chat.py) routed in process_private_event BEFORE the download menu:
+  _parse_cancel_target → ("all", None) [«لغو»/«توقف»/«stop»/«لغو دانلود»/«لغو کل»]
+                         | ("item", n) [«لغو 14»/«لغو شماره ۱۴»/«14 رو لغو کن», Persian/Arabic digits folded]
+  _is_status_request («وضعیت دانلود»/«دانلودها») → _handle_status_command/_download_status_text
+  _live_download_request: newest request with a cancellable item (ordinary chat not hijacked otherwise)
+
+Ordering & caption (pv_downloader + eitaa_bridge, no schema change):
+  eitaa_bridge.enqueue_outbox id = f"{ms:013d}-{seq:08d}-{uuid6}"  (itertools.count, monotonic per process)
+    → read_outbox_items() (sorted by filename) preserves creation order → parts/posts sent in queued order
+  private_chat._parse_selection respects direction: «5 تا 1» → 5,4,3,2,1
+  _part_caption(base, index, total, tag) → base · «📦 پارت i از N» · tag
+  _queue_parts(item, destination, parts, base_caption, tag=""); re-sends reuse the stored part caption
+  process_download_queue stores base_caption in result_detail and passes tag to _queue_parts
+```
+
+- Files: `app/bot/services/pv_downloader.py`, `app/bot/services/private_chat.py`, `app/bot/services/eitaa_bridge.py`, `app/api/v1/endpoints/dashboard.py`, `app/templates/dashboard/private.html`, `tests/test_private_chat.py`. **No schema/DB change.** Honesty: a cancel is reported as cancelled (never delivered); the killed download leaves the DB row/on-disk file in place and outbox removal only drops not-yet-sent files. Offline `tests/test_private_chat.py` **45 passed**; full suite **`197 passed, 25 failed`** (same 25 stale failures). No live bridge/provider/download call; needs an app-server restart to load live.
+
+
 
 
