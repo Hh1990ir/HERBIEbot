@@ -10,6 +10,16 @@
 <link rel="stylesheet" href="/static/css/herbie.css?v=3.3.0">
 <script src="/static/js/herbie.js?v=3.3.0"></script>
 <script src="/static/js/herbie-3d.js?v=3.3.0" defer></script>
+<style>
+.quick-jump-btn{position:fixed;bottom:22px;left:22px;z-index:900;width:54px;height:54px;border-radius:50%;border:1px solid rgba(124,108,255,.5);background:linear-gradient(135deg,#7c6cff,#22d3ee);color:#fff;font-size:1.45rem;line-height:1;cursor:pointer;box-shadow:0 10px 26px rgba(6,10,26,.55),0 0 0 1px rgba(255,255,255,.08) inset;transition:transform .15s ease}
+.quick-jump-btn:hover{transform:translateY(-2px)}
+.quick-jump-panel{position:fixed;bottom:86px;left:22px;z-index:901;width:min(330px,88vw);max-height:62vh;overflow:auto;background:rgba(10,16,38,.97);border:1px solid rgba(124,108,255,.35);border-radius:16px;box-shadow:0 20px 52px rgba(0,0,0,.6);backdrop-filter:blur(12px);padding:10px}
+.quick-jump-head{font-weight:800;color:#b9c6ff;padding:6px 8px 10px;font-size:.95rem}
+.quick-jump-list{display:flex;flex-direction:column;gap:6px}
+.quick-jump-item{text-align:right;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);color:#e7ecff;border-radius:10px;padding:9px 12px;cursor:pointer;font:inherit;font-size:.9rem}
+.quick-jump-item:hover{background:rgba(124,108,255,.22);border-color:rgba(124,108,255,.5)}
+.quick-jump-empty{color:#7f8ab5;padding:8px;font-size:.9rem}
+</style>
 </head>
 <body{% block body_attrs %}{% endblock %}>
 <canvas id="herbie3d" aria-hidden="true"></canvas>
@@ -42,6 +52,12 @@
   </nav>
 </header>
 
+<button id="quickJumpBtn" class="quick-jump-btn" type="button" title="پرش سریع به بخش‌ها" aria-label="پرش سریع به بخش‌ها">🧭</button>
+<div id="quickJumpPanel" class="quick-jump-panel" hidden>
+  <div class="quick-jump-head">🧭 پرش سریع به بخش‌ها</div>
+  <div id="quickJumpList" class="quick-jump-list"></div>
+</div>
+
 <div class="container">
   <div class="top-bar">
     <div class="heartbeat-bar">
@@ -66,5 +82,73 @@
 {% endif %}
 
 {% block scripts %}{% endblock %}
+{% if not hide_chrome %}
+<script>
+(function(){
+  var btn=document.getElementById('quickJumpBtn');
+  var panel=document.getElementById('quickJumpPanel');
+  var list=document.getElementById('quickJumpList');
+  if(!btn||!panel||!list){return;}
+  function clean(el){return ((el&&el.textContent)||'').replace(/\s+/g,' ').trim().slice(0,70);}
+  function collect(){
+    var items=[],seen=[],texts={};
+    function add(target,text){
+      if(!target||!text){return;}
+      if(seen.indexOf(target)!==-1){return;}
+      seen.push(target);
+      if(texts[text]){return;}
+      texts[text]=1;
+      items.push({el:target,text:text});
+    }
+    document.querySelectorAll('[data-jump]').forEach(function(el){
+      add(el, el.getAttribute('data-jump')||clean(el)||'بخش');
+    });
+    document.querySelectorAll('details.card').forEach(function(el){
+      var s=el.querySelector('summary');
+      add(el, clean(s));
+    });
+    document.querySelectorAll('.card').forEach(function(el){
+      if(el.closest('#quickJumpPanel')){return;}
+      var h=el.querySelector('h2,h3');
+      if(h){add(el, clean(h));}
+    });
+    return items;
+  }
+  function render(){
+    list.innerHTML='';
+    var items=collect();
+    if(!items.length){
+      var empty=document.createElement('div');
+      empty.className='quick-jump-empty';
+      empty.textContent='بخشی برای پرش پیدا نشد.';
+      list.appendChild(empty);
+      return;
+    }
+    items.forEach(function(it){
+      var b=document.createElement('button');
+      b.type='button'; b.className='quick-jump-item'; b.textContent=it.text;
+      b.addEventListener('click', function(){
+        try{ it.el.scrollIntoView({behavior:'smooth',block:'start'}); }
+        catch(e){ try{ it.el.scrollIntoView(); }catch(e2){} }
+        panel.hidden=true;
+      });
+      list.appendChild(b);
+    });
+  }
+  btn.addEventListener('click', function(){
+    panel.hidden=!panel.hidden;
+    if(!panel.hidden){ render(); }
+  });
+  document.addEventListener('click', function(e){
+    if(panel.hidden){return;}
+    if(panel.contains(e.target)||btn.contains(e.target)){return;}
+    panel.hidden=true;
+  });
+  document.addEventListener('keydown', function(e){
+    if(e.key==='Escape'){ panel.hidden=true; }
+  });
+})();
+</script>
+{% endif %}
 </body>
 </html>

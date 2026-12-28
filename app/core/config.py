@@ -177,6 +177,10 @@ class Settings(BaseSettings):
     # outright (bounded by PV_DOWNLOAD_MAX_RETRIES).
     PV_DOWNLOAD_RATE_LIMIT_RETRY_SECONDS: int = Field(300, ge=30, le=3600)
     PV_DOWNLOAD_MAX_RETRIES: int = Field(6, ge=1, le=50)
+    # How many download *requests* run at the same time (multi-queue).  Items
+    # inside one request stay ordered; different users/posts download in
+    # parallel so one long queue no longer blocks everyone else.
+    PV_DOWNLOAD_CONCURRENCY: int = Field(3, ge=1, le=20)
     # Eitaa rejects a single file/video message above ~20 MB.  A downloaded
     # file bigger than this is split into parts (ffmpeg) before delivery; the
     # user is asked how they want the parts (auto / N minutes / N MB).
@@ -190,6 +194,10 @@ class Settings(BaseSettings):
     # these (or leave both empty and the downloader still tries the fallbacks).
     PV_DOWNLOAD_COOKIES_FILE: str = ""
     PV_DOWNLOAD_COOKIES_FROM_BROWSER: str = ""
+    # When both of the two settings above are empty, auto-detect an installed
+    # browser (Chrome/Edge/Brave/…/Firefox) and read its cookies.  This is the
+    # most effective fix for YouTube's "Sign in to confirm you're not a bot".
+    PV_DOWNLOAD_COOKIES_AUTO_BROWSER: bool = True
     # Optional User-Agent and impersonation target.  Impersonation needs the
     # optional ``curl_cffi`` package (``pip install curl-cffi``); it is skipped
     # automatically when the package is missing so downloads never break.

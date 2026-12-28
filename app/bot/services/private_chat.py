@@ -1022,11 +1022,19 @@ def _with_intro(text: str) -> str:
 
 def _count_menu_text(request: PvDownloadRequest) -> str:
     entries = _request_entries(request)
+    meta = request.entries if isinstance(request.entries, dict) else {}
+    plan_code = str(meta.get("plan") or subscriptions.default_pv_plan())
+    allow_ranges = bool(subscriptions.pv_features(plan_code).get("posting_ranges", False))
     total = max(1, len(entries))
     lines = [f"🔢 چند پست آخر را می‌خواهی؟ (۱ تا {total})"]
-    lines.append(
-        "مثال: «5» برای ۵ پست آخر؛ «20 تا 50» یا «1,3-5» برای شماره‌های خاص؛ «همه» برای همه."
-    )
+    if allow_ranges:
+        lines.append(
+            "مثال: «5» برای ۵ پست آخر؛ «فقط 30» برای فقط پست شماره ۳۰؛ "
+            "«20 تا 50» یا «1,3-5» برای شماره‌های خاص؛ «همه» برای همه."
+        )
+    else:
+        lines.append("مثال: «5» برای ۵ پست آخر؛ «فقط 30» برای فقط پست شماره ۳۰.")
+        lines.append("انتخاب بازه‌ای («20 تا 50» یا «همه») در پلن نقره‌ای و طلایی فعال است.")
     # List the found posts (newest first) so the user can pick a range, but cap
     # the preview so the message stays within the Eitaa length limit.
     preview_limit = min(len(entries), 30)
@@ -1249,31 +1257,70 @@ def _request_entries(request: PvDownloadRequest) -> List[Dict[str, Any]]:
     return [e for e in raw if isinstance(e, dict)]
 
 
-def _resolve_count(text: str, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+_ALL_WORDS = {"همه", "همش", "all", "کل", "هرهمه"}
+# A *single* post is requested explicitly (e.g. «فقط 30» / «شماره ۳۰» / «پست
+# 30» / «#30») so a bare number keeps meaning "the last N" and is never
+# silently re-interpreted as item #N.
+_SINGLE_KEYWORDS = (
+    "فقط", "شماره", "پست", "ویدیو", "ویدئو", "فیلم", "کلیپ", "آیتم", "ایتم",
+    "قسمت", "number", "item", "#",
+)
+
+
+def _classify_count_input(text: str) -> str:
+    """Classify the user's count/selection input.
+
+    Returns one of ``all`` (همه), ``range`` (comma list / ``A تا B``),
+    ``single`` (explicit one post), ``count`` (a bare number = the last N) or
+    ``invalid``.  Used to gate range selections by subscription plan.
+    """
+
+    raw = _normalize_persian(text).casefold()
+    if raw in _ALL_WORDS:
+        return "all"
+    if "," in raw or re.search(r"\d+\s*(?:-|–|—|تا|to)\s*\d+", raw):
+        return "range"
+    if not re.search(r"\d+", raw):
+        return "invalid"
+    if any(word in raw for word in _SINGLE_KEYWORDS):
+        return "single"
+    return "count"
+
+
+def _resolve_count(
+    text: str,
+    entries: List[Dict[str, Any]],
+    *,
+    allow_ranges: bool = True,
+) -> List[Dict[str, Any]]:
     """Resolve the user's count/selection into a concrete entry list.
 
-    Accepts ``5`` (the 5 newest), ``1,3-5`` / ``همه`` (explicit indices on the
-    discovered+filtered list) — never invents entries.
+    Accepts ``5`` (the 5 newest), ``فقط 30`` / ``شماره ۳۰`` (only post #30),
+    ``1,3-5`` / ``همه`` (explicit indices on the discovered+filtered list) —
+    never invents entries.  ``allow_ranges=False`` (a plan without
+    ``posting_ranges``) rejects range/all selections while still allowing a
+    plain count and a single post.
     """
 
     if not entries:
         return []
-    raw = _normalize_persian(text).casefold()
-    if raw in {"همه", "همش", "all", "کل", "هرهمه"}:
-        return list(entries)
-    has_range = bool(re.search(r"\d+\s*(?:-|–|—|تا|to)\s*\d+", raw))
-    if "," in raw or has_range:
+    kind = _classify_count_input(text)
+    if kind in ("all", "range"):
+        if not allow_ranges:
+            return []
         picked = _parse_selection(text, len(entries))
         if not picked:
             return []
         return [entries[i - 1] for i in picked if 1 <= i <= len(entries)]
-    match = re.search(r"\d+", raw)
+    match = re.search(r"\d+", _normalize_persian(text))
     if not match:
         return []
-    count = int(match.group(0))
-    if count <= 0:
+    value = int(match.group(0))
+    if value <= 0:
         return []
-    return entries[: min(count, len(entries))]
+    if kind == "single":
+        return [entries[value - 1]] if 1 <= value <= len(entries) else []
+    return entries[: min(value, len(entries))]
 
 
 def _is_cancel(text: str) -> bool:
@@ -1306,7 +1353,9 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
         lines.append(
             "۲) 🎬 دانلود ویدیو: لینک یوتیوب/اینستاگرام (یا هر سایتی که yt-dlp پشتیبانی می‌کند) "
             "یا نام کانال را بفرست؛ من یک «فرم دانلود» می‌پرسم: "
-            "نوع (شورت/ویدیوی بلند)، تعداد پست‌های آخر (حتی بیش از ۱۰؛ مثلاً «20 تا 50»)، "
+            "نوع (شورت/ویدیوی بلند)، تعداد پست‌های آخر (مثلاً «5»)، یک پست خاص "
+            "(مثلاً «فقط 30»)، یا انتخاب بازه‌ای/گروهی («20 تا 50» یا «1,3-5» یا «همه») "
+            "که در پلن نقره‌ای و طلایی فعال است، "
             "کیفیت، نحوهٔ تقسیم پارت‌ها برای ویدیوهای بلند (خودکار/بر اساس دقیقه/بر اساس مگ)، "
             "زبان کپشن (اختیاری)، اینکه پیام لینک قبل از فایل بیاید یا نه (اختیاری)، "
             "مقصد (همین پیوی یا یک گروه/کانال) و متن تگ. "
@@ -1649,10 +1698,19 @@ async def _handle_download_menu(
         request.status = "awaiting_count"
         return (_count_menu_text(request), "download_count_menu")
     if request.status in {"awaiting_count", "awaiting_selection"}:
-        chosen = _resolve_count(text, entries)
+        allow_ranges = bool(feats.get("posting_ranges", False))
+        kind = _classify_count_input(text)
+        if kind in ("all", "range") and not allow_ranges:
+            return (
+                "🔒 انتخاب بازه‌ای/گروهی («20 تا 50» یا «همه») در پلن نقره‌ای و طلایی فعال است. "
+                "برای پلن فعلی می‌توانی یک عدد (مثلاً «5» برای ۵ پست آخر) یا شمارهٔ یک پست "
+                "(مثلاً «فقط 30») بفرستی. برای لغو «لغو».",
+                "download_range_locked",
+            )
+        chosen = _resolve_count(text, entries, allow_ranges=allow_ranges)
         if not chosen:
             return (
-                "تعداد/شمارهٔ معتبری داده نشد. مثال: «5» یا «1,3-5» یا «همه». برای لغو «لغو».",
+                "تعداد/شمارهٔ معتبری داده نشد. مثال: «5»، «فقط 30» یا «1,3-5». برای لغو «لغو».",
                 "download_count_invalid",
             )
         request.entries = dict(request.entries or {})

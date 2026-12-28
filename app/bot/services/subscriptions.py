@@ -63,6 +63,8 @@ GROUP_PLANS: Dict[str, Dict[str, Any]] = {
             "login_security": False,
             "connection_verification": False,
             "archive": False,
+            "games": False,
+            "image_gen": False,
         },
         "catalog": [
             "قفل‌های محتوایی پایه: لینک، عکس، رسانه، ویدیو، ویس، فایل، استیکر، گیف، فوروارد، یوزرنیم و هشتگ",
@@ -91,6 +93,8 @@ GROUP_PLANS: Dict[str, Dict[str, Any]] = {
             "login_security": False,
             "connection_verification": False,
             "archive": False,
+            "games": True,
+            "image_gen": True,
         },
         "catalog": [
             "همهٔ امکانات پلن برنزی",
@@ -100,6 +104,8 @@ GROUP_PLANS: Dict[str, Dict[str, Any]] = {
             "دستیار هوشمند گروه (Gemma 4) با حالت‌ها و کنترل ادمین",
             "تاریخچه و نسخه‌بندی قوانین + ارسال دوباره",
             "گزارش‌ها و آمار گروه + گزارش تخلفات و اقدامات",
+            "بازی‌های گروهی خلاقانه (تاس، شیر یا خط، سنگ‑کاغذ‑قیچی، حدس عدد، …)",
+            "ساخت تصویر با هوش مصنوعی از پرامپت کاربر",
         ],
     },
     "gold": {
@@ -123,6 +129,8 @@ GROUP_PLANS: Dict[str, Dict[str, Any]] = {
             "login_security": True,
             "connection_verification": True,
             "archive": True,
+            "games": True,
+            "image_gen": True,
         },
         "catalog": [
             "همهٔ امکانات پلن نقره‌ای",
@@ -132,6 +140,7 @@ GROUP_PLANS: Dict[str, Dict[str, Any]] = {
             "بررسی و تأیید اتصال واقعی گروه",
             "آرشیو و نگهداری محدود گزارش‌ها/لاگ‌های امن",
             "مقیاس‌پذیری برای گروه‌های پرجمعیت",
+            "بازی‌های گروهی خلاقانه + ساخت تصویر با هوش مصنوعی",
         ],
     },
 }

@@ -24,6 +24,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.handlers.natural import HELP_TEXT, parse_natural
 from app.bot.services import fun as fun_service
+from app.bot.services import games as games_service
 from app.bot.services import image_gen as image_service
 from app.bot.services import rules as rules_service
 from app.bot.services.formatting import fa_digits, fa_number
@@ -654,6 +655,45 @@ async def _dispatch_extended_command(
                 "urls": result.get("urls"),
                 "fetched_at": result.get("fetched_at"),
                 "error": result.get("error"),
+            },
+        )
+
+    if intent == "fun_image":
+        from app.bot.services import media as media_service
+        from app.bot.services import subscriptions as subscriptions_service
+
+        if not subscriptions_service.group_feature(config, "image_gen"):
+            return CommandResult(
+                reply=(
+                    "🔒 ساخت تصویر با هوش مصنوعی از پرامپت کاربر در پلن نقره‌ای و "
+                    "طلایی فعال است."
+                ),
+                intent=intent,
+                detail={"locked": "image_gen"},
+            )
+        prompt = (parsed.text_arg or reply_source or "").strip()
+        if not prompt:
+            return CommandResult(reply=image_service.IMAGE_USAGE, intent=intent)
+        result = await media_service.generate_image(
+            db,
+            group,
+            config,
+            prompt,
+            gateway=ollama,
+            from_reply=bool(reply_source),
+            user_id=actor_id,
+            commit=True,
+        )
+        action = result.get("action")
+        return CommandResult(
+            reply=str(result.get("caption") or image_service.IMAGE_USAGE),
+            intent=intent,
+            applied=bool(result.get("ok")),
+            actions=[action] if action else [],
+            detail={
+                "ok": bool(result.get("ok")),
+                "generation_id": result.get("generation_id"),
+                **(result.get("detail") or {}),
             },
         )
 
@@ -1432,6 +1472,23 @@ async def handle_text_command(
 
     config = await _get_or_create_config(db, group)
 
+    # --- Group games (silver/gold plans only) -----------------------------
+    if allow_commands:
+        game_reply = games_service.play(text)
+        if game_reply is not None:
+            from app.bot.services import subscriptions as subscriptions_service
+
+            if subscriptions_service.group_feature(config, "games"):
+                return CommandResult(reply=game_reply, intent="fun_game")
+            return CommandResult(
+                reply=(
+                    "🔒 بازی‌های گروهی (تاس، شیر یا خط، سنگ‑کاغذ‑قیچی، معما و …) "
+                    "در پلن نقره‌ای و طلایی فعال است."
+                ),
+                intent="fun_game_locked",
+                detail={"locked": "games"},
+            )
+
     # --- Curse-word cleanup (dashboard-managed list) ----------------------
     if intent == "cleanup_curse_words":
         from app.bot.services import security as security_service
@@ -1530,7 +1587,7 @@ async def handle_text_command(
 
     # --- Part 01-10 extended service commands ----------------------------
     if intent in {
-        "translate_text", "web_search", "ai_poem",
+        "translate_text", "web_search", "ai_poem", "fun_image",
         "content_history", "analytics_report", "member_report",
         "saved_reports_list", "saved_report_save", "saved_report_select",
         "saved_report_delete", "cleanup_messages", "violation_history",

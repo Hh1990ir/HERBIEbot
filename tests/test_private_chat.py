@@ -926,6 +926,44 @@ def test_pv_download_count_range_and_rate_limit_helpers():
     ) == ""
 
 
+def test_pv_single_item_selection_and_range_gating():
+    from app.bot.services import private_chat as pv
+
+    entries = [{"title": f"p{i}"} for i in range(1, 11)]
+
+    # Single-item selection uses explicit keywords; a bare number stays "last N".
+    assert [e["title"] for e in pv._resolve_count("فقط 3", entries)] == ["p3"]
+    assert [e["title"] for e in pv._resolve_count("شماره ۷", entries)] == ["p7"]
+    assert [e["title"] for e in pv._resolve_count("#5", entries)] == ["p5"]
+    assert [e["title"] for e in pv._resolve_count("پست 10", entries)] == ["p10"]
+    assert len(pv._resolve_count("3", entries)) == 3
+    # Out-of-range single is rejected, never invented.
+    assert pv._resolve_count("فقط 99", entries) == []
+
+    # Input classification.
+    assert pv._classify_count_input("5") == "count"
+    assert pv._classify_count_input("فقط 5") == "single"
+    assert pv._classify_count_input("20 تا 50") == "range"
+    assert pv._classify_count_input("1,3-5") == "range"
+    assert pv._classify_count_input("همه") == "all"
+    assert pv._classify_count_input("بدون عدد") == "invalid"
+
+    # Range/all selections are refused when the plan lacks posting_ranges …
+    assert pv._resolve_count("20 تا 50", entries, allow_ranges=False) == []
+    assert pv._resolve_count("همه", entries, allow_ranges=False) == []
+    # … but a plain count and a single post still work.
+    assert len(pv._resolve_count("4", entries, allow_ranges=False)) == 4
+    assert [e["title"] for e in pv._resolve_count("فقط 2", entries, allow_ranges=False)] == ["p2"]
+
+    # The plan catalog enables ranges for silver/gold only.
+    from app.bot.services import subscriptions as subs
+
+    assert subs.pv_features("free").get("posting_ranges") is False
+    assert subs.pv_features("bronze").get("posting_ranges") is False
+    assert subs.pv_features("silver").get("posting_ranges") is True
+    assert subs.pv_features("gold").get("posting_ranges") is True
+
+
 def test_pv_downloader_rate_limit_retry(tmp_path, monkeypatch, db_factory):
     from sqlalchemy import select as _select
 
@@ -2260,6 +2298,138 @@ def test_pv_parse_selection_preserves_user_order():
     # Ascending range stays ascending; duplicates dropped in first-seen order.
     assert pv._parse_selection("1 تا 3", 5) == [1, 2, 3]
     assert pv._parse_selection("2,2,1", 5) == [2, 1]
+
+
+def test_pv_cookies_auto_browser_detection(monkeypatch):
+    from app.bot.services import pv_downloader
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_FILE", "", raising=False)
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_FROM_BROWSER", "", raising=False)
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_AUTO_BROWSER", True, raising=False)
+    monkeypatch.setattr(pv_downloader, "detect_cookie_browser", lambda: "chrome")
+    assert pv_downloader._cookies_args() == ["--cookies-from-browser", "chrome"]
+
+    # An explicit browser name wins over auto-detection.
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_FROM_BROWSER", "firefox", raising=False)
+    assert pv_downloader._cookies_args() == ["--cookies-from-browser", "firefox"]
+
+    # Disabling auto-detection with nothing configured yields no cookie args.
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_FROM_BROWSER", "", raising=False)
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_AUTO_BROWSER", False, raising=False)
+    assert pv_downloader._cookies_args() == []
+
+    # The dashboard status surfaces the cookie state honestly.
+    monkeypatch.setattr(pv_downloader, "detect_cookie_browser", lambda: None)
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_AUTO_BROWSER", True, raising=False)
+    status = pv_downloader.tool_status()
+    assert status["cookies_auto_browser"] is True
+    assert status["cookies_browser"] is None
+    assert "concurrency" in status
+
+
+def test_pv_process_queue_filters_request_ids(tmp_path, monkeypatch, db_factory):
+    from sqlalchemy import select as _select
+
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
+
+    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None, token=None):
+        root = Path(pv_downloader.download_root()) / request_id
+        root.mkdir(parents=True, exist_ok=True)
+        out = root / ((entry.get("id") or "x") + ".mp4")
+        out.write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+        return {
+            "ok": True,
+            "path": str(out),
+            "file_name": out.name,
+            "mime": "video/mp4",
+            "size": out.stat().st_size,
+            "title": entry.get("title"),
+            "duration": entry.get("duration"),
+            "is_short": bool(entry.get("is_short")),
+            "subtitle_text": "",
+        }
+
+    async def fake_caption(engine, **kwargs):
+        return "کپشن"
+
+    monkeypatch.setattr(pv_downloader, "download_item", fake_download)
+    monkeypatch.setattr(pv_downloader, "generate_caption", fake_caption)
+
+    async def _make_downloading(db, contact, user):
+        req = PvDownloadRequest(
+            contact_id=contact.id,
+            user_id=contact.user_id,
+            peer_id=user,
+            status="downloading",
+            source_ref="https://youtu.be/chan",
+            entries={
+                "plan": "gold",
+                "chosen": [
+                    {"index": 1, "id": "a", "url": "https://youtu.be/a", "title": "A", "duration": 10, "is_short": False}
+                ],
+                "tag": "",
+                "header": False,
+                "destination": None,
+            },
+        )
+        db.add(req)
+        await db.flush()
+        item = PvDownloadItem(
+            request_id=req.id,
+            contact_id=contact.id,
+            user_id=contact.user_id,
+            peer_id=user,
+            position=1,
+            source_url="https://youtu.be/a",
+            title="A",
+            status="pending",
+        )
+        db.add(item)
+        await db.commit()
+        return req
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(db, "67" + uuid.uuid4().hex[:6], type("P", (), {"first_name": "ت", "last_name": None, "username": None})())
+            await db.commit()
+            req1 = await _make_downloading(db, contact, contact.peer_id)
+            req2 = await _make_downloading(db, contact, contact.peer_id)
+
+            # Only req1 is processed when request_ids is given.
+            stats = await pv_downloader.process_download_queue(
+                db, engine=None, request_ids=[req1.id]
+            )
+            await db.commit()
+            assert stats["queued"] == 1
+
+            await db.refresh(req1)
+            await db.refresh(req2)
+            assert req1.status == "queued"
+            assert req2.status == "downloading"  # untouched, still waiting its turn
+
+            items2 = (
+                await db.execute(_select(PvDownloadItem).where(PvDownloadItem.request_id == req2.id))
+            ).scalars().all()
+            assert all(i.status == "pending" for i in items2)
+
+            # An empty filter is a no-op (never processes everything).
+            assert await pv_downloader.process_download_queue(db, request_ids=[]) == {
+                "processed": 0,
+                "queued": 0,
+                "failed": 0,
+                "retrying": 0,
+            }
+
+    asyncio.run(scenario())
 
 
 

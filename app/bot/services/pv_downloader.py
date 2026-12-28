@@ -18,6 +18,7 @@ import importlib.util
 import json
 import logging
 import math
+import os
 import re
 import shutil
 import subprocess
@@ -299,6 +300,7 @@ def tool_status() -> Dict[str, Any]:
         "max_mb": int(settings.PV_DOWNLOAD_MAX_MB or 2048),
         "max_items": int(settings.PV_DOWNLOAD_MAX_ITEMS or 10),
         "max_height": int(settings.PV_DOWNLOAD_MAX_HEIGHT or 1080),
+        "concurrency": int(settings.PV_DOWNLOAD_CONCURRENCY or 3),
         "part_max_mb": int(settings.PV_DOWNLOAD_PART_MAX_MB or 20),
         "js_runtime": js_runtime_path(),
         "ejs_available": ejs_available(),
@@ -306,6 +308,14 @@ def tool_status() -> Dict[str, Any]:
         "cookies_configured": bool(
             str(settings.PV_DOWNLOAD_COOKIES_FILE or "").strip()
             or str(settings.PV_DOWNLOAD_COOKIES_FROM_BROWSER or "").strip()
+        ),
+        "cookies_browser": (
+            str(settings.PV_DOWNLOAD_COOKIES_FROM_BROWSER or "").strip()
+            or detect_cookie_browser()
+            or None
+        ),
+        "cookies_auto_browser": bool(
+            getattr(settings, "PV_DOWNLOAD_COOKIES_AUTO_BROWSER", True)
         ),
     }
 
@@ -375,7 +385,62 @@ def _cookies_args() -> List[str]:
     browser = str(settings.PV_DOWNLOAD_COOKIES_FROM_BROWSER or "").strip()
     if browser:
         return ["--cookies-from-browser", browser]
+    if bool(getattr(settings, "PV_DOWNLOAD_COOKIES_AUTO_BROWSER", True)):
+        auto = detect_cookie_browser()
+        if auto:
+            return ["--cookies-from-browser", auto]
     return []
+
+
+# Installed-browser detection for --cookies-from-browser.  Ordered by how
+# likely the user is signed into YouTube there; only names yt-dlp accepts.
+_COOKIE_BROWSERS: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("chrome", ("Google\\Chrome\\Application\\chrome.exe",)),
+    ("edge", ("Microsoft\\Edge\\Application\\msedge.exe",)),
+    ("brave", ("BraveSoftware\\Brave-Browser\\Application\\brave.exe",)),
+    ("vivaldi", ("Vivaldi\\Application\\vivaldi.exe",)),
+    ("opera", ("Opera\\launcher.exe", "Programs\\Opera\\launcher.exe")),
+    ("chromium", ("Chromium\\Application\\chrome.exe",)),
+)
+_COOKIE_BROWSER_WHICH: Tuple[Tuple[str, Tuple[str, ...]], ...] = (
+    ("chrome", ("google-chrome", "google-chrome-stable", "chrome")),
+    ("edge", ("microsoft-edge", "msedge")),
+    ("brave", ("brave-browser", "brave")),
+    ("chromium", ("chromium", "chromium-browser")),
+    ("firefox", ("firefox",)),
+)
+
+
+def detect_cookie_browser() -> Optional[str]:
+    """Best-effort yt-dlp browser key for ``--cookies-from-browser``.
+
+    Looks for an installed Chrome/Edge/Brave/…/Firefox so the downloader can
+    read its cookies automatically when the admin has not configured a
+    cookies.txt file or a browser name.  Returns ``None`` when nothing is found
+    (the caller then simply tries without cookies — never fakes success).
+    """
+
+    if os.name == "nt":
+        bases = [
+            os.getenv("PROGRAMFILES") or r"C:\Program Files",
+            os.getenv("PROGRAMFILES(X86)") or r"C:\Program Files (x86)",
+            os.getenv("LOCALAPPDATA") or "",
+        ]
+        for name, rels in _COOKIE_BROWSERS:
+            for base in bases:
+                if not base:
+                    continue
+                for rel in rels:
+                    try:
+                        if Path(os.path.join(base, rel)).is_file():
+                            return name
+                    except OSError:  # pragma: no cover - defensive
+                        continue
+    for name, exes in _COOKIE_BROWSER_WHICH:
+        for exe in exes:
+            if shutil.which(exe):
+                return name
+    return None
 
 
 def _common_args(*, sleep: bool = False) -> List[str]:
@@ -930,11 +995,23 @@ def explain_download_error(text: Any) -> str:
     raw = str(text or "").strip()
     category = classify_ytdlp_error(raw)
     if category == "bot_check":
+        auto = detect_cookie_browser()
+        extra = (
+            f"یک مرورگر ({auto}) برای خواندن کوکی‌ها به‌صورت خودکار پیدا شد؛ "
+            "اگر آن مرورگر به یوتیوب وارد نشده باشد، یک فایل cookies.txt یا نام "
+            "مرورگرِ وارد‌شده را در PV_DOWNLOAD_COOKIES_FILE / "
+            "PV_DOWNLOAD_COOKIES_FROM_BROWSER قرار بده."
+            if auto
+            else (
+                "هیچ فایل کوکی یا مرورگرِ وارد‌شده‌ای پیدا نشد؛ یک فایل کوکی "
+                "(cookies.txt) از یک اکانت یوتیوب یا نام مرورگرِ واردشده را در "
+                "تنظیمات PV_DOWNLOAD_COOKIES_FILE / PV_DOWNLOAD_COOKIES_FROM_BROWSER "
+                "قرار بده."
+            )
+        )
         return (
             "⚠️ یوتیوب برای این درخواست «ورود/تأیید ربات» را الزامی کرده است. "
-            "کلاینت‌های جایگزین امتحان شد؛ برای حل کامل، یک فایل کوکی (cookies.txt) "
-            "از یک اکانت یوتیوب یا نام مرورگرِ واردشده را در تنظیمات "
-            "PV_DOWNLOAD_COOKIES_FILE / PV_DOWNLOAD_COOKIES_FROM_BROWSER قرار بده."
+            "کلاینت‌های جایگزین امتحان شد؛ برای حل کامل، " + extra
         )
     if category == "forbidden":
         return (
@@ -1820,24 +1897,39 @@ async def process_download_queue(
     *,
     engine: Any = None,
     max_requests: int = 2,
+    request_ids: Optional[List[str]] = None,
 ) -> Dict[str, Any]:
     """Process queued download requests (called from the background worker).
 
     Rate-limited downloads/sends are not failed outright: they are scheduled
     for a later retry (``status="retrying"``) with a bounded delay so a
     "Too Many Requests" window is waited out and the file is delivered after.
+    When ``request_ids`` is given only those requests are processed (used by the
+    concurrent multi-queue runner so each request runs in its own session).
     """
 
     if not settings.PV_DOWNLOADER_ENABLED:
         return {"processed": 0, "skipped": "disabled"}
-    requests = (
-        await db.execute(
+    if request_ids is not None:
+        wanted = [str(r) for r in request_ids if str(r)]
+        if not wanted:
+            return {"processed": 0, "queued": 0, "failed": 0, "retrying": 0}
+        request_stmt = (
+            select(PvDownloadRequest)
+            .where(
+                PvDownloadRequest.status == "downloading",
+                PvDownloadRequest.id.in_(wanted),
+            )
+            .order_by(PvDownloadRequest.created_at.asc())
+        )
+    else:
+        request_stmt = (
             select(PvDownloadRequest)
             .where(PvDownloadRequest.status == "downloading")
             .order_by(PvDownloadRequest.created_at.asc())
             .limit(max(1, int(max_requests)))
         )
-    ).scalars().all()
+    requests = (await db.execute(request_stmt)).scalars().all()
     stats = {"processed": 0, "queued": 0, "failed": 0, "retrying": 0}
     for request in requests:
         items = (
@@ -2203,6 +2295,59 @@ async def reconcile_download_items(
 
 _WORKER_TASK: Optional[asyncio.Task] = None
 _WORKER_STOP = False
+# Multi-queue: request ids currently being downloaded, and the running tasks.
+_INFLIGHT_REQUESTS: set = set()
+_WORKER_TASKS: set = set()
+
+
+async def _download_request_task(request_id: str, engine: Any) -> None:
+    """Download one request's items in its own session (multi-queue worker)."""
+
+    from app.core.database import AsyncSessionLocal
+
+    try:
+        async with AsyncSessionLocal() as db:
+            await process_download_queue(db, engine=engine, request_ids=[request_id])
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:  # pragma: no cover - background safety
+        logger.warning("PV concurrent download failed for %s: %s", request_id, exc)
+    finally:
+        _INFLIGHT_REQUESTS.discard(request_id)
+
+
+async def _spawn_download_tasks(engine: Any) -> int:
+    """Start up to ``PV_DOWNLOAD_CONCURRENCY`` request downloads in parallel.
+
+    Each request runs in a background task with its own DB session so one long
+    download never blocks the others; the worker loop returns immediately and
+    new requests are picked up on the next cycle.
+    """
+
+    from app.core.database import AsyncSessionLocal
+
+    if not settings.PV_DOWNLOADER_ENABLED:
+        return 0
+    limit = max(1, int(settings.PV_DOWNLOAD_CONCURRENCY or 3))
+    slots = limit - len(_INFLIGHT_REQUESTS)
+    if slots <= 0:
+        return 0
+    async with AsyncSessionLocal() as db:
+        rows = (
+            await db.execute(
+                select(PvDownloadRequest.id)
+                .where(PvDownloadRequest.status == "downloading")
+                .order_by(PvDownloadRequest.created_at.asc())
+                .limit(limit * 4)
+            )
+        ).scalars().all()
+    candidates = [str(r) for r in rows if str(r) not in _INFLIGHT_REQUESTS][:slots]
+    for request_id in candidates:
+        _INFLIGHT_REQUESTS.add(request_id)
+        task = asyncio.ensure_future(_download_request_task(request_id, engine))
+        _WORKER_TASKS.add(task)
+        task.add_done_callback(_WORKER_TASKS.discard)
+    return len(candidates)
 
 
 async def _worker_loop() -> None:
@@ -2214,8 +2359,11 @@ async def _worker_loop() -> None:
     try:
         while not _WORKER_STOP:
             try:
+                # Multi-queue: start up to PV_DOWNLOAD_CONCURRENCY downloads in
+                # parallel tasks (each with its own session) and return at once
+                # so a slow download never blocks new ones or the outbox.
+                await _spawn_download_tasks(engine)
                 async with AsyncSessionLocal() as db:
-                    await process_download_queue(db, engine=engine)
                     await reconcile_download_items(db, commit=True)
                     try:
                         from app.bot.services import private_chat as pv_service
@@ -2237,6 +2385,10 @@ async def _worker_loop() -> None:
             except asyncio.CancelledError:
                 break
     finally:
+        for task in list(_WORKER_TASKS):
+            task.cancel()
+        _WORKER_TASKS.clear()
+        _INFLIGHT_REQUESTS.clear()
         try:
             await engine.close()
         except Exception:
@@ -2269,3 +2421,7 @@ async def stop_download_worker() -> None:
             await task
         except (asyncio.CancelledError, Exception):
             pass
+    for child in list(_WORKER_TASKS):
+        child.cancel()
+    _WORKER_TASKS.clear()
+    _INFLIGHT_REQUESTS.clear()
