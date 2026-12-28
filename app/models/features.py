@@ -56,6 +56,15 @@ class ScheduledAction(Base, TimestampMixin):
     executed_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     result: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    name: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    description: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    recurrence: Mapped[str] = mapped_column(String(30), default="once", nullable=False)
+    days_of_week: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    lease_until: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    attempts: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_run_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
 
     group = relationship("Group", back_populates="scheduled_actions")
 
@@ -84,6 +93,11 @@ class ImageGeneration(Base, TimestampMixin):
     height: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     meta: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    file_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    file_size: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    checksum_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    delivery_status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class AudioGeneration(Base, TimestampMixin):
@@ -109,6 +123,10 @@ class AudioGeneration(Base, TimestampMixin):
     duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     message_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
     meta: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    file_path: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)
+    checksum_sha256: Mapped[Optional[str]] = mapped_column(String(64), nullable=True)
+    delivery_status: Mapped[str] = mapped_column(String(24), default="pending", nullable=False)
+    delivered_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 class ApiSetting(Base, TimestampMixin):
@@ -158,6 +176,14 @@ class ActivityLog(Base, TimestampMixin):
     action: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
     source: Mapped[str] = mapped_column(String(40), default="system", nullable=False)
     detail: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    platform: Mapped[str] = mapped_column(String(30), default="eitaa", nullable=False)
+    feature: Mapped[str] = mapped_column(String(60), default="system", index=True, nullable=False)
+    operation: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
+    status: Mapped[str] = mapped_column(String(24), default="success", index=True, nullable=False)
+    correlation_id: Mapped[Optional[str]] = mapped_column(String(100), index=True, nullable=True)
+    provider: Mapped[Optional[str]] = mapped_column(String(60), nullable=True)
+    duration_ms: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    error_code: Mapped[Optional[str]] = mapped_column(String(80), nullable=True)
 
 
 class MemberEvent(Base, TimestampMixin):
@@ -174,3 +200,7 @@ class MemberEvent(Base, TimestampMixin):
     user_id: Mapped[str] = mapped_column(String(100), index=True, nullable=False)
     event: Mapped[str] = mapped_column(String(40), nullable=False)
     detail: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    event_key: Mapped[Optional[str]] = mapped_column(String(120), nullable=True)
+    source: Mapped[str] = mapped_column(String(40), default="webhook", nullable=False)
+    actor_user_id: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    occurred_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)

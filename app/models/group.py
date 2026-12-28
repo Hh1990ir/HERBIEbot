@@ -65,6 +65,9 @@ class GroupConfig(Base, TimestampMixin):
     stats_prefs: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
     reputation_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     feature_settings: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
+    # Subscription plan assigned to this group/channel (bronze|silver|gold).
+    # Nullable: an unset value resolves to SUBSCRIPTION_DEFAULT_GROUP_PLAN.
+    subscription_plan: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
 
     group = relationship("Group", back_populates="config")
 

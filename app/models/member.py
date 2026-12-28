@@ -32,6 +32,8 @@ class Member(Base, TimestampMixin):
     warning_count: Mapped[int] = mapped_column(Integer, default=0)
     reputation_score: Mapped[int] = mapped_column(Integer, default=0)
     joined_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    left_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
+    last_seen_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
 
     group = relationship("Group", back_populates="members")
 

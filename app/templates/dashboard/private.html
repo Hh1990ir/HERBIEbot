@@ -1,0 +1,817 @@
+{% extends "base.html" %}
+
+{% block title %}پیوی‌ها — داشبورد هربی{% endblock %}
+
+{% block content %}
+
+<div class="page-hero">
+  <div>
+    <h2>💬 پیوی‌ها (پیام خصوصی ایتا)</h2>
+    <p class="muted">
+      به‌صورت پیش‌فرض پیوی‌ها <strong>برای همه باز</strong> است: هر کاربری که به حساب شما پیام
+      خصوصی بدهد، هربی با او چت می‌کند و می‌تواند از یوتیوب/اینستاگرام/هر سایتی که yt-dlp
+      پشتیبانی می‌کند ویدیو دانلود کند. کاربر با فرستادن «کمک» راهنما را می‌گیرد. پاسخ‌ها و
+      فایل‌ها از طریق حساب ایتای شما و پل ایتا وب ارسال می‌شوند؛ هیچ
+      پیامی تا وقتی فایل نتیجهٔ واقعی پل ثبت نشود «ارسال‌شده» حساب نمی‌شود.
+    </p>
+  </div>
+  <div class="actions">
+    <button type="button" class="btn btn-outline" onclick="pvRefresh(this)">🔄 بروزرسانی</button>
+    <a class="btn btn-outline" href="/dashboard">⬅️ بازگشت به داشبورد</a>
+  </div>
+</div>
+
+<div id="pvAlert" class="alert"></div>
+
+<!-- Bridge status -->
+<div class="card bridge-card" id="pvBridgeCard">
+  <h2>🌉 وضعیت پل و پیوی‌ها</h2>
+  <p class="muted">
+    پل ایتا وب بین همهٔ گروه‌ها و پیوی‌های هربی مشترک است. برای دریافت پیام‌های خصوصی، پل باید
+    روشن، وارد حساب ایتا وب و «پویش پیوی» باید فعال باشد.
+  </p>
+  <div class="bridge-head">
+    <div class="bridge-status-line">
+      <span id="pvBridgeBadge" class="badge warn">⏳ در حال خواندن وضعیت پل…</span>
+      <span id="pvBridgePid" class="muted" style="font-size:0.8rem;"></span>
+    </div>
+    <div class="actions" style="flex-wrap:wrap;">
+      <button type="button" class="btn" onclick="pvRestartBridge(this)">♻️ ایجاد دوباره پل و باز کردن ایتا وب</button>
+      <button type="button" class="btn btn-outline" onclick="pvRefreshBridge(this)">🔄 بررسی وضعیت پل</button>
+    </div>
+  </div>
+  <div id="pvBridgeAccount" class="muted" style="margin-top:8px;">وضعیت حساب ایتا وب در حال بررسی است…</div>
+  <div id="pvBridgeMessage" class="muted" style="margin-top:6px;"></div>
+  <div id="pvBridgeRecent" style="margin-top:12px;"></div>
+</div>
+
+<!-- Settings -->
+<div class="card">
+  <h2>⚙️ تنظیمات پیوی‌ها</h2>
+  <p class="muted">
+    «فعال بودن پیوی» کلید اصلی است؛ تا روشن نباشد پل هیچ پیام خصوصی را پردازش نمی‌کند.
+    «چت هوش مصنوعی» فقط چت محلی Gemma 4 با تاریخچهٔ مخصوص همان کاربر است و به ابزارهای
+    مدیریت گروه دسترسی ندارد. «باز برای همه» یعنی هر فرستندهٔ پیوی خودکار به فهرست کاربران
+    اضافه می‌شود؛ اگر خاموش باشد فقط کاربرانِ فهرست پاسخ می‌گیرند.
+  </p>
+  <form id="pvSettingsForm">
+    <div class="row">
+      <div class="field" style="min-width:220px;">
+        <label>وضعیت پیوی‌ها</label>
+        <label class="muted" style="display:flex; align-items:center; gap:8px;">
+          <input type="checkbox" id="pvEnabled"> فعال باشد
+        </label>
+      </div>
+      <div class="field" style="min-width:220px;">
+        <label>چت هوش مصنوعی</label>
+        <label class="muted" style="display:flex; align-items:center; gap:8px;">
+          <input type="checkbox" id="pvAiEnabled"> پاسخ هوشمند با Gemma 4
+        </label>
+      </div>
+      <div class="field" style="min-width:220px;">
+        <label>جست‌وجوی وب در چت</label>
+        <label class="muted" style="display:flex; align-items:center; gap:8px;">
+          <input type="checkbox" id="pvWebSearchEnabled"> استفاده از ابزار جست‌وجوی وب
+        </label>
+      </div>
+      <div class="field" style="min-width:220px;">
+        <label>باز برای همه</label>
+        <label class="muted" style="display:flex; align-items:center; gap:8px;">
+          <input type="checkbox" id="pvOpenAccess"> پاسخ به هر کاربر پیوی (خودکار)
+        </label>
+      </div>
+      <div class="field" style="min-width:220px;">
+        <label>دانلودر رسانه</label>
+        <label class="muted" style="display:flex; align-items:center; gap:8px;">
+          <input type="checkbox" id="pvDownloaderEnabled"> دانلود از یوتیوب/اینستاگرام/سایت‌های پشتیبانی‌شده
+        </label>
+      </div>
+      <div class="field" style="min-width:220px;">
+        <label>پیام‌های آمادهٔ زمان‌بندی‌شده</label>
+        <label class="muted" style="display:flex; align-items:center; gap:8px;">
+          <input type="checkbox" id="pvCannedEnabled"> ارسال خودکار به همهٔ پیوی‌ها
+        </label>
+      </div>
+      <div class="field" style="min-width:220px;">
+        <label>پاسخ به پیام‌های غیرمتنی</label>
+        <label class="muted" style="display:flex; align-items:center; gap:8px;">
+          <input type="checkbox" id="pvNontextEnabled"> پاسخ صادقانه به عکس/ویدیو/فایل/صوت
+        </label>
+      </div>
+    </div>
+    <hr style="margin:14px 0; opacity:.3;">
+    <div class="row" style="align-items:flex-end;">
+      <div class="field" style="min-width:220px;">
+        <label>شرط فعال‌سازی دانلود</label>
+        <label class="muted" style="display:flex; align-items:center; gap:8px;">
+          <input type="checkbox" id="pvGateEnabled"> کاربر باید شرط را کامل کند و مدیر تأیید کند
+        </label>
+      </div>
+      <div class="field" style="flex:3; min-width:280px;">
+        <label for="pvGateText">متن شرط (به کاربر نشان داده می‌شود)</label>
+        <textarea id="pvGateText" rows="2" placeholder="مثلاً: عضویت در کانال @example و ارسال اسکرین‌شات"></textarea>
+      </div>
+    </div>
+    <div class="actions" style="margin-top:12px;">
+      <button type="submit" class="btn">💾 ذخیره تنظیمات</button>
+      <span id="pvLimits" class="muted" style="font-size:0.82rem;"></span>
+    </div>
+    <div id="pvDownloaderStatus" class="muted" style="font-size:0.82rem; margin-top:8px;"></div>
+  </form>
+</div>
+
+<!-- Download gate: pending approvals -->
+<div class="card">
+  <h2>🔒 شرط دانلود — درخواست‌های در انتظار تأیید</h2>
+  <p class="muted">
+    وقتی «شرط فعال‌سازی دانلود» روشن باشد، کاربر پیش از دانلود پیام شرط را می‌بیند و درخواستش
+    اینجا برای بررسی ثبت می‌شود. با «تأیید» دانلود برای همان کاربر آزاد و با «رد» مسدود می‌شود.
+  </p>
+  <div class="actions" style="margin-bottom:12px;">
+    <button type="button" class="btn btn-outline" onclick="pvRefresh(this)">🔄 بروزرسانی درخواست‌ها</button>
+  </div>
+  <div id="pvGateWrap" class="table-wrap">در حال بارگذاری…</div>
+</div>
+
+<!-- Ready / canned messages -->
+<div class="card">
+  <h2>✍️ پیام‌های آماده (ارسال زمان‌بندی‌شده به پیوی‌ها)</h2>
+  <p class="muted">
+    هر پیام بازهٔ خودش را دارد؛ هربی هر «بازهٔ دقیقه‌ای» آن پیام را برای همهٔ کاربران فعال پیوی
+    می‌فرستد. ارسال فقط در صف پل ثبت می‌شود و «ارسال‌شده» تلقی نمی‌شود مگر نتیجهٔ واقعی پل برسد.
+  </p>
+  <form id="pvCannedForm">
+    <div class="row" style="align-items:flex-end;">
+      <div class="field" style="flex:1.4; min-width:180px;">
+        <label for="pvCannedTitle">عنوان (اختیاری)</label>
+        <input id="pvCannedTitle" placeholder="مثلاً پیام ساعتگرد">
+      </div>
+      <div class="field" style="flex:3; min-width:260px;">
+        <label for="pvCannedText">متن پیام *</label>
+        <textarea id="pvCannedText" rows="2" placeholder="متن پیامی که به همهٔ پیوی‌ها ارسال شود"></textarea>
+      </div>
+      <div class="field" style="min-width:150px;">
+        <label for="pvCannedInterval">هر چند دقیقه؟</label>
+        <input id="pvCannedInterval" type="number" min="1" value="60">
+      </div>
+      <div class="field" style="min-width:110px;">
+        <label>وضعیت</label>
+        <label class="muted" style="display:flex; align-items:center; gap:8px;">
+          <input type="checkbox" id="pvCannedNewEnabled" checked> فعال
+        </label>
+      </div>
+      <button type="submit" class="btn">➕ افزودن پیام آماده</button>
+    </div>
+  </form>
+  <div id="pvCannedWrap" class="table-wrap" style="margin-top:14px;">در حال بارگذاری…</div>
+</div>
+
+<!-- Contacts / blocklist -->
+<div class="card">
+  <h2>📋 کاربران پیوی</h2>
+  <p class="muted">
+    در حالت «باز برای همه» هر کسی که پیوی بدهد خودکار اینجا اضافه می‌شود. برای افزودن دستی
+    می‌توانید <strong>شناسهٔ عددی</strong> کاربر را وارد کنید یا از <strong>گفتگوهای کشف‌شدهٔ
+    ایتا وب</strong> انتخاب کنید. «مسدود» یعنی هرگز پاسخ نمی‌گیرد (حتی در حالت باز).
+  </p>
+  <form id="pvContactForm">
+    <div class="row" style="margin-bottom:10px; align-items:flex-end;">
+      <div class="field" style="flex:2; min-width:240px;">
+        <label for="pvDialogPicker">انتخاب از گفتگوهای پیوی کشف‌شده (اختیاری)</label>
+        <select id="pvDialogPicker">
+          <option value="">— ابتدا «دریافت گفتگوهای پیوی» را بزنید —</option>
+        </select>
+      </div>
+      <button type="button" class="btn btn-outline" onclick="pvLoadDialogs(this)">🔄 دریافت گفتگوهای پیوی</button>
+    </div>
+    <div id="pvDialogHint" class="muted" style="font-size:0.82rem; margin-bottom:10px;"></div>
+    <div class="row">
+      <div class="field" style="flex:2;">
+        <label for="pvUserId">شناسهٔ عددی کاربر یا یوزرنیم (@) *</label>
+        <input id="pvUserId" placeholder="مثلاً 123456789 یا @username">
+      </div>
+      <div class="field" style="flex:1.4;">
+        <label for="pvFirstName">نام</label>
+        <input id="pvFirstName" placeholder="نام (اختیاری)">
+      </div>
+      <div class="field" style="flex:1.4;">
+        <label for="pvLastName">نام خانوادگی</label>
+        <input id="pvLastName" placeholder="نام خانوادگی (اختیاری)">
+      </div>
+      <div class="field" style="flex:1.6;">
+        <label for="pvNote">یادداشت</label>
+        <input id="pvNote" placeholder="یادداشت داخلی (اختیاری)">
+      </div>
+      <button type="submit" class="btn">➕ افزودن به لیست سفید</button>
+    </div>
+  </form>
+  <div id="pvContactsWrap" class="table-wrap" style="margin-top:14px;">در حال بارگذاری…</div>
+</div>
+
+<!-- Downloads / archive -->
+<div class="card">
+  <h2>📥 دانلودهای پیوی (آرشیو)</h2>
+  <p class="muted">
+    دانلود از یوتیوب، اینستاگرام و هر سایتی که yt-dlp پشتیبانی می‌کند. کاربر در چت یک «فرم
+    دانلود» می‌بیند: نوع (شورت/ویدیوی بلند)، تعداد پست‌های آخر، کیفیت، زبان کپشن و متن تگ؛ سپس
+    لینک‌ها خودکار برداشته و دانلود می‌شوند و هر فایل با کپشن خودکارِ همراه ایموجی و تگ زیر
+    آن برای کاربر ارسال می‌شود؛ وضعیت «ارسال‌شده» فقط با فایل نتیجهٔ واقعی پل تأیید می‌شود.
+  </p>
+  <div class="actions" style="margin-bottom:12px;">
+    <button type="button" class="btn btn-outline" onclick="pvReconcile(this)">🔄 بررسی نتیجهٔ ارسال‌ها</button>
+  </div>
+  <div id="pvDownloaderInfo" class="muted" style="margin-bottom:10px;"></div>
+  <div id="pvDownloadsWrap" class="table-wrap">در حال بارگذاری…</div>
+</div>
+
+<!-- Messages -->
+<div class="card">
+  <h2>📨 آخرین پیام‌های پیوی</h2>
+  <div id="pvMessagesWrap" class="table-wrap">در حال بارگذاری…</div>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+  var INITIAL = {{ overview|tojson }};
+</script>
+<script>
+  var $ = function (id) { return document.getElementById(id); };
+  var PV_LIMITS = (INITIAL && INITIAL.limits) || {};
+
+  function pvShow(message, kind) { showAlert("pvAlert", message, kind); }
+
+  function pvFmt(value) {
+    if (!value) return "—";
+    try {
+      var d = new Date(value);
+      if (isNaN(d.getTime())) return "—";
+      return d.toLocaleString("fa-IR", {
+        year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit",
+      });
+    } catch (e) { return "—"; }
+  }
+
+  function pvStatusBadge(status) {
+    var map = {
+      awaiting_kind: ["warn", "🎞 انتخاب نوع (شورت/بلند)"],
+      awaiting_count: ["warn", "🔢 انتخاب تعداد پست"],
+      awaiting_selection: ["warn", "⏳ انتخاب پست"],
+      awaiting_quality: ["warn", "⏳ انتخاب کیفیت"],
+      awaiting_language: ["warn", "⏳ انتخاب زبان"],
+      awaiting_header: ["warn", "🔗 پیام لینک؟"],
+      awaiting_destination: ["warn", "📤 انتخاب مقصد؟"],
+      awaiting_destination_link: ["warn", "🔗 لینک مقصد"],
+      awaiting_tag: ["warn", "🏷 انتخاب تگ"],
+      downloading: ["info", "⬇️ در حال دانلود"],
+      downloaded: ["info", "📦 دانلود شد"],
+      pending: ["warn", "⏳ در نوبت"],
+      retrying: ["warn", "🔁 تلاش دوباره (محدودیت درخواست)"],
+      queued: ["info", "📤 در صف ارسال"],
+      uploading: ["info", "📤 در حال ارسال"],
+      sent: ["on", "✅ ارسال‌شده"],
+      failed: ["off", "❌ ناموفق"],
+      cancelled: ["off", "🚫 لغو‌شده"],
+    };
+    var item = map[status] || ["info", status || "—"];
+    return "<span class='badge " + item[0] + "'>" + escapeHtml(item[1]) + "</span>";
+  }
+
+  function pvRenderBridge(bridge) {
+    bridge = bridge || {};
+    var badge = $("pvBridgeBadge");
+    if (badge) {
+      var running = Boolean(bridge.running);
+      var loggedIn = Boolean(bridge.logged_in);
+      badge.className = "badge " + (running ? (loggedIn ? "on" : "warn") : "off");
+      badge.textContent = running
+        ? (loggedIn ? "🟢 پل روشن و وارد حساب" : "⏳ پل روشن — در انتظار ورود حساب")
+        : "⏹ پل خاموش";
+    }
+    if ($("pvBridgePid")) $("pvBridgePid").textContent = bridge.pid ? ("PID " + bridge.pid) : "";
+    if ($("pvBridgeAccount")) {
+      var self = bridge.self || {};
+      $("pvBridgeAccount").textContent = self && self.id
+        ? ("حساب ایتا وب: " + (self.name || self.id) + (self.username ? " (@" + self.username + ")" : ""))
+        : "حساب ایتا وب وارد نشده است.";
+    }
+    if ($("pvBridgeMessage")) $("pvBridgeMessage").textContent = bridge.message || "";
+    var enabledBadge = bridge.pv_enabled_in_bridge
+      ? "<span class='badge on'>پویش پیوی در پل: فعال</span>"
+      : "<span class='badge warn'>پویش پیوی در پل: غیرفعال</span>";
+    var recent = bridge.recent || [];
+    var html = enabledBadge;
+    if (recent.length) {
+      html += "<table style='margin-top:10px;'><thead><tr><th>گزارش پیوی</th><th>زمان</th></tr></thead><tbody>";
+      recent.forEach(function (item) {
+        html += "<tr><td>" + escapeHtml(item.note || "") + "</td><td>" + escapeHtml(pvFmt(item.at)) + "</td></tr>";
+      });
+      html += "</tbody></table>";
+    } else {
+      html += "<p class='muted' style='margin-top:10px;'>رویداد پیوی‌ای ثبت نشده است.</p>";
+    }
+    $("pvBridgeRecent").innerHTML = html;
+  }
+
+  function pvRenderSettings(settings, limits) {
+    settings = settings || {};
+    $("pvEnabled").checked = Boolean(settings.enabled);
+    $("pvAiEnabled").checked = Boolean(settings.ai_enabled);
+    $("pvWebSearchEnabled").checked = settings.web_search_enabled !== false;
+    $("pvOpenAccess").checked = settings.open_access !== false;
+    $("pvDownloaderEnabled").checked = settings.downloader_enabled !== false;
+    $("pvCannedEnabled").checked = settings.canned_enabled !== false;
+    $("pvNontextEnabled").checked = settings.nontext_reply_enabled !== false;
+    $("pvGateEnabled").checked = Boolean(settings.download_gate_enabled);
+    $("pvGateText").value = settings.download_gate_text || "";
+    limits = limits || {};
+    $("pvLimits").textContent =
+      "محدودیت نرخ: " + (limits.rate_per_minute || "—") +
+      " پیام در دقیقه • سقف دانلود: " + (limits.download_max_mb || "—") + " مگابایت" +
+      (limits.download_max_items ? (" • حداکثر " + limits.download_max_items + " پست هر درخواست") : "");
+  }
+
+  function pvRenderGate(pending) {
+    pending = pending || [];
+    var wrap = $("pvGateWrap");
+    if (!wrap) return;
+    if (!pending.length) {
+      wrap.innerHTML = "<p class='muted'>درخواست تأیید در انتظاری وجود ندارد.</p>";
+      return;
+    }
+    var html = "<table><thead><tr><th>کاربر</th><th>شناسه</th><th>یادداشت کاربر</th><th>زمان درخواست</th><th>عملیات</th></tr></thead><tbody>";
+    pending.forEach(function (c) {
+      html += "<tr data-id='" + escapeHtml(c.id) + "'>" +
+        "<td>" + escapeHtml(c.display_name || c.user_id) + "</td>" +
+        "<td dir='ltr'>" + escapeHtml(c.user_id) + "</td>" +
+        "<td>" + escapeHtml(c.download_gate_note || "—") + "</td>" +
+        "<td>" + escapeHtml(pvFmt(c.download_gate_requested_at)) + "</td>" +
+        "<td>" +
+        "<button class='btn btn-sm' data-pv-gate-approve='" + escapeHtml(c.id) + "'>✅ تأیید</button> " +
+        "<button class='btn btn-sm btn-danger' data-pv-gate-reject='" + escapeHtml(c.id) + "'>❌ رد</button>" +
+        "</td></tr>";
+    });
+    wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  function pvRenderCanned(messages) {
+    messages = messages || [];
+    var wrap = $("pvCannedWrap");
+    if (!wrap) return;
+    if (!messages.length) {
+      wrap.innerHTML = "<p class='muted'>هنوز پیام آماده‌ای ساخته نشده است.</p>";
+      return;
+    }
+    var html = "<table><thead><tr><th>عنوان</th><th>متن</th><th>هر چند دقیقه</th><th>وضعیت</th><th>آخرین ارسال</th><th>ارسال‌ها</th><th>عملیات</th></tr></thead><tbody>";
+    messages.forEach(function (m) {
+      var status = m.enabled
+        ? "<span class='badge on'>فعال</span>"
+        : "<span class='badge off'>غیرفعال</span>";
+      html += "<tr data-id='" + escapeHtml(m.id) + "'>" +
+        "<td>" + escapeHtml(m.title || "—") + "</td>" +
+        "<td>" + escapeHtml(m.text || "—") + "</td>" +
+        "<td>" + escapeHtml(String(m.interval_minutes)) + "</td>" +
+        "<td>" + status + "</td>" +
+        "<td>" + escapeHtml(pvFmt(m.last_sent_at)) + "</td>" +
+        "<td>" + escapeHtml(String(m.sent_count || 0)) + "</td>" +
+        "<td>" +
+        "<button class='btn btn-sm btn-outline' data-pv-canned-toggle='" + escapeHtml(m.id) + "'>" +
+        (m.enabled ? "⏸️ غیرفعال" : "▶️ فعال") + "</button> " +
+        "<button class='btn btn-sm btn-danger' data-pv-canned-delete='" + escapeHtml(m.id) + "'>🗑️ حذف</button>" +
+        "</td></tr>";
+    });
+    wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  function pvRenderDownloaderStatus(status) {
+    status = status || {};
+    var el = $("pvDownloaderStatus");
+    if (!el) return;
+    var parts = [];
+    parts.push(status.yt_dlp_available
+      ? ("yt-dlp: ✅ " + (status.yt_dlp_version || "نصب‌شده"))
+      : "yt-dlp: ❌ نصب نیست");
+    parts.push(status.ffmpeg_available
+      ? "ffmpeg: ✅ موجود (کیفیت‌های ترکیبی)"
+      : "ffmpeg: ⚠️ موجود نیست (فقط فایل‌های آماده)");
+    if (status.js_runtime) {
+      parts.push("موتور JS: ✅ " + (status.ejs_available ? "EJS+" : "") + "node");
+    } else {
+      parts.push("موتور JS: ⚠️ پیدا نشد (برخی ویدیوهای یوتیوب ممکن است دانلود نشوند)");
+    }
+    parts.push(status.cookies_configured
+      ? "کوکی‌ها: ✅ تنظیم‌شده (ضدخطای ربات)"
+      : "کوکی‌ها: ⚠️ تنظیم نشده (در صورت خطای «ربات» یک cookies.txt یا نام مرورگر بده)");
+    if (status.curl_cffi_available) parts.push("جعل مرورگر: ✅");
+    el.textContent = parts.join(" • ");
+  }
+
+  function pvContactRow(c) {
+    var status = c.blocked
+      ? "<span class='badge off'>مسدود</span>"
+      : (c.enabled ? "<span class='badge on'>فعال</span>" : "<span class='badge off'>غیرفعال</span>");
+    if (c.download_gate_status === "pending") status += " <span class='badge warn'>⏳ در انتظار تأیید دانلود</span>";
+    else if (c.download_gate_status === "approved") status += " <span class='badge on'>🔓 دانلود تأیید</span>";
+    else if (c.download_gate_status === "rejected") status += " <span class='badge off'>🔒 دانلود رد</span>";
+    var name = c.display_name || c.user_id;
+    var uname = c.username ? ("@" + c.username) : "—";
+    var tag = c.auto_discovered ? " <span class='badge info'>خودکار</span>" : "";
+    var actions =
+      "<button class='btn btn-sm btn-outline' data-pv-toggle='" + escapeHtml(c.id) + "'>" +
+      (c.enabled ? "⏸️ غیرفعال" : "▶️ فعال") + "</button> " +
+      "<button class='btn btn-sm " + (c.blocked ? "btn-outline" : "btn-danger") + "' data-pv-block='" + escapeHtml(c.id) + "'>" +
+      (c.blocked ? "♻️ رفع مسدودی" : "🚫 مسدود") + "</button> " +
+      "<button class='btn btn-sm btn-danger' data-pv-delete='" + escapeHtml(c.id) + "'>🗑️ حذف</button>";
+    return "<tr data-id='" + escapeHtml(c.id) + "'>" +
+      "<td>" + escapeHtml(name) + tag + "</td>" +
+      "<td dir='ltr'>" + escapeHtml(c.user_id) + "</td>" +
+      "<td dir='ltr'>" + escapeHtml(uname) + "</td>" +
+      "<td>" + status + "</td>" +
+      "<td>" + escapeHtml(c.note || "—") + "</td>" +
+      "<td>" + escapeHtml(pvFmt(c.last_message_at)) + "</td>" +
+      "<td>" + actions + "</td></tr>";
+  }
+
+  function pvRenderContacts(contacts) {
+    contacts = contacts || [];
+    var wrap = $("pvContactsWrap");
+    if (!contacts.length) {
+      wrap.innerHTML = "<p class='muted'>هنوز کاربری در لیست سفید نیست.</p>";
+      return;
+    }
+    var html = "<table><thead><tr><th>نام</th><th>شناسه</th><th>یوزرنیم</th><th>وضعیت</th><th>یادداشت</th><th>آخرین پیام</th><th>عملیات</th></tr></thead><tbody>";
+    contacts.forEach(function (c) { html += pvContactRow(c); });
+    wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  function pvRenderMessages(data) {
+    var msgs = (data && data.messages) || [];
+    var wrap = $("pvMessagesWrap");
+    if (!msgs.length) {
+      wrap.innerHTML = "<p class='muted'>هنوز پیامی رد و بدل نشده است.</p>";
+      return;
+    }
+    var html = "<table><thead><tr><th>کاربر</th><th>جهت</th><th>نوع</th><th>متن</th><th>وضعیت</th><th>زمان</th></tr></thead><tbody>";
+    msgs.forEach(function (m) {
+      var dir = m.direction === "out" ? "<span class='badge info'>خروجی</span>" : "<span class='badge on'>ورودی</span>";
+      html += "<tr>" +
+        "<td dir='ltr'>" + escapeHtml(m.user_id) + "</td>" +
+        "<td>" + dir + "</td>" +
+        "<td>" + escapeHtml(m.message_type || "text") + "</td>" +
+        "<td>" + escapeHtml(m.text || "—") + "</td>" +
+        "<td>" + escapeHtml(m.status || "—") + "</td>" +
+        "<td>" + escapeHtml(pvFmt(m.created_at)) + "</td></tr>";
+    });
+    wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  function pvRenderDownloads(data) {
+    var items = (data && data.download_items) || [];
+    var requests = (data && data.download_requests) || [];
+    var info = $("pvDownloaderInfo");
+    if (info) {
+      var active = requests.filter(function (r) {
+        return r.status && r.status.indexOf("awaiting") === 0 || r.status === "downloading";
+      });
+      info.textContent = requests.length
+        ? (requests.length + " درخواست دانلود • " + active.length + " در جریان • " + items.length + " فایل در آرشیو")
+        : "هنوز درخواست دانلودی ثبت نشده است.";
+    }
+    var wrap = $("pvDownloadsWrap");
+    if (!wrap) return;
+    if (!items.length) {
+      wrap.innerHTML = "<p class='muted'>هیچ فایل دانلودشده‌ای در آرشیو نیست.</p>";
+      return;
+    }
+    var html = "<table><thead><tr><th>کاربر</th><th>عنوان</th><th>کیفیت</th><th>کپشن</th><th>حجم</th><th>وضعیت</th><th>زمان</th><th>خطا</th></tr></thead><tbody>";
+    items.forEach(function (it) {
+      var mb = it.size_bytes ? (Math.round(it.size_bytes / (1024 * 1024) * 10) / 10 + " MB") : "—";
+      html += "<tr>" +
+        "<td dir='ltr'>" + escapeHtml(it.user_id) + "</td>" +
+        "<td>" + escapeHtml(it.title || it.source_url || "—") + "</td>" +
+        "<td>" + escapeHtml(it.quality || "—") + "</td>" +
+        "<td>" + escapeHtml(it.caption || "—") + "</td>" +
+        "<td>" + escapeHtml(mb) + "</td>" +
+        "<td>" + pvStatusBadge(it.status) + "</td>" +
+        "<td>" + escapeHtml(pvFmt(it.sent_at || it.created_at)) + "</td>" +
+        "<td>" + escapeHtml(it.error || "—") + "</td></tr>";
+    });
+    wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  function pvRenderAll(data) {
+    if (!data) return;
+    INITIAL = data;
+    pvRenderSettings(data.settings, data.limits);
+    pvRenderDownloaderStatus(data.downloader);
+    pvRenderContacts(data.contacts);
+    pvRenderDownloads(data);
+    pvRenderMessages(data);
+    pvRenderBridge(data.bridge);
+    pvRenderGate(data.gate_pending_contacts);
+    pvRenderCanned(data.canned_messages);
+  }
+
+  async function pvRefresh(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch("/api/private"));
+      pvRenderAll(data);
+      pvShow("✅ اطلاعات پیوی‌ها به‌روزرسانی شد.", "ok");
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function pvRefreshBridge(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch("/api/private/bridge/status"));
+      pvRenderBridge(data);
+      pvShow("✅ وضعیت پل به‌روزرسانی شد.", "ok");
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function pvRestartBridge(btn) {
+    if (btn) btn.disabled = true;
+    pvShow("⏳ در حال بستن پل فعلی و ایجاد دوبارهٔ پل با پنجرهٔ ورود ایتا وب…", "info");
+    try {
+      var data = await readJson(await apiFetch("/api/bridge/restart", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ login: true, headed: true }),
+        timeoutMs: 40000,
+      }));
+      pvRenderBridge(data);
+      var info = data.restart || {};
+      if (info.started) {
+        pvShow("✅ پل دوباره ایجاد شد" + (info.pid ? " (PID " + info.pid + ")" : "") +
+          ". در پنجرهٔ بازشده وارد حساب ایتا وب شوید.", "ok");
+      } else if (info.already_running) {
+        pvShow("⚠️ پل قبلی هنوز در حال اجراست؛ چند لحظه صبر کنید و دوباره تلاش کنید.", "warn");
+      } else {
+        pvShow("⚠️ پل دوباره ایجاد نشد: " + (data.message || "علت نامشخص"), "warn");
+      }
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function pvLoadDialogs(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch("/api/private/dialogs"));
+      var picker = $("pvDialogPicker");
+      var dialogs = data.pv_dialogs || [];
+      picker.innerHTML = "<option value=''>— از لیست انتخاب کنید یا شناسه را دستی وارد کنید —</option>";
+      dialogs.forEach(function (d) {
+        var uid = d.user_id || d.peer_id || "";
+        var name = d.title || d.name || uid;
+        var uname = d.username ? (" @" + d.username) : "";
+        var opt = document.createElement("option");
+        opt.value = uid;
+        opt.textContent = name + uname + " (" + uid + ")";
+        picker.appendChild(opt);
+      });
+      var hint = $("pvDialogHint");
+      if (!data.running) {
+        hint.textContent = "پل روشن نیست؛ ابتدا پل را روشن و وارد حساب ایتا وب شوید.";
+      } else if (!data.logged_in) {
+        hint.textContent = "حساب ایتا وب وارد نشده است؛ ابتدا در پنجرهٔ پل وارد شوید.";
+      } else if (!dialogs.length) {
+        hint.textContent = "گفتگوی خصوصی‌ای کشف نشد. می‌توانید شناسهٔ عددی کاربر را دستی وارد کنید.";
+      } else {
+        hint.textContent = dialogs.length + " گفتگوی پیوی از ایتا وب خوانده شد.";
+      }
+      pvShow("✅ فهرست گفتگوهای پیوی بروزرسانی شد.", "ok");
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function pvReconcile(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch("/api/private/reconcile", { method: "POST" }));
+      pvShow("✅ بررسی انجام شد؛ " + (data.updated || 0) + " کار بروزرسانی شد.", "ok");
+      await pvRefresh();
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  /* Settings form */
+  var settingsForm = $("pvSettingsForm");
+  if (settingsForm) {
+    settingsForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var btn = settingsForm.querySelector("button[type='submit']");
+      if (btn) btn.disabled = true;
+      try {
+        var data = await readJson(await apiFetch("/api/private/settings", {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            enabled: $("pvEnabled").checked,
+            ai_enabled: $("pvAiEnabled").checked,
+            web_search_enabled: $("pvWebSearchEnabled").checked,
+            open_access: $("pvOpenAccess").checked,
+            downloader_enabled: $("pvDownloaderEnabled").checked,
+            canned_enabled: $("pvCannedEnabled").checked,
+            nontext_reply_enabled: $("pvNontextEnabled").checked,
+            download_gate_enabled: $("pvGateEnabled").checked,
+            download_gate_text: $("pvGateText").value || null,
+          }),
+        }));
+        pvRenderSettings(data, PV_LIMITS);
+        pvShow("✅ تنظیمات پیوی‌ها ذخیره شد.", "ok");
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { if (btn) btn.disabled = false; }
+    });
+  }
+
+  /* Add-contact form */
+  var contactForm = $("pvContactForm");
+  if (contactForm) {
+    contactForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var picker = $("pvDialogPicker");
+      var ref = picker && picker.value ? picker.value : ($("pvUserId").value || "").trim();
+      if (!ref) { pvShow("شناسهٔ کاربر پیوی را وارد کنید یا از لیست انتخاب کنید.", "err"); return; }
+      var btn = contactForm.querySelector("button[type='submit']");
+      if (btn) btn.disabled = true;
+      var body = {
+        first_name: $("pvFirstName").value || null,
+        last_name: $("pvLastName").value || null,
+        note: $("pvNote").value || null,
+      };
+      if (ref.charAt(0) === "@") body.username = ref;
+      else body.user_id = ref;
+      try {
+        await readJson(await apiFetch("/api/private/contacts", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(body),
+        }));
+        contactForm.reset();
+        pvShow("✅ کاربر به لیست سفید اضافه شد.", "ok");
+        await pvRefresh();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { if (btn) btn.disabled = false; }
+    });
+  }
+
+  /* Delegated allowlist actions */
+  var contactsWrap = $("pvContactsWrap");
+  if (contactsWrap) {
+    contactsWrap.addEventListener("click", async function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var toggleId = target.getAttribute("data-pv-toggle");
+      var blockId = target.getAttribute("data-pv-block");
+      var deleteId = target.getAttribute("data-pv-delete");
+      var tr = target.closest ? target.closest("tr") : null;
+      if (toggleId) {
+        var currentlyOn = tr && tr.querySelector(".badge.on");
+        target.disabled = true;
+        try {
+          await readJson(await apiFetch("/api/private/contacts/" + encodeURIComponent(toggleId), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: !currentlyOn }),
+          }));
+          pvShow("✅ وضعیت کاربر بروزرسانی شد.", "ok");
+          await pvRefresh();
+        } catch (err) {
+          pvShow("❌ " + err.message, "err");
+        } finally { target.disabled = false; }
+      } else if (blockId) {
+        target.disabled = true;
+        var wantBlocked = target.textContent.indexOf("رفع") === -1;
+        try {
+          await readJson(await apiFetch("/api/private/contacts/" + encodeURIComponent(blockId), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ blocked: wantBlocked }),
+          }));
+          pvShow("✅ وضعیت مسدودی بروزرسانی شد.", "ok");
+          await pvRefresh();
+        } catch (err) {
+          pvShow("❌ " + err.message, "err");
+        } finally { target.disabled = false; }
+      } else if (deleteId) {
+        if (!window.confirm("این کاربر از لیست سفید پیوی حذف شود؟ (تاریخچهٔ پیام و دانلودهای او هم حذف می‌شود)")) return;
+        target.disabled = true;
+        try {
+          await readJson(await apiFetch("/api/private/contacts/" + encodeURIComponent(deleteId), { method: "DELETE" }));
+          pvShow("✅ کاربر حذف شد.", "ok");
+          await pvRefresh();
+        } catch (err) {
+          pvShow("❌ " + err.message, "err");
+        } finally { target.disabled = false; }
+      }
+    });
+  }
+
+  /* Delegated download-gate decisions */
+  var gateWrap = $("pvGateWrap");
+  if (gateWrap) {
+    gateWrap.addEventListener("click", async function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var approveId = target.getAttribute("data-pv-gate-approve");
+      var rejectId = target.getAttribute("data-pv-gate-reject");
+      var contactId = approveId || rejectId;
+      if (!contactId) return;
+      target.disabled = true;
+      try {
+        await readJson(await apiFetch("/api/private/contacts/" + encodeURIComponent(contactId) + "/gate", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ approve: Boolean(approveId) }),
+        }));
+        pvShow(approveId ? "✅ درخواست تأیید شد." : "❌ درخواست رد شد.", "ok");
+        await pvRefresh();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { target.disabled = false; }
+    });
+  }
+
+  /* Ready-message form + actions */
+  var cannedForm = $("pvCannedForm");
+  if (cannedForm) {
+    cannedForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var text = ($("pvCannedText").value || "").trim();
+      if (!text) { pvShow("متن پیام آماده را وارد کنید.", "err"); return; }
+      var btn = cannedForm.querySelector("button[type='submit']");
+      if (btn) btn.disabled = true;
+      try {
+        await readJson(await apiFetch("/api/private/canned", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title: $("pvCannedTitle").value || null,
+            text: text,
+            interval_minutes: parseInt($("pvCannedInterval").value, 10) || 60,
+            enabled: $("pvCannedNewEnabled").checked,
+          }),
+        }));
+        cannedForm.reset();
+        $("pvCannedInterval").value = 60;
+        $("pvCannedNewEnabled").checked = true;
+        pvShow("✅ پیام آماده ذخیره شد.", "ok");
+        await pvRefresh();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { if (btn) btn.disabled = false; }
+    });
+  }
+
+  var cannedWrap = $("pvCannedWrap");
+  if (cannedWrap) {
+    cannedWrap.addEventListener("click", async function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var toggleId = target.getAttribute("data-pv-canned-toggle");
+      var deleteId = target.getAttribute("data-pv-canned-delete");
+      var tr = target.closest ? target.closest("tr") : null;
+      if (toggleId) {
+        var currentlyOn = tr && tr.querySelector(".badge.on");
+        target.disabled = true;
+        try {
+          await readJson(await apiFetch("/api/private/canned/" + encodeURIComponent(toggleId), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: !currentlyOn }),
+          }));
+          pvShow("✅ وضعیت پیام آماده بروزرسانی شد.", "ok");
+          await pvRefresh();
+        } catch (err) {
+          pvShow("❌ " + err.message, "err");
+        } finally { target.disabled = false; }
+      } else if (deleteId) {
+        if (!window.confirm("این پیام آماده حذف شود؟")) return;
+        target.disabled = true;
+        try {
+          await readJson(await apiFetch("/api/private/canned/" + encodeURIComponent(deleteId), { method: "DELETE" }));
+          pvShow("✅ پیام آماده حذف شد.", "ok");
+          await pvRefresh();
+        } catch (err) {
+          pvShow("❌ " + err.message, "err");
+        } finally { target.disabled = false; }
+      }
+    });
+  }
+
+  /* Initial render from the server-rendered snapshot. */
+  pvRenderAll(INITIAL);
+</script>
+{% endblock %}

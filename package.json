@@ -1,0 +1,17 @@
+{
+  "name": "herby-dashboard",
+  "private": true,
+  "version": "3.1.0",
+  "description": "Node.js build toolchain for the self-hosted H.E.R.B.I.E dashboard: Three.js 3D scene, bundled CSS and self-hosted Persian fonts (Vazirmatn + Lalezar).",
+  "type": "module",
+  "scripts": {
+    "build": "node scripts/build_dashboard.mjs",
+    "check": "node --check web/js/herbie.js && node --check web/js/herbie-3d.js && node --check scripts/build_dashboard.mjs && node scripts/build_dashboard.mjs --check"
+  },
+  "devDependencies": {
+    "@fontsource-variable/vazirmatn": "5.2.5",
+    "@fontsource/lalezar": "5.2.5",
+    "esbuild": "0.28.2",
+    "three": "0.188.0"
+  }
+}

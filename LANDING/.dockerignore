@@ -1,0 +1,17 @@
+node_modules
+.git
+.gitignore
+data
+dist
+.env
+.env.local
+.env.production
+*.log
+logs
+backups
+Dockerfile
+docker-compose.yml
+.dockerignore
+README.md
+MASTER_PROMPT.md
+deploy

@@ -15,9 +15,7 @@ from pathlib import Path
 os.environ["STARTUP_BROADCAST_ENABLED"] = "false"
 os.environ["SHUTDOWN_BROADCAST_ENABLED"] = "false"
 os.environ["OLLAMA_ENABLED"] = "false"
-# Keep tests fully offline even when the developer's .env has real cloud keys.
-os.environ["NVIDIA_ENABLED"] = "false"
-os.environ["OPENCODE_ENABLED"] = "false"
+# Keep tests fully offline even when the developer's .env has real provider keys.
 os.environ["OPENAI_API_KEY"] = ""
 os.environ["DASHBOARD_SECRET"] = "test-secret"
 # Never write test outbox/bridge state into the live data/ and logs/ folders.
@@ -605,13 +603,14 @@ def test_dashboard_pages_show_new_ui():
 
 
 def test_ollama_payload_thinking_flag():
-    from app.bot.services.ollama_service import OllamaService, model_supports_thinking
+    from app.bot.services.ai import OllamaEngine, model_supports_thinking
 
+    assert model_supports_thinking("gemma4:e4b-it-qat") is True
     assert model_supports_thinking("qwen3:4b") is True
     assert model_supports_thinking("qwen2.5:3b") is False
 
-    svc = OllamaService()
-    svc.model = "qwen3:4b"
+    svc = OllamaEngine()
+    svc.model = "gemma4:e4b-it-qat"
     payload = svc.build_chat_payload([{"role": "user", "content": "سلام"}])
     assert payload["think"] is False
     assert payload["stream"] is False

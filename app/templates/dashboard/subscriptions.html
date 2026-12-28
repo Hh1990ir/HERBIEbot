@@ -1,0 +1,350 @@
+{% extends "base.html" %}
+
+{% block title %}اشتراک‌ها — داشبورد هربی{% endblock %}
+
+{% block content %}
+
+<style>
+  .sub-bulk {
+    display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+    padding: 12px 14px; margin: 8px 0 14px; border-radius: 14px;
+    background: rgba(124, 108, 255, 0.08); border: 1px solid rgba(124, 108, 255, 0.18);
+  }
+  .sub-bulk select, .sub-bulk input, .sub-search, .data-cell-select {
+    background: #0d1330; color: var(--text); border: 1px solid rgba(124, 108, 255, 0.3);
+    border-radius: 10px; padding: 8px 10px; font: inherit; font-size: 0.85rem;
+  }
+  .sub-search { min-width: 200px; }
+  .sub-bulk select option, .data-cell-select option { background: #0d1330; color: var(--text); }
+  .sub-catalog { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 14px; margin-top: 18px; }
+  .sub-plan-card {
+    padding: 14px 16px; border-radius: 14px; background: rgba(12, 18, 44, 0.7);
+    border: 1px solid rgba(124, 108, 255, 0.2);
+  }
+  .sub-plan-card h3 { margin: 0 0 6px; font-size: 1rem; }
+  .sub-plan-card ul { margin: 8px 0 0; padding-inline-start: 18px; font-size: 0.85rem; line-height: 1.9; color: var(--muted); }
+  .tabs { margin-bottom: 14px; }
+</style>
+
+<div class="page-hero">
+  <div>
+    <h2>🏆 اشتراک‌ها</h2>
+    <p class="muted">
+      اینجا پلن اشتراک را <strong>گپ‌به‌گپ</strong> (برای هر گروه/کانال) و
+      <strong>یوزربه‌یوزر</strong> (برای هر کاربر پیوی) تعیین می‌کنی. می‌توانی همه را
+      یک‌جا انتخاب کنی یا چند مورد را با تیک انتخاب و پلن را اعمال کنی. تغییر پلن هر ردیف
+      را می‌توانی مستقیم از همان دراپ‌داون کنار نامش انجام دهی.
+    </p>
+  </div>
+  <div class="actions">
+    <button type="button" class="btn btn-outline" onclick="subRefresh(this)">🔄 بروزرسانی</button>
+    <a class="btn btn-outline" href="/dashboard">⬅️ بازگشت به داشبورد</a>
+  </div>
+</div>
+
+<div id="subAlert" class="alert"></div>
+
+<div class="card">
+  <div class="tabs" role="tablist">
+    <button type="button" class="tab active" data-tab="groups" onclick="subTab('groups')">
+      🛡 مدیریت گروه <span class="muted" id="subGroupCount"></span>
+    </button>
+    <button type="button" class="tab" data-tab="pv" onclick="subTab('pv')">
+      🎬 دانلودر و چت‌بات <span class="muted" id="subPvCount"></span>
+    </button>
+  </div>
+</div>
+
+<!-- ============================== GROUPS TAB ============================== -->
+<div class="card sub-panel" id="subPanelGroups">
+  <h2>🛡 پلن مدیریت گروه (گپ‌به‌گپ)</h2>
+  <div class="sub-bulk">
+    <label class="muted" style="display:flex; align-items:center; gap:8px;">
+      <input type="checkbox" id="subGroupAll" onchange="subToggleAll('groups', this.checked)">
+      انتخاب همه
+    </label>
+    <span class="muted" id="subGroupSelected">۰ مورد انتخاب‌شده</span>
+    <select id="subGroupBulkPlan"></select>
+    <button type="button" class="btn" onclick="subApplyBulk('groups', this)">اعمال پلن به انتخاب‌شده‌ها</button>
+    <input type="search" id="subGroupSearch" class="sub-search" placeholder="جست‌وجوی نام گروه…" oninput="subRender('groups')">
+    <select id="subGroupFilter" onchange="subRender('groups')"></select>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th style="width:44px;">☑</th>
+          <th>گروه / کانال</th>
+          <th>نوع</th>
+          <th>اعضا</th>
+          <th>پلن فعلی</th>
+          <th>وضعیت</th>
+        </tr>
+      </thead>
+      <tbody id="subGroupsBody"></tbody>
+    </table>
+  </div>
+  <div id="subGroupCatalog" class="sub-catalog"></div>
+</div>
+
+<!-- ================================ PV TAB ================================ -->
+<div class="card sub-panel" id="subPanelPv" style="display:none;">
+  <h2>🎬 پلن دانلودر و چت‌بات (یوزربه‌یوزر)</h2>
+  <div class="sub-bulk">
+    <label class="muted" style="display:flex; align-items:center; gap:8px;">
+      <input type="checkbox" id="subPvAll" onchange="subToggleAll('pv', this.checked)">
+      انتخاب همه
+    </label>
+    <span class="muted" id="subPvSelected">۰ مورد انتخاب‌شده</span>
+    <select id="subPvBulkPlan"></select>
+    <button type="button" class="btn" onclick="subApplyBulk('pv', this)">اعمال پلن به انتخاب‌شده‌ها</button>
+    <input type="search" id="subPvSearch" class="sub-search" placeholder="جست‌وجوی نام/آیدی کاربر…" oninput="subRender('pv')">
+    <select id="subPvFilter" onchange="subRender('pv')"></select>
+  </div>
+  <div class="table-wrap">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th style="width:44px;">☑</th>
+          <th>کاربر پیوی</th>
+          <th>@یوزرنیم</th>
+          <th>مصرف ماه</th>
+          <th>پلن فعلی</th>
+          <th>وضعیت</th>
+        </tr>
+      </thead>
+      <tbody id="subPvBody"></tbody>
+    </table>
+  </div>
+  <div id="subPvCatalog" class="sub-catalog"></div>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+  var INITIAL = {{ overview|tojson }};
+</script>
+<script>
+  var $ = function (id) { return document.getElementById(id); };
+  var SUBS = INITIAL || {};
+  var GROUP_PLANS = SUBS.group_plans || [];
+  var PV_PLANS = SUBS.pv_plans || [];
+  var GROUPS = SUBS.groups || [];
+  var CONTACTS = SUBS.contacts || [];
+  var selectedGroups = {};
+  var selectedPv = {};
+
+  function subShow(message, kind) { showAlert("subAlert", message, kind); }
+
+  function planByCode(catalog, code) {
+    for (var i = 0; i < catalog.length; i++) if (catalog[i].code === code) return catalog[i];
+    return null;
+  }
+
+  function planLabel(p) { return p ? (p.emoji + " " + p.name_fa + " — «" + p.title_fa + "»") : "—"; }
+
+  function fillPlanSelects() {
+    function options() {
+      return GROUP_PLANS.map(function (p) {
+        return "<option value='" + p.code + "'>" + escapeHtml(planLabel(p)) + "</option>";
+      }).join("");
+    }
+    if ($("subGroupBulkPlan")) $("subGroupBulkPlan").innerHTML = options();
+    if ($("subGroupFilter")) {
+      $("subGroupFilter").innerHTML = "<option value=''>همهٔ پلن‌ها</option>" + GROUP_PLANS.map(function (p) {
+        return "<option value='" + p.code + "'>فقط " + escapeHtml(p.name_fa) + "</option>";
+      }).join("");
+    }
+    if ($("subPvBulkPlan")) $("subPvBulkPlan").innerHTML = PV_PLANS.map(function (p) {
+      return "<option value='" + p.code + "'>" + escapeHtml(planLabel(p)) + "</option>";
+    }).join("");
+    if ($("subPvFilter")) {
+      $("subPvFilter").innerHTML = "<option value=''>همهٔ پلن‌ها</option>" + PV_PLANS.map(function (p) {
+        return "<option value='" + p.code + "'>فقط " + escapeHtml(p.name_fa) + "</option>";
+      }).join("");
+    }
+  }
+
+  function rowPlanSelect(catalog, code, onchangeExpr) {
+    return "<select class='data-cell-select' onchange=\"" + onchangeExpr + "\">" + catalog.map(function (p) {
+      return "<option value='" + p.code + "'" + (p.code === code ? " selected" : "") + ">" +
+        escapeHtml(p.emoji + " " + p.name_fa) + "</option>";
+    }).join("") + "</select>";
+  }
+
+  function typeLabel(t) {
+    var map = { supergroup: "👥 گروه", group: "👥 گروه", channel: "📢 کانال", private: "👤 خصوصی" };
+    return map[t] || (t || "—");
+  }
+
+  function subRender(kind) {
+    if (kind === "groups") {
+      var q = ($("subGroupSearch").value || "").trim().toLowerCase();
+      var f = $("subGroupFilter").value;
+      var visible = GROUPS.filter(function (g) {
+        if (f && g.plan !== f) return false;
+        if (!q) return true;
+        return (String(g.title || "") + " " + String(g.username || "") + " " + String(g.telegram_id || "")).toLowerCase().indexOf(q) >= 0;
+      });
+      $("subGroupsBody").innerHTML = visible.map(function (g) {
+        var checked = selectedGroups[g.id] ? " checked" : "";
+        return "<tr>" +
+          "<td><input type='checkbox' data-gid='" + g.id + "'" + checked + " onchange=\"subToggleOne('groups','" + g.id + "', this.checked)\"></td>" +
+          "<td><strong>" + escapeHtml(g.title || "—") + "</strong>" +
+            (g.username ? "<div class='muted' style='font-size:.8rem;'>@" + escapeHtml(g.username) + "</div>" : "") + "</td>" +
+          "<td>" + escapeHtml(typeLabel(g.type)) + "</td>" +
+          "<td>" + (g.member_count == null ? "—" : escapeHtml(String(g.member_count))) + "</td>" +
+          "<td>" + rowPlanSelect(GROUP_PLANS, g.plan, "subAssignGroup('" + g.id + "', this.value)") + "</td>" +
+          "<td>" + (g.is_active ? "<span class='badge on'>فعال</span>" : "<span class='badge off'>غیرفعال</span>") +
+            (g.plan_explicit ? "" : "<div class='muted' style='font-size:.75rem;'>پیش‌فرض</div>") + "</td>" +
+          "</tr>";
+      }).join("");
+      $("subGroupCount").textContent = "(" + GROUPS.length + ")";
+      updateSelectedLabel("groups");
+    } else {
+      var q2 = ($("subPvSearch").value || "").trim().toLowerCase();
+      var f2 = $("subPvFilter").value;
+      var visible2 = CONTACTS.filter(function (c) {
+        if (f2 && c.plan !== f2) return false;
+        if (!q2) return true;
+        return (String(c.full_name || "") + " " + String(c.username || "") + " " + String(c.user_id || "")).toLowerCase().indexOf(q2) >= 0;
+      });
+      $("subPvBody").innerHTML = visible2.map(function (c) {
+        var checked = selectedPv[c.id] ? " checked" : "";
+        var used = c.posts_used || 0;
+        var limit = c.posts_limit || 0;
+        return "<tr>" +
+          "<td><input type='checkbox' data-cid='" + c.id + "'" + checked + " onchange=\"subToggleOne('pv','" + c.id + "', this.checked)\"></td>" +
+          "<td><strong>" + escapeHtml(c.full_name || c.first_name || "—") + "</strong>" +
+            "<div class='muted' style='font-size:.75rem;'>" + escapeHtml(String(c.user_id || "")) + "</div></td>" +
+          "<td>" + (c.username ? "@" + escapeHtml(c.username) : "—") + "</td>" +
+          "<td>" + escapeHtml(String(used) + " / " + String(limit)) + "</td>" +
+          "<td>" + rowPlanSelect(PV_PLANS, c.plan, "subAssignPv('" + c.id + "', this.value)") + "</td>" +
+          "<td>" + (c.blocked ? "<span class='badge off'>مسدود</span>" :
+            (c.enabled ? "<span class='badge on'>فعال</span>" : "<span class='badge warn'>غیرفعال</span>")) +
+            (c.plan_explicit ? "" : "<div class='muted' style='font-size:.75rem;'>پیش‌فرض</div>") + "</td>" +
+          "</tr>";
+      }).join("");
+      $("subPvCount").textContent = "(" + CONTACTS.length + ")";
+      updateSelectedLabel("pv");
+    }
+  }
+
+  function selectedCount(kind) {
+    var store = kind === "groups" ? selectedGroups : selectedPv;
+    return Object.keys(store).filter(function (k) { return store[k]; }).length;
+  }
+
+  function updateSelectedLabel(kind) {
+    var n = selectedCount(kind);
+    var el = kind === "groups" ? $("subGroupSelected") : $("subPvSelected");
+    if (el) el.textContent = n + " مورد انتخاب‌شده";
+  }
+
+  function subToggleOne(kind, id, checked) {
+    var store = kind === "groups" ? selectedGroups : selectedPv;
+    if (checked) store[id] = true; else delete store[id];
+    updateSelectedLabel(kind);
+  }
+
+  function subToggleAll(kind, checked) {
+    var store = kind === "groups" ? selectedGroups : selectedPv;
+    var list = kind === "groups" ? GROUPS : CONTACTS;
+    if (checked) list.forEach(function (x) { store[x.id] = true; });
+    else Object.keys(store).forEach(function (k) { delete store[k]; });
+    subRender(kind);
+  }
+
+  function subTab(name) {
+    var groups = name === "groups";
+    $("subPanelGroups").style.display = groups ? "" : "none";
+    $("subPanelPv").style.display = groups ? "none" : "";
+    document.querySelectorAll(".tab[data-tab]").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-tab") === name);
+    });
+  }
+
+  async function subAssignGroup(id, plan) {
+    try {
+      var data = await readJson(await apiFetch("/api/subscriptions/groups", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: plan, ids: [id] }),
+      }));
+      subShow("✅ " + (data.message || "پلن ثبت شد."), "ok");
+      await subReload();
+    } catch (err) { subShow("❌ " + err.message, "err"); }
+  }
+
+  async function subAssignPv(id, plan) {
+    try {
+      var data = await readJson(await apiFetch("/api/subscriptions/pv", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: plan, ids: [id] }),
+      }));
+      subShow("✅ " + (data.message || "پلن ثبت شد."), "ok");
+      await subReload();
+    } catch (err) { subShow("❌ " + err.message, "err"); }
+  }
+
+  async function subApplyBulk(kind, btn) {
+    var store = kind === "groups" ? selectedGroups : selectedPv;
+    var ids = Object.keys(store).filter(function (k) { return store[k]; });
+    var plan = kind === "groups" ? $("subGroupBulkPlan").value : $("subPvBulkPlan").value;
+    var url = kind === "groups" ? "/api/subscriptions/groups" : "/api/subscriptions/pv";
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: plan, ids: ids }),
+      }));
+      subShow("✅ " + (data.message || "پلن اعمال شد."), "ok");
+      await subReload();
+    } catch (err) {
+      subShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  function subCatalogHtml(kind) {
+    var plans = kind === "groups" ? GROUP_PLANS : PV_PLANS;
+    return plans.map(function (p) {
+      var items = (p.catalog || []).map(function (x) { return "<li>" + escapeHtml(x) + "</li>"; }).join("");
+      return "<div class='sub-plan-card'>" +
+        "<h3>" + escapeHtml(p.emoji + " " + p.name_fa + " — «" + p.title_fa + "»") + "</h3>" +
+        "<p class='muted'>" + escapeHtml(p.tagline || "") + "</p>" +
+        "<ul>" + items + "</ul></div>";
+    }).join("");
+  }
+
+  async function subReload(silent) {
+    try {
+      var data = await readJson(await apiFetch("/api/subscriptions"));
+      SUBS = data || SUBS;
+      GROUP_PLANS = SUBS.group_plans || GROUP_PLANS;
+      PV_PLANS = SUBS.pv_plans || PV_PLANS;
+      GROUPS = SUBS.groups || [];
+      CONTACTS = SUBS.contacts || [];
+      fillPlanSelects();
+      subRender("groups");
+      subRender("pv");
+      if (!silent) subShow("✅ بروزرسانی شد.", "ok");
+    } catch (err) {
+      if (!silent) subShow("❌ " + err.message, "err");
+    }
+  }
+
+  async function subRefresh(btn) {
+    if (btn) btn.disabled = true;
+    try { await subReload(); } finally { if (btn) btn.disabled = false; }
+  }
+
+  fillPlanSelects();
+  subRender("groups");
+  subRender("pv");
+  if ($("subGroupCatalog")) $("subGroupCatalog").innerHTML = subCatalogHtml("groups");
+  if ($("subPvCatalog")) $("subPvCatalog").innerHTML = subCatalogHtml("pv");
+</script>
+{% endblock %}

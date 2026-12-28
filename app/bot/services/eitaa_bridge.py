@@ -90,6 +90,45 @@ def bridge_outbox_results_dir() -> Path:
     )
 
 
+def bridge_pv_config_path() -> Path:
+    """Local file the bridge reads to know which PV users to poll.
+
+    Written by the dashboard/private-chat service whenever the allowlist or
+    master switch changes; the bridge only ever polls explicitly allowlisted
+    positive user/peer ids while PV is enabled.
+    """
+
+    return _env_path(
+        "EITAA_BRIDGE_PV_FILE",
+        project_root() / "data" / "eitaa_bridge_pv.json",
+    )
+
+
+def read_bridge_pv_config() -> Dict[str, Any]:
+    raw = read_json(bridge_pv_config_path(), {})
+    if not isinstance(raw, dict):
+        return {"enabled": False, "open_access": False, "users": []}
+    users = []
+    blocked = []
+    for item in raw.get("users") or []:
+        if not isinstance(item, dict):
+            continue
+        uid = str(item.get("user_id") or item.get("peer_id") or "").strip()
+        if uid.isdigit() and int(uid) > 0:
+            users.append({**item, "user_id": uid, "peer_id": uid})
+    for item in raw.get("blocked") or []:
+        uid = str(item or "").strip()
+        if uid.isdigit() and int(uid) > 0:
+            blocked.append(uid)
+    return {
+        "enabled": bool(raw.get("enabled")),
+        "open_access": bool(raw.get("open_access")),
+        "users": users,
+        "blocked": blocked,
+        "updated_at": raw.get("updated_at"),
+    }
+
+
 def bridge_script_path() -> Path:
     return project_root() / "scripts" / "eitaa_bridge.py"
 
@@ -342,6 +381,111 @@ def enqueue_photo(
     return enqueue_outbox(item)
 
 
+def enqueue_private_text(
+    peer_id: int,
+    text: str,
+    *,
+    reply_to_mid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Queue a PV text send to a positive Eitaa user peer id."""
+
+    item: Dict[str, Any] = {
+        "kind": "send",
+        "pv_user_id": str(int(peer_id)),
+        "peer_id": str(int(peer_id)),
+        "text": str(text or ""),
+    }
+    if reply_to_mid is not None:
+        item["reply_to_mid"] = int(reply_to_mid)
+    return enqueue_outbox(item)
+
+
+def enqueue_private_file(
+    user_id: str,
+    peer_id: str,
+    *,
+    media_path: str,
+    caption: str = "",
+    filename: str = "",
+    mime: str = "",
+    download_item_id: Optional[str] = None,
+    reply_to_mid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Queue upload of a downloaded local file to a positive Eitaa user peer.
+
+    ``media_path`` is an absolute path inside ``MEDIA_DIR`` that the bridge
+    reads directly (so large videos never travel through the small JSON
+    outbox file).  Until a real result file confirms the send the caller must
+    report the item as queued/pending only.
+    """
+
+    item: Dict[str, Any] = {
+        "kind": "file",
+        "pv_user_id": str(user_id),
+        "peer_id": str(peer_id),
+        "media_path": str(media_path or ""),
+        "caption": str(caption or ""),
+        "text": str(caption or ""),
+        "filename": str(filename or "herby-file.bin"),
+        "mime": str(mime or "application/octet-stream"),
+        "download_item_id": str(download_item_id) if download_item_id else None,
+    }
+    if reply_to_mid is not None:
+        item["reply_to_mid"] = int(reply_to_mid)
+    return enqueue_outbox(item)
+
+
+def enqueue_target_send(
+    target_peer_id: int,
+    text: str,
+    *,
+    reply_to_mid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Queue a text send to an explicit (usually negative) group/channel peer.
+
+    Used by the PV downloader's destination feature: the user adds the bot to a
+    group/channel, the web server resolves its peer id from the live dialog
+    list, and the file/header is delivered there.  A negative peer id that is
+    not actually a member chat makes the bridge fail honestly.
+    """
+
+    item: Dict[str, Any] = {
+        "kind": "send",
+        "target_peer_id": str(int(target_peer_id)),
+        "text": str(text or ""),
+    }
+    if reply_to_mid is not None:
+        item["reply_to_mid"] = int(reply_to_mid)
+    return enqueue_outbox(item)
+
+
+def enqueue_target_file(
+    *,
+    target_peer_id: int,
+    media_path: str,
+    caption: str = "",
+    filename: str = "",
+    mime: str = "",
+    download_item_id: Optional[str] = None,
+    reply_to_mid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Queue upload of a downloaded local file to an explicit group/channel peer."""
+
+    item: Dict[str, Any] = {
+        "kind": "file",
+        "target_peer_id": str(int(target_peer_id)),
+        "media_path": str(media_path or ""),
+        "caption": str(caption or ""),
+        "text": str(caption or ""),
+        "filename": str(filename or "herby-file.bin"),
+        "mime": str(mime or "application/octet-stream"),
+        "download_item_id": str(download_item_id) if download_item_id else None,
+    }
+    if reply_to_mid is not None:
+        item["reply_to_mid"] = int(reply_to_mid)
+    return enqueue_outbox(item)
+
+
 def read_outbox_items() -> List[Dict[str, Any]]:
     directory = bridge_outbox_dir()
     if not directory.exists():
@@ -540,6 +684,41 @@ def stop_bridge(pid: Optional[int] = None, timeout: float = 8.0) -> Dict[str, An
             )
             write_bridge_state(latest)
     return {"stopped": not alive, "was_running": True, "alive": alive}
+
+
+def restart_bridge(*, login: bool = True, headed: bool = True) -> Dict[str, Any]:
+    """Stop any running bridge and start a fresh one.
+
+    A bridge already running in headless mode refuses a second instance, so
+    "open Eitaa Web / recreate the bridge" from the dashboard must stop the
+    old process tree first. Returns honest stop/start details; spawning is
+    reported as started only when the real process was created (the browser
+    window itself is confirmed later through the bridge state file).
+    """
+
+    state = read_bridge_state()
+    pid = state.get("pid")
+    was_running = bool(pid and pid_alive(pid))
+    stop_info = stop_bridge(pid=int(pid) if was_running else None)
+    if was_running:
+        # Give Chrome a moment to release the persistent profile lock and let
+        # the old process tree finish exiting before spawning the new one.
+        deadline = time.time() + 4.0
+        while time.time() < deadline and pid_alive(pid):
+            time.sleep(0.1)
+        time.sleep(0.5)
+    started = spawn_bridge(login=login, headed=headed)
+    return {
+        "was_running": was_running,
+        "stopped": bool(stop_info.get("stopped", True)),
+        "started": bool(started.get("started")),
+        "already_running": bool(started.get("already_running")),
+        "pid": started.get("pid"),
+        "login": bool(login),
+        "headed": bool(headed),
+        "spawn": started,
+        "stop": stop_info,
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -997,6 +1176,101 @@ def convert_web_message(
     return BridgeEvent(payloads=[payload], kind="message", note="")
 
 
+def convert_private_message(
+    raw: Dict[str, Any],
+    *,
+    self_id: Any,
+    peer_id: Any,
+    contact: Optional[Dict[str, Any]] = None,
+    users: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> BridgeEvent:
+    """Convert one shaped positive-peer PV message into a webhook payload.
+
+    Unlike group conversion, captionless media is kept (the PV service returns
+    an honest unsupported/analysis response) and outgoing messages are always
+    treated as echoes so Herby can never answer itself in a private chat.
+    """
+
+    users = users or {}
+    contact = contact or {}
+    self_s = str(self_id or "").strip()
+    peer_s = str(peer_id or raw.get("peer_id") or "").strip()
+    if not peer_s.isdigit() or int(peer_s) <= 0:
+        return BridgeEvent(kind="skip", note="شناسه پیوی نامعتبر است.")
+    mid = str(raw.get("mid") or raw.get("message_id") or "").strip()
+    server_id = _to_int(raw.get("id"))
+    date_iso = _iso_from_unix(raw.get("date"))
+    from_id_raw = raw.get("from_id")
+    outgoing = bool(raw.get("outgoing"))
+    if from_id_raw in (None, "") and outgoing and self_s:
+        from_id_raw = self_s
+    from_id = str(from_id_raw).strip() if from_id_raw not in (None, "") else ""
+    if outgoing or (self_s and from_id == self_s):
+        return BridgeEvent(kind="bot_echo", note=f"mid={mid} پیام ارسالی خود حساب پل در پیوی بود.")
+    if action := (raw.get("action") if isinstance(raw.get("action"), dict) else None):
+        if action.get("_"):
+            return BridgeEvent(kind="service_ignored", note=f"action:{action.get('_')}")
+    if not from_id:
+        return BridgeEvent(kind="skip", note="فرستنده پیام پیوی مشخص نیست")
+    if from_id != peer_s:
+        return BridgeEvent(
+            kind="skip",
+            note=f"فرستنده {from_id} با کاربر مجاز پیوی {peer_s} یکسان نیست.",
+        )
+    text = _clip(raw.get("text"), 4000)
+    media_type = str(raw.get("media") or "").strip() or None
+    if not text.strip() and not media_type:
+        return BridgeEvent(kind="skip", note="پیام پیوی خالی بود")
+    fields = _user_fields(from_id, users, {"__none__"})
+    # Contact metadata saved in the dashboard allowlist can fill gaps.
+    if not fields.get("first_name") and not fields.get("last_name"):
+        fields["first_name"] = contact.get("first_name") or None
+        fields["last_name"] = contact.get("last_name") or None
+    if not fields.get("username"):
+        fields["username"] = contact.get("username") or None
+    media_meta: Dict[str, Any] = {}
+    raw_media = raw.get("media_meta") if isinstance(raw.get("media_meta"), dict) else {}
+    for key in (
+        "kind", "mime", "mime_type", "filename", "file_name", "size", "width",
+        "height", "duration", "doc_id", "media_key",
+    ):
+        if raw_media.get(key) is not None:
+            media_meta[key] = raw_media.get(key)
+    if not media_meta and media_type:
+        media_meta = {"kind": media_type}
+    payload: Dict[str, Any] = {
+        "event": "message",
+        "private_chat": True,
+        "peer_id": peer_s,
+        "bridge_mid": mid or None,
+        "text": text,
+        "message_id": server_id if server_id is not None else (_to_int(mid) or None),
+        "message_type": media_type or "text",
+        "user_id": fields["user_id"],
+        "first_name": fields["first_name"],
+        "last_name": fields["last_name"],
+        "username": fields["username"],
+        "is_admin": False,
+        "is_bot": False,
+        "send_to_group": False,
+        "save_stats": False,
+        "bridge": True,
+        "media": media_meta,
+    }
+    reply_raw = raw.get("reply") if isinstance(raw.get("reply"), dict) else None
+    q_text = _clip(reply_raw.get("text"), 4000) if reply_raw else ""
+    if reply_raw:
+        payload["reply_to"] = {
+            "message_id": _to_int(reply_raw.get("mid") or reply_raw.get("id")),
+            "text": q_text or None,
+            "from_bot": bool(reply_raw.get("outgoing")),
+            "is_bot": bool(reply_raw.get("outgoing")),
+        }
+    if date_iso:
+        payload["date"] = date_iso
+    return BridgeEvent(payloads=[payload], kind="message", note="")
+
+
 def describe_payload(payload: Dict[str, Any]) -> str:
     """Short Persian text for the bridge's recent-events list."""
 
@@ -1020,6 +1294,47 @@ def describe_payload(payload: Dict[str, Any]) -> str:
 # ---------------------------------------------------------------------------
 # Dashboard status summary
 # ---------------------------------------------------------------------------
+
+
+def bridge_status_for_private_chat() -> Dict[str, Any]:
+    """Bridge status/details relevant to the PV dashboard panel.
+
+    ``running``/``status`` reflect the real bridge state file + live PID;
+    ``pv_dialogs`` are only discovered private dialogs from the signed-in
+    session; ``pv`` contains last poll info per allowlisted user.  Nothing here
+    claims a PV message was delivered unless the bridge reports it.
+    """
+
+    state = read_bridge_state()
+    pid = state.get("pid")
+    alive = bool(pid) and pid_alive(pid)
+    raw_status = str(state.get("status") or ("running" if alive else "stopped"))
+    status = raw_status if alive or raw_status in _FINAL_STATUSES else "stopped"
+    emoji, label = STATUS_LABELS.get(status, ("❔", status))
+    return {
+        "running": alive,
+        "pid": int(pid) if alive and pid else None,
+        "status": status,
+        "status_emoji": emoji,
+        "status_label": label,
+        "message": str(state.get("message") or ""),
+        "updated_at": state.get("updated_at"),
+        "self": state.get("self") if isinstance(state.get("self"), dict) else None,
+        "logged_in": bool(isinstance(state.get("self"), dict) and state["self"].get("id")),
+        "pv_enabled_in_bridge": bool(state.get("pv_enabled")),
+        "pv": state.get("pv") if isinstance(state.get("pv"), dict) else {},
+        "pv_dialogs": [
+            d for d in (state.get("pv_dialogs") or []) if isinstance(d, dict)
+        ][:200],
+        "pv_dialogs_updated_at": state.get("pv_dialogs_updated_at"),
+        "outbox": outbox_counts(),
+        "recent": [
+            item
+            for item in (state.get("recent") or [])
+            if isinstance(item, dict) and str(item.get("group_id") or "").startswith("pv:")
+        ][:25],
+        "errors": (state.get("errors") or [])[:10],
+    }
 
 
 def bridge_status_for_group(group_id: Any) -> Dict[str, Any]:

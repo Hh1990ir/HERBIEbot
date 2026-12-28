@@ -51,3 +51,14 @@ alembic/versions/__pycache__/
 
 # Uploads / media
 uploads/
+# Local DB/session backups
+backups/
+
+# Node.js build toolchain (built dashboard assets under app/static are kept)
+node_modules/
+npm-debug.log*
+.npm/
+
+# Local dev tools / static binaries (e.g. the static ffmpeg build the PV media
+# downloader auto-detects under tools/ffmpeg/bin); never commit the binary.
+tools/

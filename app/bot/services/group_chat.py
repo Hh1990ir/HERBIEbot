@@ -31,16 +31,13 @@ from app.bot.handlers.natural import parse_natural
 from app.bot.services import eitaa_bridge as bridge_service
 from app.bot.services.herby_agent import load_history, save_history
 from app.bot.services.herby_commands import handle_text_command
-from app.bot.services.ollama_service import OllamaService
-from app.bot.services.welcome import (
-    goodbye_enabled,
-    goodbye_template,
-    preview_welcome,
-    welcome_enabled,
-    welcome_template,
-)
+from app.bot.services.ai import OllamaEngine
+from app.bot.services.ai.identity import creator_guard_reply
+from app.bot.services.feature_settings import get_feature_settings
 from app.core.config import settings
+from app.core.rate_limit import check_rate_limit
 from app.models.group import Group, GroupConfig
+from app.models.features import MemberEvent
 from app.models.member import Member
 from app.models.message import MessageStat
 from app.schemas.chatbot import ChatbotEventRequest
@@ -72,14 +69,6 @@ _ADMIN_ROLES = {"OWNER", "SUPER_ADMIN", "ADMIN", "MODERATOR"}
 _MANAGEMENT_INTENTS = {
     "rename_group",
     "set_rules",
-    "set_welcome",
-    "welcome_on",
-    "welcome_off",
-    "add_filter",
-    "remove_filter",
-    "clear_filters",
-    "add_autoreply",
-    "remove_autoreply",
     "add_admin",
     "remove_admin",
     "add_special",
@@ -99,6 +88,11 @@ _MANAGEMENT_INTENTS = {
     "purge_messages",
     "purge_spam",
     "clear_lists",
+    "cleanup_messages",
+    "cleanup_curse_words",
+    "schedule_action",
+    "schedule_cancel",
+    "saved_report_delete",
 }
 
 # Recent bot message ids per group let us detect replies even when a bridge
@@ -167,7 +161,6 @@ async def _get_or_create_config(db: AsyncSession, group: Group) -> GroupConfig:
             anti_spam={},
             anti_link={},
             welcome={},
-            goodbye={},
             ai_config=dict(CHATBOT_DEFAULTS),
             stats_prefs={},
             reputation_enabled=True,
@@ -449,6 +442,31 @@ async def _upsert_member(
     return member, created
 
 
+async def _record_member_event(
+    db: AsyncSession,
+    group: Group,
+    *,
+    user_id: str,
+    event_name: str,
+    source: str,
+    detail: Optional[Dict[str, Any]] = None,
+    occurred_at: Optional[datetime] = None,
+    event_key: Optional[str] = None,
+) -> MemberEvent:
+    row = MemberEvent(
+        group_id=group.id,
+        user_id=str(user_id),
+        event=event_name,
+        detail=dict(detail or {}),
+        event_key=event_key,
+        source=source,
+        occurred_at=occurred_at or _now(),
+    )
+    db.add(row)
+    await db.flush()
+    return row
+
+
 def _is_admin(
     member: Optional[Member],
     event: ChatbotEventRequest,
@@ -585,7 +603,9 @@ def _is_reply_to_bot(
         return False
 
 
-async def _send_to_group(group: Group, text: str) -> Tuple[bool, Dict[str, Any]]:
+async def _send_to_group(
+    group: Group, text: str, *, reply_to_mid: Optional[int] = None
+) -> Tuple[bool, Dict[str, Any]]:
     """Queue a proactive group message for the Eitaa Web bridge.
 
     The signed-in account sends the message itself; the web server never talks
@@ -594,7 +614,10 @@ async def _send_to_group(group: Group, text: str) -> Tuple[bool, Dict[str, Any]]
 
     try:
         queued = bridge_service.enqueue_send(
-            group.id, text, chat_id=group.telegram_id
+            group.id,
+            text,
+            chat_id=group.telegram_id,
+            reply_to_mid=reply_to_mid,
         )
     except Exception as exc:  # pragma: no cover - filesystem guard
         logger.warning("Chatbot outbox enqueue failed for %s: %s", group.id, exc)
@@ -652,7 +675,7 @@ async def process_group_event(
     db: AsyncSession,
     group: Group,
     event: ChatbotEventRequest,
-    ollama: OllamaService,
+    ollama: OllamaEngine,
     *,
     source: str = "webhook",
 ) -> ChatbotResult:
@@ -738,155 +761,27 @@ async def process_group_event(
             group.member_count = event.member_count
         elif created and group.member_count is not None:
             group.member_count = int(group.member_count) + 1
-        await db.commit()
-
-        if not welcome_enabled(config):
-            _log_event(
-                group.id,
-                source=source,
-                event=event.event,
-                user=user,
-                text=event.text,
-                intent="welcome_disabled",
-                reply=None,
-                sent=False,
-            )
-            return ChatbotResult(
-                handled=False,
-                event=event.event,
-                intent="welcome_disabled",
-                detail={"reason": "پیام خوشامد در تنظیمات این گروه غیرفعال است."},
-            )
-
-        display_name = " ".join(
-            part for part in (user["first_name"], user["last_name"]) if part
-        ).strip()
-        preview = preview_welcome(
-            group,
-            template=welcome_template(config),
-            name=display_name or user["username"] or "عضو جدید",
-            username=user["username"],
-            user_id=user["user_id"],
-            member_count=group.member_count,
-        )
-        sent = False
-        send_result: Dict[str, Any] = {}
-        if event.send_to_group:
-            sent, send_result = await _send_to_group(group, preview.text)
-            if sent:
-                group.bot_is_admin = True
-                await db.commit()
-
-        error = None if sent or not event.send_to_group else (
-            send_result.get("description")
-            or send_result.get("error")
-            or "ارسال به گروه ناموفق بود."
-        )
-        _log_event(
-            group.id,
-            source=source,
-            event=event.event,
-            user=user,
-            text=event.text,
-            intent="member_join",
-            reply=preview.text,
-            sent=sent,
-            send_error=error,
-        )
-        return ChatbotResult(
-            handled=True,
-            event=event.event,
-            intent="member_join",
-            reply=preview.text,
-            sent=sent,
-            send_result=send_result,
-            detail={
-                "source": source,
-                "welcome": True,
-                "member_count": group.member_count,
-                "send_error": error,
-            },
-        )
-
-    # ------------------------------------------------------------------
-    # Member left → goodbye
-    # ------------------------------------------------------------------
-    if event.event == "member_leave":
+        joined_now = event.date or _now()
         if member is not None:
-            member.status = "left"
-        if event.member_count is not None:
-            group.member_count = event.member_count
-        elif group.member_count:
-            group.member_count = max(0, int(group.member_count) - 1)
-        await db.commit()
-
-        if not goodbye_enabled(config):
-            _log_event(
-                group.id,
-                source=source,
-                event=event.event,
-                user=user,
-                text=event.text,
-                intent="goodbye_disabled",
-                reply=None,
-                sent=False,
-            )
-            return ChatbotResult(
-                handled=False,
-                event=event.event,
-                intent="goodbye_disabled",
-                detail={"reason": "پیام خداحافظی در تنظیمات این گروه غیرفعال است."},
-            )
-
-        display_name = " ".join(
-            part for part in (user["first_name"], user["last_name"]) if part
-        ).strip()
-        preview = preview_welcome(
+            if (member.status or "") == "left":
+                member.status = "member"
+            member.left_at = None
+            member.joined_at = member.joined_at or joined_now
+        await _record_member_event(
+            db,
             group,
-            template=goodbye_template(config),
-            name=display_name or user["username"] or "عضو",
-            username=user["username"],
             user_id=user["user_id"],
-            member_count=group.member_count,
-        )
-        sent = False
-        send_result: Dict[str, Any] = {}
-        if event.send_to_group:
-            sent, send_result = await _send_to_group(group, preview.text)
-            if sent:
-                group.bot_is_admin = True
-                await db.commit()
-
-        error = None if sent or not event.send_to_group else (
-            send_result.get("description")
-            or send_result.get("error")
-            or "ارسال به گروه ناموفق بود."
-        )
-        _log_event(
-            group.id,
+            event_name="member_join",
             source=source,
-            event=event.event,
-            user=user,
-            text=event.text,
-            intent="member_leave",
-            reply=preview.text,
-            sent=sent,
-            send_error=error,
-        )
-        return ChatbotResult(
-            handled=True,
-            event=event.event,
-            intent="member_leave",
-            reply=preview.text,
-            sent=sent,
-            send_result=send_result,
             detail={
-                "source": source,
-                "goodbye": True,
+                "username": user.get("username"),
+                "display": _display_user(user),
                 "member_count": group.member_count,
-                "send_error": error,
             },
+            occurred_at=joined_now,
+            event_key=f"join:{group.id}:{user['user_id']}:{event.message_id or ''}",
         )
+        await db.commit()
 
     # ------------------------------------------------------------------
     # Normal message
@@ -909,7 +804,66 @@ async def process_group_event(
             date=event.date,
             message_type=event.message_type,
         )
+    # Bounded inbound text index in service_cache so «پاک‌سازی کلمه» can find
+    # matching messages by id without any schema change. Never logged.
+    try:
+        from app.bot.services import security as security_service
+
+        await security_service.record_inbound_message(
+            db,
+            group.id,
+            message_id=event.message_id,
+            text=text,
+            user_id=user["user_id"],
+            occurred_at=event.date,
+        )
+    except Exception as exc:  # pragma: no cover - indexing must not break chat
+        logger.warning("Inbound message index failed for group %s: %s", group.id, exc)
     await db.commit()
+
+    # Part 02/10: anti-spam / word-filter enforcement.  Uses real DB evidence
+    # and queues bridge actions; delivery stays pending until the bridge
+    # confirms.  Disabled categories are off by default, so ordinary chat is
+    # untouched unless configured for this group.
+    try:
+        from app.bot.services import security as security_service
+
+        violation = await security_service.evaluate_and_enforce(
+            db,
+            group,
+            config,
+            text,
+            user_id=user["user_id"],
+            username=user.get("username"),
+            message_id=event.message_id,
+            message_type=event.message_type or "text",
+            commit=True,
+        )
+    except Exception as exc:  # pragma: no cover - security must not crash chat
+        logger.warning("Security evaluation failed for group %s: %s", group.id, exc)
+        violation = None
+    if violation:
+        _log_event(
+            group.id,
+            source=source,
+            event=event.event,
+            user=user,
+            text=text,
+            intent="security_violation",
+            reply=None,
+            sent=False,
+        )
+        return ChatbotResult(
+            handled=True,
+            event=event.event,
+            intent="security_violation",
+            sent=False,
+            detail={
+                "source": source,
+                "violation": violation,
+                "actions_queued": violation.get("actions") or [],
+            },
+        )
 
     if not cfg["enabled"]:
         _log_event(
@@ -982,7 +936,10 @@ async def process_group_event(
 
     # Use the original text here: ``clean_text`` has the address removed.
     addressed = _is_addressed(text, cfg, reply_to_bot=reply_to_bot)
-    if not is_command and (not cfg["ai_enabled"] or not addressed):
+    # Herby defends her creator even when she was not explicitly tagged: a
+    # message that insults «حسین چمن» is always answered.
+    creator_insult = creator_guard_reply(text) is not None
+    if not is_command and (not cfg["ai_enabled"] or not (addressed or creator_insult)):
         _log_event(
             group.id,
             source=source,
@@ -1042,9 +999,43 @@ async def process_group_event(
         "reply_to_mid": reply_to_mid,
         "reply_to_user": reply_to_user,
         "reply_to_is_bot": bool(reply_to_bot),
+        "reply_to_text": (
+            event.reply_to.text
+            if event.reply_to is not None and event.reply_to.text
+            else None
+        ),
         "is_admin": bool(admin),
         "from_group": True,
+        "bridge": bool(event.bridge),
     }
+
+    allowed, retry_after = await check_rate_limit(
+        f"group-command:{group.id}:{user['user_id']}",
+        settings.RATE_LIMIT_COMMAND_PER_MINUTE,
+        60,
+        db=db,
+    )
+    if not allowed:
+        _log_event(
+            group.id,
+            source=source,
+            event=event.event,
+            user=user,
+            text=text,
+            intent="rate_limited",
+            reply=None,
+            sent=False,
+        )
+        return ChatbotResult(
+            handled=False,
+            event=event.event,
+            intent="rate_limited",
+            detail={
+                "reason": "تعداد پیام‌های شما زیاد بود؛ کمی بعد دوباره تلاش کن.",
+                "retry_after": retry_after,
+                "rate_limited": True,
+            },
+        )
 
     result = await handle_text_command(
         db,
@@ -1128,6 +1119,7 @@ async def process_group_event(
             "source": source,
             "trigger": cfg["trigger"],
             "addressed": addressed,
+            "creator_insult": creator_insult,
             "reply_to_bot": reply_to_bot,
             "reply_to_used": bool(reply_to_text),
             "admin": admin,

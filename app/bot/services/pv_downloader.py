@@ -1,0 +1,2021 @@
+"""PV chatbot media downloader (YouTube and any yt-dlp-supported site).
+
+The private-chat chatbot lets a user ask Herby to download posts from a
+channel (or send a link) and then offers an interactive menu: which posts,
+which quality and which caption language.  Downloads run in the web-server
+process through ``yt-dlp`` (a real external tool, never faked) and are stored
+under ``MEDIA_DIR``; delivery to the user's PV is queued through the bridge
+outbox and is only reported as ``sent`` after a real bridge result file.
+
+Nothing here performs a live call at import time.  When ``yt-dlp``/``ffmpeg``
+are missing the functions return honest ``*_unavailable`` errors.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import logging
+import math
+import re
+import shutil
+import subprocess
+import sys
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Tuple
+
+from sqlalchemy import select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.bot.services import eitaa_bridge as bridge_service
+from app.bot.services import subscriptions
+from app.core.config import settings
+from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+logger = logging.getLogger("herby.pv_downloader")
+
+_URL_RE = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+_WWW_RE = re.compile(r"\bwww\.[^\s<>\"']+", re.IGNORECASE)
+_ATTR_RE = re.compile(r"(youtu\.be|youtube\.com|instagram\.com|twitter\.com|x\.com|tiktok\.com|aparat\.com|vimeo\.com|facebook\.com|dailymotion\.com)", re.IGNORECASE)
+
+# Quality menu (key -> (label, selector height)).  ``audio`` is audio-only.
+QUALITY_OPTIONS: List[Tuple[str, str]] = [
+    ("best", "بهترین کیفیت موجود"),
+    ("1080", "۱۰۸۰p (Full HD)"),
+    ("720", "۷۲۰p (HD)"),
+    ("480", "۴۸۰p"),
+    ("360", "۳۶۰p"),
+    ("audio", "فقط صدا (MP3/M4A)"),
+]
+QUALITY_KEYS = [key for key, _ in QUALITY_OPTIONS]
+
+# Caption-language menu.
+LANGUAGE_OPTIONS: List[Tuple[str, str]] = [
+    ("fa", "کپشن فارسی"),
+    ("en", "کپشن انگلیسی"),
+    ("orig", "کپشن به زبان اصلی"),
+    ("off", "بدون کپشن"),
+]
+LANGUAGE_KEYS = [key for key, _ in LANGUAGE_OPTIONS]
+
+# Content-kind menu (shorts vs. long videos vs. everything).
+KIND_OPTIONS: List[Tuple[str, str]] = [
+    ("short", "فقط شورت (کوتاه)"),
+    ("long", "فقط ویدیوهای بلند"),
+    ("any", "هر دو (شورت و بلند)"),
+]
+KIND_KEYS = [key for key, _ in KIND_OPTIONS]
+
+# Supported platforms.  yt-dlp already handles both YouTube and Instagram; the
+# platform hint is used for honest guidance (Instagram cannot be searched by
+# topic, so a link is required) and for messaging.
+PLATFORM_OPTIONS: List[Tuple[str, str]] = [
+    ("youtube", "یوتیوب"),
+    ("instagram", "اینستاگرام"),
+    ("other", "سایر سایت‌ها"),
+]
+PLATFORM_KEYS = [key for key, _ in PLATFORM_OPTIONS]
+
+_YT_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
+_IG_HOSTS = ("instagram.com", "instagr.am")
+
+
+def is_youtube_url(url: str) -> bool:
+    low = str(url or "").casefold()
+    return any(host in low for host in _YT_HOSTS)
+
+
+def is_instagram_url(url: str) -> bool:
+    low = str(url or "").casefold()
+    return any(host in low for host in _IG_HOSTS)
+
+
+def detect_platform(url_or_text: str) -> Optional[str]:
+    """Best-effort platform key (``youtube``/``instagram``/``other``)."""
+
+    raw = str(url_or_text or "")
+    if is_youtube_url(raw):
+        return "youtube"
+    if is_instagram_url(raw):
+        return "instagram"
+    if _URL_RE.search(raw) or _WWW_RE.search(raw):
+        return "other"
+    low = raw.casefold()
+    if "اینستاگرام" in low or "instagram" in low or "اینستا" in low or "insta" in low:
+        return "instagram"
+    if "یوتیوب" in low or "youtube" in low or "یوتوب" in low:
+        return "youtube"
+    return None
+
+# ---------------------------------------------------------------------------
+# Tool status (honest)
+# ---------------------------------------------------------------------------
+
+
+def ytdlp_version() -> Optional[str]:
+    try:
+        from yt_dlp.version import __version__  # type: ignore
+
+        return str(__version__)
+    except Exception:
+        return None
+
+
+def ytdlp_available() -> bool:
+    return ytdlp_version() is not None
+
+
+def _has_module(name: str) -> bool:
+    """Return True when a Python module can be imported (no import side effects)."""
+
+    try:
+        return importlib.util.find_spec(name) is not None
+    except (ImportError, ValueError):  # pragma: no cover - defensive
+        return False
+
+
+def js_runtime_path() -> Optional[str]:
+    """Locate a JavaScript runtime for yt-dlp's EJS/nsig support.
+
+    yt-dlp needs a JS engine (deno/node/bun/quickjs) for full YouTube support;
+    node is the one normally present here (it also powers the dashboard build).
+    """
+
+    for name in ("deno", "node", "bun", "qjs"):
+        found = shutil.which(name)
+        if found:
+            return found
+    return None
+
+
+def ejs_available() -> bool:
+    """True when the ``yt-dlp-ejs`` component is installed locally."""
+
+    return _has_module("yt_dlp_ejs")
+
+
+def curl_cffi_available() -> bool:
+    """True when browser impersonation (``--impersonate``) is available."""
+
+    return _has_module("curl_cffi")
+
+
+def ffmpeg_path() -> Optional[str]:
+    explicit = str(settings.PV_FFMPEG_PATH or "").strip()
+    if explicit and Path(explicit).exists():
+        return explicit
+    found = shutil.which("ffmpeg")
+    if found:
+        return found
+    # Repo-local static build (``tools/ffmpeg*/bin/ffmpeg``) used when the
+    # system has no ffmpeg; keeps the downloader self-contained and honest.
+    try:
+        repo_root = Path(__file__).resolve().parents[3]
+        for candidate in sorted((repo_root / "tools").glob("ffmpeg*/bin/ffmpeg.exe")):
+            if candidate.is_file():
+                return str(candidate)
+        for candidate in sorted((repo_root / "tools").glob("**/ffmpeg.exe")):
+            if candidate.is_file() and "bin" in candidate.parts:
+                return str(candidate)
+    except Exception:  # pragma: no cover - path probing guard
+        pass
+    return None
+
+
+def ffmpeg_available() -> bool:
+    return ffmpeg_path() is not None
+
+
+def ffprobe_path() -> Optional[str]:
+    """Locate an ``ffprobe`` next to the configured/bundled ``ffmpeg``."""
+
+    explicit = str(settings.PV_FFMPEG_PATH or "").strip()
+    if explicit:
+        candidate = Path(explicit)
+        for name in ("ffprobe.exe", "ffprobe"):
+            probe = candidate.with_name(name)
+            if probe.is_file():
+                return str(probe)
+    found = shutil.which("ffprobe")
+    if found:
+        return found
+    ffmpeg = ffmpeg_path()
+    if ffmpeg:
+        for name in ("ffprobe.exe", "ffprobe"):
+            probe = Path(ffmpeg).with_name(name)
+            if probe.is_file():
+                return str(probe)
+    return None
+
+
+def probe_duration(path: str) -> Optional[float]:
+    """Return the media duration in seconds (``None`` when it cannot be read)."""
+
+    probe = ffprobe_path()
+    if not probe:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                probe,
+                "-v", "error",
+                "-show_entries", "format=duration",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception:  # pragma: no cover - probe guard
+        return None
+    try:
+        value = float((proc.stdout or "").strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+def tool_status() -> Dict[str, Any]:
+    return {
+        "yt_dlp_available": ytdlp_available(),
+        "yt_dlp_version": ytdlp_version(),
+        "ffmpeg_available": ffmpeg_available(),
+        "ffmpeg_path": ffmpeg_path(),
+        "enabled": bool(settings.PV_DOWNLOADER_ENABLED),
+        "max_mb": int(settings.PV_DOWNLOAD_MAX_MB or 2048),
+        "max_items": int(settings.PV_DOWNLOAD_MAX_ITEMS or 10),
+        "max_height": int(settings.PV_DOWNLOAD_MAX_HEIGHT or 1080),
+        "part_max_mb": int(settings.PV_DOWNLOAD_PART_MAX_MB or 20),
+        "js_runtime": js_runtime_path(),
+        "ejs_available": ejs_available(),
+        "curl_cffi_available": curl_cffi_available(),
+        "cookies_configured": bool(
+            str(settings.PV_DOWNLOAD_COOKIES_FILE or "").strip()
+            or str(settings.PV_DOWNLOAD_COOKIES_FROM_BROWSER or "").strip()
+        ),
+    }
+
+
+def download_root() -> Path:
+    raw = str(settings.PV_DOWNLOAD_DIR or "data/media/pv_downloads")
+    return Path(raw).expanduser().resolve()
+
+
+def _ensure_root() -> Path:
+    root = download_root()
+    root.mkdir(parents=True, exist_ok=True)
+    return root
+
+
+# ---------------------------------------------------------------------------
+# URL / intent detection
+# ---------------------------------------------------------------------------
+
+
+def extract_url(text: str) -> Optional[str]:
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    match = _URL_RE.search(raw)
+    if match:
+        return match.group(0).rstrip(".,،؛;)]}")
+    match = _WWW_RE.search(raw)
+    if match:
+        return "https://" + match.group(0).rstrip(".,،؛;)]}")
+    return None
+
+
+_DOWNLOAD_VERBS = ("دانلود", "داونلود", "download", "بگیر", "بریز")
+_DOWNLOAD_NOUNS = (
+    "کانال", "channel", "پست", "shorts", "شورت", "ویدیو", "video", "یوتیوب",
+    "youtube", "اینستاگرام", "instagram", "لینک", "link", "آپارات", "aparat",
+)
+
+
+def looks_like_download_request(text: str) -> bool:
+    if extract_url(text):
+        return True
+    low = str(text or "").casefold()
+    has_verb = any(word in low for word in _DOWNLOAD_VERBS)
+    has_noun = any(word in low for word in _DOWNLOAD_NOUNS)
+    return has_verb and has_noun
+
+
+# ---------------------------------------------------------------------------
+# yt-dlp subprocess wrappers
+# ---------------------------------------------------------------------------
+
+
+def _base_cmd() -> List[str]:
+    return [sys.executable, "-X", "utf8", "-m", "yt_dlp", "--no-warnings", "--no-color"]
+
+
+def _cookies_args() -> List[str]:
+    """Cookies are the recommended fix for bot-checks/403s (yt-dlp FAQ)."""
+
+    path = str(settings.PV_DOWNLOAD_COOKIES_FILE or "").strip()
+    if path:
+        resolved = Path(path).expanduser()
+        if resolved.is_file():
+            return ["--cookies", str(resolved)]
+    browser = str(settings.PV_DOWNLOAD_COOKIES_FROM_BROWSER or "").strip()
+    if browser:
+        return ["--cookies-from-browser", browser]
+    return []
+
+
+def _common_args(*, sleep: bool = False) -> List[str]:
+    """Shared yt-dlp workarounds applied to every call (probe and download).
+
+    These address the documented common errors: network retries, a JS runtime
+    for nsig/EJS, cookies for "Sign in to confirm you're not a bot"/403,
+    impersonation for TLS fingerprinting, and (optionally) a proxy.
+    """
+
+    args: List[str] = [
+        "--socket-timeout", "30",
+        "--retries", str(int(settings.PV_DOWNLOAD_RETRIES or 10)),
+        "--fragment-retries", str(int(settings.PV_DOWNLOAD_FRAGMENT_RETRIES or 10)),
+        "--file-access-retries", "3",
+        "--extractor-retries", "3",
+    ]
+    runtime = js_runtime_path()
+    if runtime:
+        args += ["--js-runtimes", f"node:{runtime}" if Path(runtime).name.lower().startswith("node") else runtime]
+    remote = str(settings.PV_DOWNLOAD_REMOTE_COMPONENTS or "").strip()
+    if remote and not ejs_available():
+        args += ["--remote-components", remote]
+    ua = str(settings.PV_DOWNLOAD_USER_AGENT or "").strip()
+    if ua:
+        args += ["--user-agent", ua]
+    proxy = str(settings.PV_DOWNLOAD_PROXY or "").strip()
+    if proxy:
+        args += ["--proxy", proxy]
+    impersonate = str(settings.PV_DOWNLOAD_IMPERSONATE or "").strip()
+    if impersonate and curl_cffi_available():
+        args += ["--impersonate", impersonate]
+    if sleep:
+        if float(settings.PV_DOWNLOAD_SLEEP_REQUESTS or 0) > 0:
+            args += ["--sleep-requests", str(float(settings.PV_DOWNLOAD_SLEEP_REQUESTS))]
+        if float(settings.PV_DOWNLOAD_SLEEP_INTERVAL or 0) > 0:
+            args += ["--sleep-interval", str(float(settings.PV_DOWNLOAD_SLEEP_INTERVAL))]
+    args += _cookies_args()
+    return args
+
+
+async def _run(args: List[str], *, timeout: int, sleep: bool = False) -> Tuple[int, str, str]:
+    cmd = _base_cmd() + _common_args(sleep=sleep) + list(args)
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except Exception as exc:  # pragma: no cover - spawn guard
+        return 1, "", f"اجرای yt-dlp ناموفق بود: {exc}"
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=max(10, int(timeout)))
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return 1, "", "زمان دانلود به پایان رسید."
+    return (
+        int(proc.returncode or 0),
+        (out or b"").decode("utf-8", "replace"),
+        (err or b"").decode("utf-8", "replace"),
+    )
+
+
+def _is_playlist_kind(info: Dict[str, Any]) -> bool:
+    if info.get("_type") in {"playlist", "multi_video"}:
+        return True
+    return isinstance(info.get("entries"), list) and not info.get("id")
+
+
+def _entry_is_short(entry: Dict[str, Any]) -> bool:
+    url = str(entry.get("url") or entry.get("webpage_url") or "")
+    if "/shorts/" in url:
+        return True
+    # Shorts are usually vertical/under ~185s; treat very short clips as shorts.
+    duration = entry.get("duration")
+    try:
+        if duration is not None and float(duration) <= 185:
+            return True
+    except (TypeError, ValueError):
+        pass
+    return False
+
+
+def _compact_entry(entry: Dict[str, Any], index: int) -> Optional[Dict[str, Any]]:
+    if not isinstance(entry, dict):
+        return None
+    raw_url = entry.get("webpage_url") or entry.get("url") or ""
+    url = str(raw_url)
+    if not url.startswith("http"):
+        # Flat the playlist/search entries often carry only an id.
+        if entry.get("id"):
+            url = f"https://www.youtube.com/watch?v={entry.get('id')}"
+        else:
+            return None
+    duration = entry.get("duration")
+    try:
+        duration = float(duration) if duration is not None else None
+    except (TypeError, ValueError):
+        duration = None
+    return {
+        "index": index,
+        "id": str(entry.get("id") or "")[:160] or None,
+        "url": url,
+        "title": str(entry.get("title") or entry.get("id") or "بدون عنوان")[:300],
+        "duration": duration,
+        "is_short": _entry_is_short(entry),
+    }
+
+
+async def probe(url: str) -> Dict[str, Any]:
+    """Resolve a URL into either one video or a list of entries."""
+
+    if not ytdlp_available():
+        return {"ok": False, "error": "yt_dlp_unavailable", "message": "ابزار yt-dlp نصب نیست."}
+    code, out, err = await _run(
+        ["-J", "--flat-playlist", "--playlist-end", str(int(settings.PV_DOWNLOAD_MAX_ITEMS or 10)), url],
+        timeout=90,
+    )
+    if code != 0 or not out.strip():
+        raw = (err or "").strip()
+        message = (
+            explain_download_error(raw)
+            if (is_bot_check_error(raw) or is_forbidden_error(raw))
+            else (raw or "استخراج اطلاعات از لینک ناموفق بود.")[-400:]
+        )
+        return {"ok": False, "error": "probe_failed", "message": message}
+    try:
+        info = json.loads(out)
+    except Exception:
+        return {"ok": False, "error": "probe_parse_failed", "message": "پاسخ yt-dlp قابل خواندن نبود."}
+    if not isinstance(info, dict):
+        return {"ok": False, "error": "probe_parse_failed", "message": "پاسخ yt-dlp نامعتبر بود."}
+
+    extractor = str(info.get("extractor_key") or info.get("extractor") or "")
+    if _is_playlist_kind(info):
+        raw_entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+        entries: List[Dict[str, Any]] = []
+        for i, entry in enumerate(raw_entries, start=1):
+            compact = _compact_entry(entry, i)
+            if compact:
+                entries.append(compact)
+        return {
+            "ok": True,
+            "kind": "playlist",
+            "title": str(info.get("title") or "").strip()[:300] or None,
+            "extractor": extractor,
+            "entries": entries[: int(settings.PV_DOWNLOAD_MAX_ITEMS or 10)],
+        }
+    single = _compact_entry(info, 1)
+    if not single:
+        return {"ok": False, "error": "no_video", "message": "ویدیویی در این لینک پیدا نشد."}
+    return {
+        "ok": True,
+        "kind": "video",
+        "title": single["title"],
+        "extractor": extractor,
+        "entries": [single],
+    }
+
+
+# ---------------------------------------------------------------------------
+# Content kind (shorts vs. long) — channel-tab resolution + filtering
+# ---------------------------------------------------------------------------
+
+_CHANNEL_TAB_SUFFIXES = ("/shorts", "/videos", "/streams", "/featured", "/playlists", "/live")
+
+
+def channel_tab_url(url: str, kind: str) -> str:
+    """Return the YouTube channel tab for ``kind`` when the URL is a channel.
+
+    YouTube exposes shorts and long videos on separate tabs
+    (``/@handle/shorts`` vs ``/@handle/videos``); a plain channel URL only
+    lists long videos.  Single-video, playlist and non-YouTube URLs are
+    returned unchanged (filtering still applies afterwards).
+    """
+
+    base = str(url or "").strip()
+    key = str(kind or "any").strip().casefold()
+    if not base or not is_youtube_url(base):
+        return base
+    low = base.casefold().rstrip("/")
+    if "/watch" in low or "/shorts/" in low or "youtu.be/" in low or "list=" in low:
+        return base
+    for suffix in _CHANNEL_TAB_SUFFIXES:
+        if low.endswith(suffix):
+            base = base[: -len(suffix)]
+            low = low[: -len(suffix)]
+            break
+    base = base.rstrip("/")
+    if key == "short":
+        return base + "/shorts"
+    if key == "long":
+        return base + "/videos"
+    return base
+
+
+def filter_entries_by_kind(entries: List[Dict[str, Any]], kind: str) -> List[Dict[str, Any]]:
+    key = str(kind or "any").strip().casefold()
+    items = [e for e in (entries or []) if isinstance(e, dict)]
+    if key == "short":
+        return [e for e in items if e.get("is_short")]
+    if key == "long":
+        return [e for e in items if not e.get("is_short")]
+    return items
+
+
+async def probe_kind(
+    url: str, *, kind: str = "any", limit: Optional[int] = None
+) -> Dict[str, Any]:
+    """Probe ``url`` for the requested content kind and return filtered entries.
+
+    For YouTube channels the matching tab is used (``/shorts`` or ``/videos``)
+    so shorts and long videos are listed correctly; entries are then filtered
+    by kind (a safety net for other platforms) and capped at ``limit``.
+    """
+
+    cap = int(limit or settings.PV_DOWNLOAD_MAX_ITEMS or 10)
+    key = str(kind or "any").strip().casefold()
+    if key not in KIND_KEYS:
+        key = "any"
+    target = channel_tab_url(url, key)
+    res = await probe(target)
+    if not res.get("ok"):
+        return res
+    entries = [e for e in (res.get("entries") or []) if isinstance(e, dict)]
+    filtered = filter_entries_by_kind(entries, key)
+    # If the shorts tab returned nothing usable, fall back to filtering the
+    # base URL so honest "nothing found" wins over a silent empty result.
+    if not filtered and key != "any" and target != str(url or "").strip():
+        base_res = await probe(url)
+        if base_res.get("ok"):
+            filtered = filter_entries_by_kind(
+                [e for e in (base_res.get("entries") or []) if isinstance(e, dict)], key
+            )
+            res = {**res, "title": res.get("title") or base_res.get("title")}
+    out = dict(res)
+    out["entries"] = filtered[:cap]
+    out["kind_filter"] = key
+    return out
+
+
+async def search(query: str, *, limit: int = 8) -> Dict[str, Any]:
+    """Search a site (YouTube) for the user's requested channel/videos."""
+
+    if not ytdlp_available():
+        return {"ok": False, "error": "yt_dlp_unavailable", "message": "ابزار yt-dlp نصب نیست."}
+    q = str(query or "").strip()
+    if not q:
+        return {"ok": False, "error": "empty_query", "message": "عبارت جستجو خالی است."}
+    code, out, err = await _run(
+        ["-J", "--flat-playlist", f"ytsearch{max(1, min(limit, 20))}:{q}"],
+        timeout=90,
+    )
+    if code != 0 or not out.strip():
+        raw = (err or "").strip()
+        message = (
+            explain_download_error(raw)
+            if (is_bot_check_error(raw) or is_forbidden_error(raw))
+            else (raw or "جستجو ناموفق بود.")[-400:]
+        )
+        return {"ok": False, "error": "search_failed", "message": message}
+    try:
+        info = json.loads(out)
+    except Exception:
+        return {"ok": False, "error": "search_parse_failed", "message": "پاسخ جستجو قابل خواندن نبود."}
+    raw_entries = [e for e in (info.get("entries") or []) if isinstance(e, dict)] if isinstance(info, dict) else []
+    entries: List[Dict[str, Any]] = []
+    for i, entry in enumerate(raw_entries, start=1):
+        compact = _compact_entry(entry, i)
+        if compact:
+            entries.append(compact)
+    return {
+        "ok": True,
+        "kind": "playlist",
+        "title": f"نتایج جستجو: {q}",
+        "extractor": "ytsearch",
+        "entries": entries,
+    }
+
+
+# ---------------------------------------------------------------------------
+# Format selection
+# ---------------------------------------------------------------------------
+
+
+def format_selector(quality: str, *, max_height: Optional[int] = None) -> str:
+    """Return the yt-dlp ``-f`` selector for a menu quality key."""
+
+    key = str(quality or "best").strip().lower()
+    ceiling = int(max_height or settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
+    heights = {"best": ceiling, "1080": 1080, "720": 720, "480": 480, "360": 360}
+    if key not in heights:
+        key = "best"
+    height = min(heights[key], ceiling) if key != "best" else ceiling
+    has_ffmpeg = ffmpeg_available()
+    if has_ffmpeg:
+        return (
+            f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
+            f"bv*[height<={height}]+ba/b[height<={height}]/b"
+        )
+    # Without ffmpeg only progressive single-file formats can be used.
+    return f"b[height<={height}][ext=mp4]/b[height<={height}]/b"
+
+
+def _youtube_extractor_arg(player_client: Optional[str]) -> Optional[str]:
+    """Build the ``youtube:...`` extractor-args for a fallback attempt."""
+
+    parts: List[str] = []
+    client = str(player_client or "").strip()
+    if client and client != "default":
+        parts.append(f"player_client={client}")
+    po_token = str(settings.PV_DOWNLOAD_PO_TOKEN or "").strip()
+    if po_token:
+        parts.append(f"po_token={po_token}")
+    return f"youtube:{';'.join(parts)}" if parts else None
+
+
+def download_command(
+    url: str,
+    outtmpl: str,
+    *,
+    quality: str,
+    subtitle_lang: Optional[str] = None,
+    player_client: Optional[str] = None,
+    extra_format: Optional[str] = None,
+    max_height: Optional[int] = None,
+) -> List[str]:
+    """Build the yt-dlp argv (without the leading interpreter).
+
+    ``player_client``/``extra_format`` are used by the fallback driver when an
+    attempt fails with a bot-check/403/format error.  ``max_height`` clamps the
+    requested quality to a subscription plan ceiling.
+    """
+
+    key = str(quality or "best").strip().lower()
+    args: List[str] = ["--no-playlist", "--no-progress"]
+    if key == "audio":
+        args += ["-x", "--audio-format", "mp3", "-f", "ba/b"]
+    else:
+        selector = extra_format or format_selector(key, max_height=max_height)
+        args += ["-f", selector]
+        if ffmpeg_available():
+            args += ["--merge-output-format", "mp4"]
+    args += ["-o", outtmpl, "--write-info-json"]
+    if subtitle_lang in {"fa", "en"}:
+        args += ["--write-auto-subs", "--write-subs", "--sub-langs", subtitle_lang]
+    ffmpeg = ffmpeg_path()
+    if ffmpeg:
+        args += ["--ffmpeg-location", ffmpeg]
+    if is_youtube_url(url):
+        extractor_arg = _youtube_extractor_arg(player_client)
+        if extractor_arg:
+            args += ["--extractor-args", extractor_arg]
+    args.append(url)
+    return args
+
+
+def _download_attempts(
+    url: str,
+    outtmpl: str,
+    *,
+    quality: str,
+    subtitle_lang: Optional[str] = None,
+    max_attempts: int = 6,
+    max_height: Optional[int] = None,
+) -> List[List[str]]:
+    """Ordered yt-dlp argv attempts (first = best/default, then fallbacks).
+
+    Cookies/JS-runtime/impersonation are added by ``_run`` for every attempt;
+    here we vary the YouTube player client and, as a last resort, the format
+    selector so a PO-token/bot block or an unavailable quality does not fail the
+    whole download.
+    """
+
+    attempts: List[List[str]] = [
+        download_command(
+            url, outtmpl, quality=quality, subtitle_lang=subtitle_lang, max_height=max_height
+        )
+    ]
+    if is_youtube_url(url):
+        configured = [
+            c.strip()
+            for c in str(settings.PV_DOWNLOAD_PLAYER_CLIENTS or "").split(",")
+            if c.strip()
+        ]
+        for client in configured:
+            if client == "default":
+                continue
+            attempts.append(
+                download_command(
+                    url,
+                    outtmpl,
+                    quality=quality,
+                    subtitle_lang=subtitle_lang,
+                    player_client=client,
+                    max_height=max_height,
+                )
+            )
+        if str(quality or "best").strip().lower() != "audio":
+            fallback_height = min(int(max_height or 480), 480)
+            attempts.append(
+                download_command(
+                    url,
+                    outtmpl,
+                    quality=quality,
+                    subtitle_lang=subtitle_lang,
+                    extra_format=f"b[height<={fallback_height}]/b",
+                )
+            )
+    # De-duplicate while keeping order.
+    seen = set()
+    unique: List[List[str]] = []
+    for argv in attempts:
+        key = " ".join(argv)
+        if key in seen:
+            continue
+        seen.add(key)
+        unique.append(argv)
+    return unique[: max(1, int(max_attempts))]
+
+
+_BOT_CHECK_MARKERS = (
+    "sign in to confirm",
+    "confirm you're not a bot",
+    "confirm you’re not a bot",
+    "confirm you are not a bot",
+    "not a bot",
+    "use --cookies",
+    "use --cookies-from-browser",
+    "login required",
+    "please sign in",
+    "sign in to continue",
+    "you need to sign in",
+    "account authentication",
+    "cookies are needed",
+    "this video is only available for registered users",
+    "only available for registered users",
+)
+_FORBIDDEN_MARKERS = (
+    "http error 403",
+    "403 forbidden",
+    "forbidden",
+    "unable to download video data",
+    "nsig extraction failed",
+    "signature extraction failed",
+    "missing a po token",
+    "po token",
+    "po_token",
+    "the uploader has not made this video available",
+)
+_FORMAT_MARKERS = (
+    "requested format is not available",
+    "no video formats found",
+    "no formats found",
+    "requested format not available",
+)
+_GEO_MARKERS = (
+    "not available in your country",
+    "geo-restricted",
+    "geo restricted",
+    "not available from your location",
+    "blocked in your country",
+)
+_AGE_MARKERS = (
+    "age-restricted",
+    "age restricted",
+    "sign in to confirm your age",
+    "inappropriate for some users",
+)
+_UNAVAILABLE_MARKERS = (
+    "video unavailable",
+    "this video is unavailable",
+    "video has been removed",
+    "removed by the uploader",
+    "private video",
+    "this video is private",
+    "has been terminated",
+    "no longer available",
+    "not found",
+    "404",
+)
+
+
+def _matches(text: str, markers: Tuple[str, ...]) -> bool:
+    low = str(text or "").casefold()
+    return any(marker in low for marker in markers)
+
+
+def is_bot_check_error(text: Any) -> bool:
+    return _matches(str(text or ""), _BOT_CHECK_MARKERS)
+
+
+def is_forbidden_error(text: Any) -> bool:
+    return _matches(str(text or ""), _FORBIDDEN_MARKERS)
+
+
+def is_format_error(text: Any) -> bool:
+    return _matches(str(text or ""), _FORMAT_MARKERS)
+
+
+def is_retryable_download_error(text: Any) -> bool:
+    """Errors worth retrying with another player client / format."""
+
+    return (
+        is_bot_check_error(text)
+        or is_forbidden_error(text)
+        or is_format_error(text)
+    )
+
+
+def classify_ytdlp_error(text: Any) -> str:
+    raw = str(text or "")
+    # Age-restriction ("Sign in to confirm your age") also contains the word
+    # "Sign in to confirm", so it must be classified before the bot check.
+    if _matches(raw, _AGE_MARKERS):
+        return "age_restricted"
+    if is_bot_check_error(raw):
+        return "bot_check"
+    if is_forbidden_error(raw):
+        return "forbidden"
+    if is_format_error(raw):
+        return "format_unavailable"
+    if _matches(raw, _GEO_MARKERS):
+        return "geo_restricted"
+    if _matches(raw, _UNAVAILABLE_MARKERS):
+        return "unavailable"
+    return "download_failed"
+
+
+def explain_download_error(text: Any) -> str:
+    """Turn a raw yt-dlp error into an honest, actionable Persian message."""
+
+    raw = str(text or "").strip()
+    category = classify_ytdlp_error(raw)
+    if category == "bot_check":
+        return (
+            "⚠️ یوتیوب برای این درخواست «ورود/تأیید ربات» را الزامی کرده است. "
+            "کلاینت‌های جایگزین امتحان شد؛ برای حل کامل، یک فایل کوکی (cookies.txt) "
+            "از یک اکانت یوتیوب یا نام مرورگرِ واردشده را در تنظیمات "
+            "PV_DOWNLOAD_COOKIES_FILE / PV_DOWNLOAD_COOKIES_FROM_BROWSER قرار بده."
+        )
+    if category == "forbidden":
+        return (
+            "⚠️ یوتیوب دسترسی را رد کرد (خطای ۴۰۳/توکن PO). با کلاینت‌ها و فرمت‌های "
+            "جایگزین هم تلاش شد؛ اگر ادامه داشت کوکی مرورگر یا یک توکن PO را تنظیم کن."
+        )
+    if category == "format_unavailable":
+        return (
+            "⚠️ کیفیت درخواستی برای این ویدیو در دسترس نبود (حتی با فرمت جایگزین). "
+            "کیفیت پایین‌تری انتخاب کن یا کوکی‌ها را تنظیم کن."
+        )
+    if category == "geo_restricted":
+        return "⚠️ این محتوا در منطقه/کشور سرور در دسترس نیست (محدودیت جغرافیایی)."
+    if category == "age_restricted":
+        return "⚠️ این ویدیو محدودیت سنی دارد و بدون کوکی یک اکانت واردشده دانلود نمی‌شود."
+    if category == "unavailable":
+        return "⚠️ این پست در دسترس نیست (حذف‌شده، خصوصی یا محدود)."
+    if _matches(raw, ("ffmpeg", "postprocessing", "merge")):
+        return "⚠️ برای ادغام ویدیو و صدا به ffmpeg نیاز است که تنظیم نشده است."
+    tail = raw[-280:]
+    return f"⚠️ دانلود ناموفق بود: {tail}" if tail else "⚠️ دانلود ناموفق بود."
+
+
+def _find_downloaded_file(folder: Path, source_id: Optional[str]) -> Optional[Path]:
+    candidates = [
+        p
+        for p in folder.glob("*")
+        if p.is_file() and p.suffix.lower() not in {".part", ".json", ".vtt", ".srt", ".ytdl"}
+    ]
+    if not candidates:
+        return None
+    if source_id:
+        matching = [p for p in candidates if source_id in p.name]
+        if matching:
+            candidates = matching
+    candidates.sort(key=lambda p: p.stat().st_mtime, reverse=True)
+    return candidates[0]
+
+
+def _read_subtitle_text(folder: Path, source_id: Optional[str], lang: str) -> str:
+    """Best-effort: return a short subtitle transcript for the caption prompt."""
+
+    pats = [f"*{lang}*.vtt", f"*{lang}*.srt", "*.vtt", "*.srt"]
+    for pat in pats:
+        try:
+            files = sorted(folder.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            files = []
+        for path in files:
+            if source_id and source_id not in path.name and len(files) > 1:
+                continue
+            try:
+                raw = path.read_text(encoding="utf-8", errors="replace")
+            except OSError:
+                continue
+            lines = []
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line or "-->" in line or line.upper().startswith("WEBVTT"):
+                    continue
+                if re.match(r"^\d+$", line):
+                    continue
+                lines.append(line)
+            text = " ".join(lines)
+            text = re.sub(r"<[^>]+>", " ", text)
+            text = re.sub(r"\s+", " ", text).strip()
+            if text:
+                return text[:4000]
+    return ""
+
+
+async def download_item(
+    entry: Dict[str, Any],
+    *,
+    quality: str,
+    caption_lang: Optional[str] = None,
+    request_id: str = "",
+    max_height: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Download one entry to disk and return its metadata (no caption yet)."""
+
+    if not ytdlp_available():
+        return {"ok": False, "error": "yt_dlp_unavailable", "message": "ابزار yt-dlp نصب نیست."}
+    url = str(entry.get("url") or "").strip()
+    if not url:
+        return {"ok": False, "error": "missing_url", "message": "لینک این پست مشخص نیست."}
+    root = _ensure_root()
+    folder = root / (request_id or "tmp")
+    folder.mkdir(parents=True, exist_ok=True)
+    outtmpl = str(folder / "%(id)s.%(ext)s")
+    subtitle_lang = caption_lang if caption_lang in {"fa", "en"} else None
+    timeout = int(settings.PV_DOWNLOAD_TIMEOUT_SECONDS or 900)
+    attempts = _download_attempts(
+        url, outtmpl, quality=quality, subtitle_lang=subtitle_lang, max_height=max_height
+    )
+    code, out, err = 1, "", ""
+    raw_text = ""
+    for index, args in enumerate(attempts):
+        code, out, err = await _run(args, timeout=timeout, sleep=True)
+        if code == 0:
+            raw_text = ""
+            break
+        raw_text = (err or out or "").strip()
+        # Only bot-check/403/format failures are worth another player client.
+        if not is_retryable_download_error(raw_text) and not is_rate_limit_error(raw_text):
+            break
+        if index + 1 < len(attempts):
+            logger.info(
+                "yt-dlp attempt %s/%s failed (%s); retrying with fallback",
+                index + 1,
+                len(attempts),
+                classify_ytdlp_error(raw_text),
+            )
+    if code != 0:
+        if is_rate_limit_error(raw_text):
+            # Keep the raw provider text so the rate-limit retry scheduler works.
+            return {
+                "ok": False,
+                "error": "rate_limited",
+                "message": raw_text[-400:],
+                "raw_error": raw_text[-400:],
+            }
+        return {
+            "ok": False,
+            "error": classify_ytdlp_error(raw_text),
+            "message": explain_download_error(raw_text),
+            "raw_error": raw_text[-400:],
+        }
+    source_id = str(entry.get("id") or "") or None
+    path = _find_downloaded_file(folder, source_id)
+    if path is None:
+        return {"ok": False, "error": "file_missing", "message": "فایل دانلودشده روی دیسک پیدا نشد."}
+    size = path.stat().st_size
+    max_bytes = int(settings.PV_DOWNLOAD_MAX_MB or 2048) * 1024 * 1024
+    if size > max_bytes:
+        try:
+            path.unlink(missing_ok=True)
+        except OSError:
+            pass
+        return {
+            "ok": False,
+            "error": "too_large",
+            "message": f"حجم فایل ({size // (1024*1024)} مگابایت) از سقف مجاز بیشتر است.",
+        }
+    mime = _guess_mime(path.suffix.lower())
+    subtitle_text = _read_subtitle_text(folder, source_id, caption_lang or "") if caption_lang in {"fa", "en"} else ""
+    return {
+        "ok": True,
+        "path": str(path),
+        "file_name": path.name,
+        "mime": mime,
+        "size": size,
+        "title": str(entry.get("title") or path.stem)[:300],
+        "duration": entry.get("duration"),
+        "is_short": bool(entry.get("is_short")),
+        "subtitle_text": subtitle_text,
+    }
+
+
+def _guess_mime(suffix: str) -> str:
+    return {
+        ".mp4": "video/mp4",
+        ".mkv": "video/x-matroska",
+        ".webm": "video/webm",
+        ".mov": "video/quicktime",
+        ".mp3": "audio/mpeg",
+        ".m4a": "audio/mp4",
+        ".opus": "audio/ogg",
+        ".ogg": "audio/ogg",
+        ".wav": "audio/wav",
+    }.get(suffix, "application/octet-stream")
+
+
+# ---------------------------------------------------------------------------
+# Splitting large files into parts (Eitaa single-file upload limit)
+# ---------------------------------------------------------------------------
+
+# ffmpeg ``-segment_format`` per source suffix (video containers + audio).
+_PART_CONTAINER = {
+    ".mp4": "mp4",
+    ".m4v": "mp4",
+    ".mov": "mp4",
+    ".mkv": "matroska",
+    ".webm": "webm",
+    ".mp3": "mp3",
+    ".m4a": "mp4",
+    ".aac": "adts",
+    ".ogg": "ogg",
+    ".opus": "ogg",
+    ".wav": "wav",
+}
+
+
+def part_cap_bytes(*, max_mb: Optional[float] = None) -> int:
+    """The single-part byte cap (Eitaa rejects a file/video above ~20 MB)."""
+
+    value = max_mb if max_mb is not None else (settings.PV_DOWNLOAD_PART_MAX_MB or 20)
+    return max(1, int(float(value) * 1024 * 1024))
+
+
+def needs_split(size: Any, *, max_mb: Optional[float] = None) -> bool:
+    try:
+        size_int = int(size or 0)
+    except (TypeError, ValueError):
+        size_int = 0
+    return size_int > part_cap_bytes(max_mb=max_mb)
+
+
+def compute_segment_seconds(
+    duration: Optional[float],
+    size: Any,
+    *,
+    part_mode: str = "auto",
+    part_minutes: Optional[float] = None,
+    part_mb: Optional[float] = None,
+    max_mb: Optional[float] = None,
+) -> Optional[float]:
+    """Choose an ffmpeg segment length so every part stays under the cap.
+
+    The Eitaa cap is always enforced: a requested minute/MB size that would make
+    a part bigger than ``max_mb`` is reduced (8% safety margin for keyframe
+    alignment).  Returns ``None`` when the duration is unknown.
+    """
+
+    try:
+        size_int = max(1, int(size))
+    except (TypeError, ValueError):
+        return None
+    cap_mb = max(0.001, float(max_mb if max_mb is not None else (settings.PV_DOWNLOAD_PART_MAX_MB or 20)))
+    n_for_cap = max(1, int(math.ceil(size_int / (cap_mb * 1024 * 1024 * 0.92))))
+    seg: Optional[float] = None
+    if duration and duration > 0:
+        seg = float(duration) / n_for_cap
+    mode = str(part_mode or "auto").strip().lower()
+    if mode == "minutes" and part_minutes:
+        try:
+            minutes = float(part_minutes)
+        except (TypeError, ValueError):
+            minutes = 0.0
+        if minutes > 0:
+            requested = minutes * 60.0
+            seg = requested if seg is None else min(seg, requested)
+    elif mode == "mb" and part_mb:
+        try:
+            mb = float(part_mb)
+        except (TypeError, ValueError):
+            mb = 0.0
+        if mb > 0 and duration and duration > 0:
+            requested = float(duration) / max(1, int(math.ceil(size_int / (mb * 1024 * 1024))))
+            seg = requested if seg is None else min(seg, requested)
+    if seg is None:
+        return None
+    return max(1.0, seg)
+
+
+async def _run_ffmpeg(args: List[str], *, timeout: int) -> Tuple[int, str, str]:
+    exe = ffmpeg_path()
+    if not exe:
+        return 1, "", "ffmpeg در دسترس نیست."
+    try:
+        proc = await asyncio.create_subprocess_exec(
+            exe,
+            *args,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+        )
+    except Exception as exc:  # pragma: no cover - spawn guard
+        return 1, "", f"اجرای ffmpeg ناموفق بود: {exc}"
+    try:
+        out, err = await asyncio.wait_for(proc.communicate(), timeout=max(10, int(timeout)))
+    except asyncio.TimeoutError:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return 1, "", "زمان تقسیم فایل به پایان رسید."
+    return (
+        int(proc.returncode or 0),
+        (out or b"").decode("utf-8", "replace"),
+        (err or b"").decode("utf-8", "replace"),
+    )
+
+
+def _part_dir(src: Path) -> Path:
+    folder = src.parent / f"{src.stem}_parts"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _list_parts(folder: Path, suffix: str) -> List[Path]:
+    try:
+        files = [p for p in folder.glob(f"*{suffix}") if p.is_file() and p.stat().st_size > 0]
+    except OSError:
+        return []
+    files.sort(key=lambda p: p.name)
+    return files
+
+
+async def _reencode_to_fit(src: Path, out_path: Path, *, cap_bytes: int, seconds: float) -> bool:
+    """Re-encode a too-big copied segment so it fits under the cap (fallback)."""
+
+    seconds = max(1.0, float(seconds))
+    total_kbps = (cap_bytes * 8.0) / seconds / 1000.0
+    video_kbps = max(150, int(total_kbps * 0.85) - 128)
+    args = [
+        "-hide_banner", "-y", "-i", str(src),
+        "-c:v", "libx264", "-preset", "veryfast",
+        "-b:v", f"{video_kbps}k", "-maxrate", f"{video_kbps}k", "-bufsize", f"{video_kbps * 2}k",
+        "-c:a", "aac", "-b:a", "128k",
+        "-movflags", "+faststart",
+        str(out_path),
+    ]
+    code, _out, _err = await _run_ffmpeg(args, timeout=int(settings.PV_DOWNLOAD_TIMEOUT_SECONDS or 900))
+    try:
+        return code == 0 and out_path.is_file() and out_path.stat().st_size > 0
+    except OSError:
+        return False
+
+
+async def split_media(
+    path: str,
+    *,
+    duration: Optional[float] = None,
+    part_mode: str = "auto",
+    part_minutes: Optional[float] = None,
+    part_mb: Optional[float] = None,
+    max_mb: Optional[float] = None,
+) -> Dict[str, Any]:
+    """Split a large file into parts each at or under the Eitaa upload cap.
+
+    Returns ``{"ok": True, "parts": [paths], "split": bool, "mode": ...}`` or an
+    honest ``{"ok": False, "error": ..., "message": ...}``.  A lossless
+    ``-c copy`` segment is tried first; only a part that still exceeds the cap
+    is re-encoded.  Files already under the cap are returned unchanged.
+    """
+
+    src = Path(str(path or ""))
+    if not src.is_file():
+        return {"ok": False, "error": "file_missing", "message": "فایل برای تقسیم پیدا نشد."}
+    cap_bytes = part_cap_bytes(max_mb=max_mb)
+    try:
+        size = src.stat().st_size
+    except OSError:
+        return {"ok": False, "error": "file_missing", "message": "فایل برای تقسیم پیدا نشد."}
+    if size <= cap_bytes:
+        return {"ok": True, "parts": [str(src)], "split": False, "mode": part_mode}
+    if not ffmpeg_available():
+        return {
+            "ok": False,
+            "error": "ffmpeg_unavailable",
+            "message": "برای تقسیم فایل بزرگ، ffmpeg لازم است که در دسترس نیست.",
+        }
+    dur = float(duration) if (duration and float(duration) > 0) else probe_duration(str(src))
+    seg = compute_segment_seconds(
+        dur, size, part_mode=part_mode, part_minutes=part_minutes, part_mb=part_mb, max_mb=max_mb
+    )
+    if not seg:
+        return {"ok": False, "error": "duration_unknown", "message": "مدت فایل مشخص نشد؛ تقسیم ممکن نیست."}
+    suffix = src.suffix.lower() or ".mp4"
+    container = _PART_CONTAINER.get(suffix, "mp4")
+    out_dir = _part_dir(src)
+    pattern = str(out_dir / f"part_%03d{suffix}")
+    args = [
+        "-hide_banner", "-y", "-i", str(src),
+        "-c", "copy", "-map", "0",
+        "-f", "segment", "-segment_time", f"{seg:.3f}",
+        "-reset_timestamps", "1", "-segment_format", container,
+        pattern,
+    ]
+    code, out, err = await _run_ffmpeg(args, timeout=int(settings.PV_DOWNLOAD_TIMEOUT_SECONDS or 900))
+    parts = _list_parts(out_dir, suffix)
+    if code != 0 or not parts:
+        return {
+            "ok": False,
+            "error": "split_failed",
+            "message": (err or out or "تقسیم فایل ناموفق بود.")[-400:],
+        }
+    final: List[str] = []
+    for index, part in enumerate(parts, start=1):
+        try:
+            part_size = part.stat().st_size
+        except OSError:
+            continue
+        if part_size > cap_bytes:
+            fixed = out_dir / f"fixed_{index:03d}.mp4"
+            if await _reencode_to_fit(part, fixed, cap_bytes=cap_bytes, seconds=seg):
+                final.append(str(fixed))
+                continue
+        final.append(str(part))
+    if not final:
+        return {"ok": False, "error": "split_failed", "message": "هیچ پارت سالمی ساخته نشد."}
+    return {"ok": True, "parts": final, "split": True, "mode": part_mode}
+
+
+# ---------------------------------------------------------------------------
+# Caption generation (local Gemma 4)
+# ---------------------------------------------------------------------------
+
+
+async def generate_caption(
+    engine: Any,
+    *,
+    title: str,
+    subtitle_text: str = "",
+    language: str = "fa",
+    kind: str = "video",
+) -> str:
+    """Produce a short caption for a downloaded post (honest on failure)."""
+
+    if language == "off" or not getattr(engine, "enabled", False):
+        return ""
+    lang_label = {"fa": "فارسی", "en": "English", "orig": "زبان اصلی محتوا"}.get(language, "فارسی")
+    prompt = (
+        f"یک کپشن کوتاه، جذاب و طبیعی به {lang_label} برای این پست "
+        f"({'ویدیوی کوتاه (شورت)' if kind == 'short' else 'ویدیو'}) بنویس. "
+        "کپشن باید حتماً چند ایموجی مرتبط داشته باشد (مثلاً 🎬🔥✨🎯) و طبیعی به نظر برسد. "
+        "فقط متن کپشن را بنویس، بدون گیومه و بدون توضیح اضافه، حداکثر دو جمله.\n\n"
+        f"عنوان: {str(title or '')[:300]}"
+    )
+    if subtitle_text:
+        prompt += f"\n\nمتن گفتار/زیرنویس (برای درک محتوا):\n{subtitle_text[:2500]}"
+    try:
+        reply = await engine.chat(
+            [
+                {"role": "system", "content": "تو کپشن‌نویس حرفه‌ای شبکه‌های اجتماعی هستی."},
+                {"role": "user", "content": prompt},
+            ],
+            temperature=0.5,
+            max_tokens=200,
+        )
+    except Exception as exc:  # pragma: no cover - provider guard
+        logger.warning("Caption generation failed: %s", exc)
+        return ""
+    value = " ".join(str(reply or "").split()).strip().strip("\"'«»“”")
+    limit = max(10, int(settings.PRIVATE_CHAT_MAX_CAPTION_CHARS or 1000))
+    return value[:limit].strip()
+
+
+def compose_caption(caption: str, tag: str) -> str:
+    """Return the final caption with the user's tag placed under it.
+
+    The tag is a free-text panel (hashtags/mentions/signature) the user asked
+    to add below the caption; an empty tag leaves the caption unchanged.
+    """
+
+    base = str(caption or "").strip()
+    extra = str(tag or "").strip()
+    if not extra:
+        return base
+    return f"{base}\n\n{extra}".strip() if base else extra
+
+
+# ---------------------------------------------------------------------------
+# Rate-limit detection / retry scheduling
+# ---------------------------------------------------------------------------
+
+_ACTIVE_ITEM_STATUSES = ("pending", "downloading", "retrying")
+
+# Markers that mean "try again later" rather than "permanent failure".  They
+# cover yt-dlp/HTTP 429 ("Too Many Requests"), keyed providers and Eitaa/MTProto
+# FLOOD_WAIT_X signals.
+_RATE_LIMIT_MARKERS = (
+    "too many request",
+    "too many requests",
+    "429",
+    "rate limit",
+    "ratelimit",
+    "rate-limit",
+    "flood_wait",
+    "flood wait",
+    "floodwait",
+    "flood",
+    "محدودیت درخواست",
+    "درخواست زیاد",
+    "تلاش زیاد",
+    "کد ۴۲۹",
+)
+
+
+def is_rate_limit_error(text: Any) -> bool:
+    low = str(text or "").casefold()
+    if not low:
+        return False
+    return any(marker in low for marker in _RATE_LIMIT_MARKERS)
+
+
+def retry_delay_seconds(error_text: str = "") -> int:
+    """Seconds to wait before retrying after a provider rate limit.
+
+    Prefers an explicit ``FLOOD_WAIT_X`` value when present, otherwise the
+    configured default (5 minutes).
+    """
+
+    default = int(settings.PV_DOWNLOAD_RATE_LIMIT_RETRY_SECONDS or 300)
+    match = re.search(r"flood_wait[_ ]?(\d+)", str(error_text or ""), re.IGNORECASE)
+    if match:
+        try:
+            return max(30, min(int(match.group(1)), 3600))
+        except ValueError:
+            pass
+    return max(30, default)
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _parse_iso(value: Any) -> Optional[datetime]:
+    if not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(str(value))
+    except Exception:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+    return parsed
+
+
+def _fmt_duration(seconds: Any) -> str:
+    try:
+        total = int(float(seconds))
+    except (TypeError, ValueError):
+        return ""
+    if total <= 0:
+        return ""
+    minutes, sec = divmod(total, 60)
+    hours, minutes = divmod(minutes, 60)
+    if hours:
+        return f"{hours}:{minutes:02d}:{sec:02d}"
+    return f"{minutes}:{sec:02d}"
+
+
+def _item_detail(item: PvDownloadItem) -> Dict[str, Any]:
+    return dict(item.result_detail or {}) if isinstance(item.result_detail, dict) else {}
+
+
+def _retry_due(item: PvDownloadItem) -> bool:
+    detail = _item_detail(item)
+    after = _parse_iso(detail.get("retry_after"))
+    if after is None:
+        return True
+    return _now() >= after
+
+
+def _schedule_retry(item: PvDownloadItem, error_text: Any, *, resend: bool = False) -> bool:
+    """Mark a rate-limited item for a later retry (bounded). Returns True if scheduled."""
+
+    if not is_rate_limit_error(error_text):
+        return False
+    detail = _item_detail(item)
+    count = int(detail.get("retry_count") or 0)
+    if count >= int(settings.PV_DOWNLOAD_MAX_RETRIES or 6):
+        return False
+    detail["retry_count"] = count + 1
+    detail["retry_after"] = (
+        _now() + timedelta(seconds=retry_delay_seconds(str(error_text or "")))
+    ).isoformat()
+    detail["last_rate_limit_error"] = str(error_text or "")[:300]
+    if resend:
+        # The file already exists on disk; the retry only needs to re-send it.
+        detail["need_resend"] = True
+    item.result_detail = detail
+    item.status = "retrying"
+    item.error = str(error_text or "")[:300]
+    return True
+
+
+def _retry_notice(item: PvDownloadItem) -> str:
+    detail = _item_detail(item)
+    after = _parse_iso(detail.get("retry_after"))
+    seconds = 0
+    if after is not None:
+        seconds = max(0, int((after - _now()).total_seconds()))
+    minutes = max(1, round(seconds / 60)) if seconds else max(
+        1, round(int(settings.PV_DOWNLOAD_RATE_LIMIT_RETRY_SECONDS or 300) / 60)
+    )
+    return (
+        f"⏳ برای «{item.title or item.source_url or 'پست'}» خطای «Too Many Requests» "
+        f"(محدودیت درخواست) دریافت شد. حدود {minutes} دقیقه دیگر خودم دوباره درخواست "
+        "دانلود را میفرستم؛ لطفاً صبر کنید. به‌محض رفع محدودیت، فایل برای شما ارسال می‌شود."
+    )
+
+
+async def _finalize_request(db: AsyncSession, request: PvDownloadRequest) -> None:
+    items = (
+        await db.execute(
+            select(PvDownloadItem).where(PvDownloadItem.request_id == request.id)
+        )
+    ).scalars().all()
+    request.total_items = len(items)
+    request.done_items = sum(1 for i in items if i.status in {"queued", "sent"})
+    request.failed_items = sum(1 for i in items if i.status == "failed")
+    active = [i for i in items if i.status in _ACTIVE_ITEM_STATUSES]
+    if not items:
+        request.status = "failed"
+        request.error = request.error or "هیچ پستی برای دانلود انتخاب نشد."
+    elif active:
+        # Still downloading, or waiting out a rate-limit retry window.
+        request.status = "downloading"
+    elif request.failed_items == len(items):
+        request.status = "failed"
+    else:
+        request.status = "queued"
+
+
+def _request_destination(request: PvDownloadRequest) -> Optional[Dict[str, Any]]:
+    """Return the chosen group/channel destination for this request, if any."""
+
+    entries = request.entries if isinstance(request.entries, dict) else {}
+    dest = entries.get("destination")
+    if isinstance(dest, dict) and str(dest.get("peer_id") or "").strip():
+        return dest
+    return None
+
+
+def _queue_header(item: PvDownloadItem, destination: Optional[Dict[str, Any]]) -> None:
+    """Send the short "link + title" header to the delivery target (best effort)."""
+
+    header_text = _item_header(item)
+    try:
+        if destination:
+            bridge_service.enqueue_target_send(int(destination["peer_id"]), header_text)
+        else:
+            bridge_service.enqueue_private_text(int(item.peer_id), header_text)
+    except Exception as exc:  # pragma: no cover - queue guard
+        logger.debug("Header enqueue failed: %s", exc)
+
+
+def _queue_file(
+    item: PvDownloadItem,
+    caption: str,
+    destination: Optional[Dict[str, Any]],
+    *,
+    path: Optional[str] = None,
+    name: Optional[str] = None,
+    mime: Optional[str] = None,
+) -> Dict[str, Any]:
+    media_path = path or item.file_path or ""
+    filename = name or item.file_name or ""
+    mime_type = mime or item.mime_type or "application/octet-stream"
+    if destination:
+        return bridge_service.enqueue_target_file(
+            target_peer_id=int(destination["peer_id"]),
+            media_path=media_path,
+            caption=caption,
+            filename=filename,
+            mime=mime_type,
+            download_item_id=item.id,
+        )
+    return bridge_service.enqueue_private_file(
+        item.user_id,
+        item.peer_id,
+        media_path=media_path,
+        caption=caption,
+        filename=filename,
+        mime=mime_type,
+        download_item_id=item.id,
+    )
+
+
+def _part_caption(base_caption: str, index: int, total: int) -> str:
+    """Append a «پارت i از N» note to a part's caption (only when split)."""
+
+    caption = base_caption or ""
+    if total <= 1:
+        return caption
+    note = f"📦 پارت {index} از {total}"
+    return f"{caption}\n\n{note}" if caption else note
+
+
+def _queue_parts(
+    item: PvDownloadItem,
+    destination: Optional[Dict[str, Any]],
+    parts: List[Dict[str, Any]],
+    base_caption: str,
+) -> List[Dict[str, Any]]:
+    """Queue one bridge file per part and return per-part queue records.
+
+    ``parts`` entries carry ``path``/``name``/``mime`` and optional ``index`` /
+    ``total`` (kept when re-sending only some parts).  Each part gets its own
+    outbox item so the bridge uploads them as separate file messages.
+    """
+
+    total = max(len(parts), max((int(p.get("total") or 0) for p in parts), default=0))
+    records: List[Dict[str, Any]] = []
+    for position, part in enumerate(parts, start=1):
+        index = int(part.get("index") or position)
+        part_total = int(part.get("total") or total or len(parts))
+        caption = _part_caption(base_caption, index, part_total)
+        queued = _queue_file(
+            item,
+            caption,
+            destination,
+            path=part.get("path"),
+            name=part.get("name"),
+            mime=part.get("mime"),
+        )
+        records.append(
+            {
+                "index": index,
+                "total": part_total,
+                "path": part.get("path"),
+                "name": part.get("name"),
+                "mime": part.get("mime"),
+                "caption": caption,
+                "queued": bool(queued.get("queued")),
+                "outbox_id": str(queued.get("id")) if queued.get("id") else None,
+                "error": queued.get("error"),
+            }
+        )
+    return records
+
+
+def _parts_payload_from_split(paths: List[str]) -> List[Dict[str, Any]]:
+    total = len(paths)
+    payload: List[Dict[str, Any]] = []
+    for index, raw in enumerate(paths, start=1):
+        p = Path(str(raw))
+        payload.append(
+            {
+                "path": str(p),
+                "name": p.name,
+                "mime": _guess_mime(p.suffix.lower()),
+                "index": index,
+                "total": total,
+            }
+        )
+    return payload
+
+
+async def process_download_queue(
+    db: AsyncSession,
+    *,
+    engine: Any = None,
+    max_requests: int = 2,
+) -> Dict[str, Any]:
+    """Process queued download requests (called from the background worker).
+
+    Rate-limited downloads/sends are not failed outright: they are scheduled
+    for a later retry (``status="retrying"``) with a bounded delay so a
+    "Too Many Requests" window is waited out and the file is delivered after.
+    """
+
+    if not settings.PV_DOWNLOADER_ENABLED:
+        return {"processed": 0, "skipped": "disabled"}
+    requests = (
+        await db.execute(
+            select(PvDownloadRequest)
+            .where(PvDownloadRequest.status == "downloading")
+            .order_by(PvDownloadRequest.created_at.asc())
+            .limit(max(1, int(max_requests)))
+        )
+    ).scalars().all()
+    stats = {"processed": 0, "queued": 0, "failed": 0, "retrying": 0}
+    for request in requests:
+        items = (
+            await db.execute(
+                select(PvDownloadItem)
+                .where(
+                    PvDownloadItem.request_id == request.id,
+                    PvDownloadItem.status.in_(_ACTIVE_ITEM_STATUSES),
+                )
+                .order_by(PvDownloadItem.position.asc())
+            )
+        ).scalars().all()
+        if not items:
+            await _finalize_request(db, request)
+            await db.commit()
+            continue
+        header_enabled = bool((request.entries or {}).get("header", True))
+        plan_code = str((request.entries or {}).get("plan") or "").strip()
+        plan_feats = subscriptions.pv_features(plan_code) if plan_code else {}
+        if plan_code and not plan_feats.get("header_tag", True):
+            header_enabled = False
+        caption_style = str(
+            (request.entries or {}).get("caption_style")
+            or (plan_feats.get("smart_caption") if plan_code else "smart")
+            or "smart"
+        )
+        try:
+            max_height = int((request.entries or {}).get("max_height") or 0) or None
+        except (TypeError, ValueError):
+            max_height = None
+        destination = _request_destination(request)
+        tag = str((request.entries or {}).get("tag") or "").strip()
+        part_mode = str((request.entries or {}).get("part_mode") or "auto")
+        part_minutes = (request.entries or {}).get("part_minutes")
+        part_mb = (request.entries or {}).get("part_mb")
+        for item in items:
+            # A rate-limited item waits out its window; skip until it is due.
+            if item.status == "retrying" and not _retry_due(item):
+                continue
+            detail = _item_detail(item)
+            stored_parts = detail.get("parts") if isinstance(detail.get("parts"), list) else None
+            # The file already exists on disk (a send-side rate-limit retry):
+            # re-send the parts that were not confirmed yet, without downloading.
+            resend_only = bool(detail.get("need_resend")) and (
+                bool(item.file_path) or bool(stored_parts)
+            )
+            caption = item.caption or ""
+            if resend_only:
+                payload: List[Dict[str, Any]] = []
+                if stored_parts:
+                    for part in stored_parts:
+                        if not isinstance(part, dict) or part.get("ok") or not part.get("path"):
+                            continue
+                        payload.append(
+                            {
+                                "path": part.get("path"),
+                                "name": part.get("name"),
+                                "mime": part.get("mime"),
+                                "index": part.get("index"),
+                                "total": part.get("total"),
+                            }
+                        )
+                if not payload:
+                    payload = [
+                        {"path": item.file_path, "name": item.file_name, "mime": item.mime_type}
+                    ]
+                queued_parts = _queue_parts(item, destination, payload, caption)
+            else:
+                item.status = "downloading"
+                await db.commit()
+                entry = {
+                    "url": item.source_url,
+                    "id": item.source_id,
+                    "title": item.title,
+                    "duration": item.duration_seconds,
+                    "is_short": item.is_short,
+                }
+                result = await download_item(
+                    entry,
+                    quality=request.quality or "best",
+                    caption_lang=request.caption_lang or "fa",
+                    request_id=request.id,
+                    max_height=max_height,
+                )
+                if not result.get("ok"):
+                    detect_text = (
+                        result.get("raw_error")
+                        or result.get("message")
+                        or result.get("error")
+                        or ""
+                    )
+                    friendly = str(
+                        result.get("message") or result.get("error") or "دانلود ناموفق بود."
+                    )
+                    if _schedule_retry(item, detect_text or friendly):
+                        stats["retrying"] += 1
+                        await db.commit()
+                        await _notify(db, request, _retry_notice(item))
+                        continue
+                    item.status = "failed"
+                    item.error = friendly[:300]
+                    await db.commit()
+                    await _notify(
+                        db,
+                        request,
+                        f"⚠️ دانلود «{item.title or item.source_url}» ناموفق بود.\n{item.error}",
+                    )
+                    continue
+                item.file_path = result.get("path")
+                item.file_name = result.get("file_name")
+                item.mime_type = result.get("mime")
+                item.size_bytes = result.get("size")
+                item.title = str(result.get("title") or item.title or "")[:300]
+                if result.get("duration") is not None:
+                    item.duration_seconds = float(result["duration"])
+                if caption_style == "none":
+                    caption = ""
+                elif caption_style == "simple":
+                    caption = str(item.title or "").strip()
+                else:
+                    caption = await generate_caption(
+                        engine,
+                        title=item.title or "",
+                        subtitle_text=str(result.get("subtitle_text") or ""),
+                        language=request.caption_lang or "fa",
+                        kind="short" if item.is_short else "video",
+                    )
+                if tag and caption_style != "none":
+                    caption = compose_caption(caption, tag)
+                item.caption = caption or None
+                # A file above the Eitaa single-file upload cap is split into
+                # parts (forced); the user picked the part size in the form.
+                parts_payload: List[Dict[str, Any]] = [
+                    {
+                        "path": item.file_path,
+                        "name": item.file_name,
+                        "mime": item.mime_type,
+                        "index": 1,
+                        "total": 1,
+                    }
+                ]
+                if needs_split(item.size_bytes):
+                    split = await split_media(
+                        item.file_path or "",
+                        duration=item.duration_seconds,
+                        part_mode=part_mode,
+                        part_minutes=part_minutes,
+                        part_mb=part_mb,
+                    )
+                    if not split.get("ok"):
+                        item.status = "failed"
+                        item.error = str(split.get("message") or "تقسیم فایل ناموفق بود.")[:300]
+                        await db.commit()
+                        await _notify(
+                            db,
+                            request,
+                            f"⚠️ تقسیم فایل «{item.title or item.source_url}» ناموفق بود: {item.error}",
+                        )
+                        continue
+                    if split.get("split"):
+                        parts_payload = _parts_payload_from_split(list(split.get("parts") or []))
+                item.result_detail = {**_item_detail(item), "need_resend": False}
+                if header_enabled:
+                    _queue_header(item, destination)
+                queued_parts = _queue_parts(item, destination, parts_payload, caption)
+            all_queued = bool(queued_parts) and all(p.get("queued") for p in queued_parts)
+            if all_queued:
+                item.outbox_item_id = str(queued_parts[0].get("outbox_id") or "")
+                item.status = "queued"
+                item.error = None
+                new_detail = _item_detail(item)
+                new_detail.update(
+                    {"need_resend": False, "parts": queued_parts, "part_count": len(queued_parts)}
+                )
+                item.result_detail = new_detail
+                stats["queued"] += 1
+            else:
+                first_error = next(
+                    (p.get("error") for p in queued_parts if not p.get("queued")),
+                    "نوشتن صف ارسال پل ناموفق بود.",
+                )
+                if _schedule_retry(item, first_error, resend=True):
+                    item.outbox_item_id = None
+                    stats["retrying"] += 1
+                    await db.commit()
+                    await _notify(db, request, _retry_notice(item))
+                    continue
+                item.status = "failed"
+                item.error = str(first_error or "نوشتن صف ارسال پل ناموفق بود.")[:300]
+                stats["failed"] += 1
+            await db.commit()
+        await _finalize_request(db, request)
+        await db.commit()
+        stats["processed"] += 1
+        if request.status == "queued":
+            target_note = (
+                "به گروه/کانال مقصد" if destination else "به همین پیوی"
+            )
+            await _notify(
+                db,
+                request,
+                f"✅ دانلود تمام شد و فایل‌ها در صف ارسال {target_note} قرار گرفتند. "
+                "ارسال فقط وقتی «انجام‌شده» ثبت می‌شود که پل نتیجهٔ واقعی را برگرداند.",
+            )
+        elif request.status == "failed":
+            await _notify(db, request, "⚠️ هیچ‌یک از فایل‌ها دانلود/ارسال نشد.")
+    return stats
+
+
+def _item_header(item: PvDownloadItem) -> str:
+    duration = _fmt_duration(item.duration_seconds)
+    parts = [f"🎬 {item.title or item.source_url or 'پست'}"]
+    if duration:
+        parts.append(f"⏱ {duration}")
+    if item.source_url:
+        parts.append(str(item.source_url))
+    if item.caption:
+        parts.append(f"✍️ {item.caption}")
+    return "\n".join(parts)
+
+
+async def _notify(db: AsyncSession, request: PvDownloadRequest, text: str) -> None:
+    try:
+        bridge_service.enqueue_private_text(int(request.peer_id), str(text)[:4000])
+    except Exception as exc:  # pragma: no cover - queue guard
+        logger.debug("PV download notify failed: %s", exc)
+
+
+async def reconcile_download_items(
+    db: AsyncSession, *, user_id: Optional[str] = None, commit: bool = True
+) -> int:
+    """Apply real bridge outbox result files to queued download items."""
+
+    stmt = select(PvDownloadItem).where(
+        PvDownloadItem.status.in_(("queued", "uploading")),
+        PvDownloadItem.outbox_item_id.is_not(None),
+    )
+    if user_id:
+        stmt = stmt.where(PvDownloadItem.user_id == str(user_id))
+    items = (await db.execute(stmt)).scalars().all()
+    changed = 0
+    request_ids = set()
+    for item in items:
+        detail = _item_detail(item)
+        parts = detail.get("parts") if isinstance(detail.get("parts"), list) else None
+        if parts:
+            # A split item is sent only when EVERY part has a real ok result.
+            pending = False
+            failed_error: Optional[str] = None
+            for part in parts:
+                if not isinstance(part, dict) or part.get("ok"):
+                    continue
+                oid = str(part.get("outbox_id") or "")
+                if not oid:
+                    failed_error = failed_error or str(
+                        part.get("error") or "ارسال یک پارت از پل ناموفق بود."
+                    )
+                    continue
+                result = bridge_service.read_outbox_result(oid)
+                if not isinstance(result, dict):
+                    pending = True
+                    continue
+                if result.get("ok"):
+                    part["ok"] = True
+                    part["mid"] = result.get("mid")
+                else:
+                    failed_error = failed_error or str(
+                        result.get("error") or "ارسال یک پارت از پل ناموفق بود."
+                    )
+            item.result_detail = {**detail, "parts": parts}
+            if failed_error:
+                if _schedule_retry(item, failed_error, resend=True):
+                    item.outbox_item_id = None
+                else:
+                    item.status = "failed"
+                    item.error = failed_error[:300]
+                request_ids.add(item.request_id)
+                changed += 1
+                continue
+            if pending:
+                continue
+            item.status = "sent"
+            item.sent_at = _now()
+            item.error = None
+            item.result_detail = {**_item_detail(item), "need_resend": False}
+            request_ids.add(item.request_id)
+            changed += 1
+            continue
+        result = bridge_service.read_outbox_result(item.outbox_item_id or "")
+        if not isinstance(result, dict):
+            continue
+        item.result_detail = {
+            "mid": result.get("mid"),
+            "id": result.get("id"),
+            "message_id": result.get("message_id"),
+            "ok": bool(result.get("ok")),
+            "error": result.get("error"),
+            "finished_at": result.get("finished_at"),
+        }
+        if result.get("ok"):
+            item.status = "sent"
+            item.sent_at = _now()
+            item.error = None
+            item.result_detail = {**_item_detail(item), "need_resend": False}
+        else:
+            err = str(result.get("error") or "ارسال فایل از پل ناموفق بود.")
+            # A bridge send can be rate-limited too (FLOOD_WAIT).  Re-queue the
+            # same on-disk file after a wait instead of failing it outright.
+            if _schedule_retry(item, err, resend=True):
+                item.outbox_item_id = None
+            else:
+                item.status = "failed"
+                item.error = err[:300]
+        request_ids.add(item.request_id)
+        changed += 1
+    if changed:
+        for request_id in request_ids:
+            request = await db.get(PvDownloadRequest, request_id)
+            if request is not None:
+                await _finalize_request(db, request)
+        if commit:
+            await db.commit()
+    return changed
+
+
+# ---------------------------------------------------------------------------
+# Background worker loop
+# ---------------------------------------------------------------------------
+
+_WORKER_TASK: Optional[asyncio.Task] = None
+_WORKER_STOP = False
+
+
+async def _worker_loop() -> None:
+    global _WORKER_STOP
+    from app.bot.services.ai import OllamaEngine
+    from app.core.database import AsyncSessionLocal
+
+    engine = OllamaEngine()
+    try:
+        while not _WORKER_STOP:
+            try:
+                async with AsyncSessionLocal() as db:
+                    await process_download_queue(db, engine=engine)
+                    await reconcile_download_items(db, commit=True)
+                    try:
+                        from app.bot.services import private_chat as pv_service
+
+                        stats = await pv_service.process_due_canned_messages(db)
+                        # Persist the schedule advance even when no contact was
+                        # reachable, so a message is not re-fired every loop.
+                        if stats.get("messages"):
+                            await db.commit()
+                    except Exception as exc:  # pragma: no cover - background safety
+                        logger.warning("PV ready-message cycle failed: %s", exc)
+                        await db.rollback()
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:  # pragma: no cover - background safety
+                logger.warning("PV download worker cycle failed: %s", exc)
+            try:
+                await asyncio.sleep(5.0)
+            except asyncio.CancelledError:
+                break
+    finally:
+        try:
+            await engine.close()
+        except Exception:
+            pass
+
+
+def start_download_worker() -> Optional[asyncio.Task]:
+    global _WORKER_TASK, _WORKER_STOP
+    if not settings.PV_DOWNLOADER_ENABLED:
+        return None
+    if _WORKER_TASK is not None and not _WORKER_TASK.done():
+        return _WORKER_TASK
+    _WORKER_STOP = False
+    try:
+        loop = asyncio.get_running_loop()
+    except RuntimeError:  # pragma: no cover
+        return None
+    _WORKER_TASK = loop.create_task(_worker_loop(), name="herby-pv-downloader")
+    return _WORKER_TASK
+
+
+async def stop_download_worker() -> None:
+    global _WORKER_TASK, _WORKER_STOP
+    _WORKER_STOP = True
+    task = _WORKER_TASK
+    _WORKER_TASK = None
+    if task is not None and not task.done():
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass

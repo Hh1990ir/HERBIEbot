@@ -1,0 +1,11 @@
+
+  ╭──────────────────────────────────────────────╮
+  │   H.E.R.B.I.E  Landing + Admin (Express)      │
+  ╰──────────────────────────────────────────────╯
+   ▸ Landing  :  http://localhost:4321
+   ▸ Admin    :  http://localhost:4321/admin
+   ▸ Serving  :  dist (built)
+   ▸ Database :  ./data/landing.db
+   ▸ Seeded   :  2026-12-28T18:27:03.141Z
+   ▸ Admin user: admin  (password from .env)
+

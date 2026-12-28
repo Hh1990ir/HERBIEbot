@@ -28,6 +28,11 @@ class ModerationLog(Base, TimestampMixin):
     duration_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
     expires_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     log_metadata: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict)
+    status: Mapped[str] = mapped_column(String(24), default="success", nullable=False)
+    result: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    platform: Mapped[str] = mapped_column(String(30), default="eitaa", nullable=False)
+    username: Mapped[Optional[str]] = mapped_column(String(255), nullable=True)
 
     group = relationship("Group", back_populates="moderation_logs")
 

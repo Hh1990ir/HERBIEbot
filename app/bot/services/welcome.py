@@ -5,6 +5,8 @@ Supported tags (case-insensitive, in ``{TAG}``, ``[TAG]`` or ``%TAG%`` form):
 DIGI ANTI: TIME, DATE, YEAR, MONTH, DAY, USERID, CHATID, GAP_NAME, BOTUSER,
 USERNAME, FIRST_NAME, LAST_NAME, PERSON
 Herby extras: WEEKDAY, GROUP_NAME, GROUP_ID, USER_ID, MEMBER_COUNT, BOT_NAME
+Part 03 lowercase aliases: ``{name}``, ``{username}``, ``{user_id}``,
+``{group_name}``, ``{join_date}``, ``{leave_date}`` (case-insensitive).
 """
 
 from __future__ import annotations
@@ -36,6 +38,12 @@ DEFAULT_GOODBYE_TEMPLATE = (
 )
 
 WELCOME_TAGS: List[Dict[str, str]] = [
+    {"tag": "name", "desc": "نام کامل عضو (lowercase)"},
+    {"tag": "username", "desc": "یوزرنیم عضو (lowercase)"},
+    {"tag": "user_id", "desc": "شناسه کاربر (lowercase)"},
+    {"tag": "group_name", "desc": "نام گروه (lowercase)"},
+    {"tag": "join_date", "desc": "تاریخ شمسی ورود"},
+    {"tag": "leave_date", "desc": "تاریخ شمسی خروج"},
     {"tag": "FIRST_NAME", "desc": "نام کوچک"},
     {"tag": "LAST_NAME", "desc": "نام خانوادگی"},
     {"tag": "PERSON", "desc": "نام کامل"},
@@ -148,6 +156,8 @@ def build_welcome_context(
     user_id: Optional[str] = None,
     member_count: Optional[int] = None,
     now: Optional[datetime] = None,
+    join_date: Optional[Any] = None,
+    leave_date: Optional[Any] = None,
 ) -> Dict[str, str]:
     """Build the tag → value map used by :func:`render_welcome`."""
 
@@ -176,6 +186,7 @@ def build_welcome_context(
         "FIRST_NAME": first_name,
         "LAST_NAME": last_name,
         "PERSON": display_name,
+        "NAME": display_name,
         "USERNAME": f"@{clean_username}" if clean_username else first_name,
         "USERID": str(user_id).strip() if user_id not in (None, "") else "—",
         "USER_ID": str(user_id).strip() if user_id not in (None, "") else "—",
@@ -188,6 +199,36 @@ def build_welcome_context(
         "BOTUSER": f"@{bot_username}" if bot_username else "@herby_eitaa_bot",
     }
     context.update(_jalali_parts(moment))
+
+    def _date_text(value: Any) -> str:
+        if value in (None, ""):
+            return "—"
+        target: Optional[datetime] = None
+        if isinstance(value, datetime):
+            target = value
+        elif isinstance(value, str):
+            try:
+                target = datetime.fromisoformat(value.replace("Z", "+00:00"))
+            except ValueError:
+                return value
+        if target is None:
+            return str(value)
+        if target.tzinfo is None:
+            target = target.replace(tzinfo=timezone.utc)
+        target = target.astimezone(TEHRAN_TZ)
+        jy, jm, jd = gregorian_to_jalali(target.year, target.month, target.day)
+        return f"{fa_digits(jd)} {_JALALI_MONTHS[jm - 1]} {fa_digits(jy)}"
+
+    context["JOIN_DATE"] = _date_text(join_date if join_date is not None else moment)
+    context["LEAVE_DATE"] = _date_text(leave_date)
+    # Lowercase aliases are kept in the context for clarity; rendering is
+    # case-insensitive via ``_brace_replace``.
+    context["name"] = context["NAME"]
+    context["username"] = context["USERNAME"]
+    context["user_id"] = context["USER_ID"]
+    context["group_name"] = context["GROUP_NAME"]
+    context["join_date"] = context["JOIN_DATE"]
+    context["leave_date"] = context["LEAVE_DATE"]
     return context
 
 
@@ -238,6 +279,18 @@ def goodbye_template(config: Any) -> str:
     return template or DEFAULT_GOODBYE_TEMPLATE
 
 
+def welcome_send_mode(config: Any) -> str:
+    """Delivery mode for welcome messages: ``normal`` or ``reply``."""
+
+    welcome = getattr(config, "welcome", None) or {}
+    return "reply" if str(welcome.get("send_mode") or "").lower() == "reply" else "normal"
+
+
+def goodbye_send_mode(config: Any) -> str:
+    goodbye = getattr(config, "goodbye", None) or {}
+    return "reply" if str(goodbye.get("send_mode") or "").lower() == "reply" else "normal"
+
+
 def preview_welcome(
     group: Any = None,
     *,
@@ -247,6 +300,8 @@ def preview_welcome(
     user_id: Optional[str] = None,
     member_count: Optional[int] = None,
     now: Optional[datetime] = None,
+    join_date: Optional[Any] = None,
+    leave_date: Optional[Any] = None,
 ) -> WelcomePreview:
     tpl = (template or "").strip() or DEFAULT_WELCOME_TEMPLATE
     context = build_welcome_context(
@@ -256,5 +311,7 @@ def preview_welcome(
         user_id=user_id,
         member_count=member_count,
         now=now,
+        join_date=join_date,
+        leave_date=leave_date,
     )
     return WelcomePreview(template=tpl, context=context, text=render_welcome(tpl, context))

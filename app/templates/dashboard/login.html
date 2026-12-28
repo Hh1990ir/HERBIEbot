@@ -1,32 +1,93 @@
 {% extends "base.html" %}
+{% set hide_chrome = True %}
 
 {% block title %}ورود به داشبورد هربی{% endblock %}
 
+{% block body_attrs %} class="login-page" data-3d-mode="login"{% endblock %}
+
 {% block content %}
-<div class="card" style="max-width: 480px; margin: 60px auto;">
-  <h2>🔐 ورود به داشبورد هربی</h2>
-  <p class="muted">
-    برای ورود، مقدار <code>DASHBOARD_SECRET</code> را از فایل <code>.env</code> وارد کنید.
-  </p>
+<div class="login-stage">
+  <div class="login-hero">
+    <span class="brand-cube-wrap" aria-hidden="true">
+      <span class="brand-cube">
+        <span class="face f1">⬡</span>
+        <span class="face f2">✦</span>
+        <span class="face f3">⬡</span>
+        <span class="face f4">✦</span>
+      </span>
+    </span>
+    <div class="brand-name">H.E.R.B.I.E</div>
+    <div class="login-tagline">دستیار هوشمند مدیریت گروه‌های ایتا — برای ادامه وارد شوید</div>
+  </div>
 
-  {% if error %}
-  <div class="alert show err">{{ error }}</div>
-  {% endif %}
+  <div class="login-card">
+    <h2>🔐 ورود به داشبورد</h2>
+    <p class="login-sub">
+      با نام کاربری و رمز عبور حساب داشبورد خود وارد شوید. هر کاربر فقط به گروه‌هایی
+      که برایش تعیین شده دسترسی دارد.
+    </p>
 
-  <form method="post" action="/dashboard/login" style="margin-top: 16px;">
-    <div class="field">
-      <label for="secret">رمز داشبورد</label>
-      <input type="password" id="secret" name="secret" placeholder="رمز داشبورد" required autofocus>
-    </div>
-    <div style="margin-top: 14px;">
-      <button type="submit" class="btn">ورود</button>
-    </div>
-  </form>
+    {% if error %}
+    <div class="alert show err shake">{{ error }}</div>
+    {% endif %}
 
-  <p class="muted" style="margin-top: 18px;">
-    نکته: می‌توانید مستقیم با آدرس
-    <code>/dashboard?secret=رمز</code>
-    هم وارد شوید.
+    <form id="loginForm" method="post" action="/dashboard/login">
+      <div class="field">
+        <label for="username">نام کاربری</label>
+        <input id="username" name="username" autocomplete="username" dir="ltr" placeholder="مثلاً owner" required autofocus>
+      </div>
+      <div class="field" style="margin-top: 12px;">
+        <label for="password">رمز عبور</label>
+        <div class="pw-wrap">
+          <input type="password" id="password" name="password" autocomplete="current-password" required>
+          <button type="button" id="pwToggle" class="pw-toggle" aria-label="نمایش رمز">👁️</button>
+        </div>
+        <div id="capsWarn" class="capslock-warn">⚠️ CapsLock روشن است</div>
+      </div>
+      <div class="login-meta">
+        <label class="inline" for="remember">
+          <input type="checkbox" id="remember" name="remember" value="1">
+          مرا به خاطر بسپار (نشست ۳۰ روزه)
+        </label>
+      </div>
+      <button type="submit" class="btn btn-block">
+        <span class="spinner" aria-hidden="true"></span>
+        <span class="btn-icon">🚀</span>
+        ورود به داشبورد
+      </button>
+    </form>
+
+    {% if legacy_enabled %}
+    <details style="margin-top: 20px;">
+      <summary>ورود موقت با رمز مشترک قدیمی (<code>DASHBOARD_SECRET</code>)</summary>
+      <p class="muted">این روش فقط برای دورهٔ گذار فعال است و پس از ساخت کاربر مالک باید غیرفعال شود.</p>
+      <form method="post" action="/dashboard/login" style="margin-top: 8px;">
+        <div class="field">
+          <label for="secret">رمز مشترک داشبورد</label>
+          <input type="password" id="secret" name="secret">
+        </div>
+        <div style="margin-top: 10px;">
+          <button type="submit" class="btn btn-outline">ورود با رمز مشترک</button>
+        </div>
+      </form>
+    </details>
+    {% endif %}
+  </div>
+
+  <p class="login-footer">
+    ساخت مالک/کاربر: از بخش «کاربران و دسترسی‌ها» در داشبورد یا با دستور
+    <code>python scripts/dashboard_users.py create &lt;username&gt; &lt;password&gt; --role owner</code>
   </p>
 </div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  (function () {
+    var helpers = window.herbieHelpers || {};
+    if (helpers.bindPasswordToggle) helpers.bindPasswordToggle("password", "pwToggle");
+    if (helpers.bindCapsLock) helpers.bindCapsLock("password", "capsWarn");
+    if (helpers.bindLoadingSubmit) helpers.bindLoadingSubmit("loginForm");
+  })();
+</script>
 {% endblock %}

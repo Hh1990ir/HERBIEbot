@@ -21,12 +21,16 @@ asyncpg>=0.29
 # Redis (rate limiting, cache) - optional in dev
 redis==5.0.1
 
-# AI (OpenAI-compatible) - optional
-openai==1.40.0
-
 # Local Eitaa Web bridge (dashboard → group → «پل دریافت واقعی از ایتا وب»)
 # Drives the installed Chrome/Edge with Playwright; no `playwright install` needed.
 playwright>=1.50
+
+# PV media downloader (installed separately in the local venv). yt-dlp performs
+# the real downloads; yt-dlp-ejs + a JS runtime (node) give full YouTube support
+# and curl-cffi enables browser impersonation against bot-checks/403s.
+# yt-dlp>=2025.1.1
+# yt-dlp-ejs>=0.4.0
+# curl-cffi>=0.11.0
 
 # Utilities
 python-dateutil==2.9.0.post0

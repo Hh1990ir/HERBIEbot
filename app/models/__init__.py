@@ -25,6 +25,27 @@ from app.models.features import (
     MemberEvent,
     ScheduledAction,
 )
+from app.models.auth import (
+    DashboardSession,
+    DashboardUser,
+    DashboardUserGroup,
+    RateLimitWindow,
+)
+from app.models.rules import GroupRule, GroupRuleVersion
+from app.models.part10 import (
+    CleanupReport,
+    ContentItem,
+    ContentUsage,
+    ProcessedEvent,
+    SecurityViolation,
+    ServiceCache,
+)
+from app.models.private_chat import (
+    PrivateChatContact,
+    PrivateChatMessage,
+    PrivateChatSetting,
+    PvCannedMessage,
+)
 
 __all__ = [
     "Base",
@@ -51,4 +72,20 @@ __all__ = [
     "ErrorLog",
     "ActivityLog",
     "MemberEvent",
+    "GroupRule",
+    "GroupRuleVersion",
+    "DashboardUser",
+    "DashboardSession",
+    "DashboardUserGroup",
+    "RateLimitWindow",
+    "ProcessedEvent",
+    "SecurityViolation",
+    "CleanupReport",
+    "ContentItem",
+    "ContentUsage",
+    "ServiceCache",
+    "PrivateChatSetting",
+    "PrivateChatContact",
+    "PrivateChatMessage",
+    "PvCannedMessage",
 ]

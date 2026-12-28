@@ -4,299 +4,326 @@
 
 {% block content %}
 
+<div class="page-hero hero-panel">
+  <div class="hero-copy">
+    <h2>✨ مرکز فرمان هربی</h2>
+    <p class="muted">مدیریت هوشمند گروه‌های ایتا با پل وب محلی و دستیار هوش مصنوعی Gemma 4</p>
+  </div>
+  <div class="quick-actions">
+    {% if groups %}
+    <a class="btn btn-sm" href="/dashboard/groups/{{ groups[0].id }}">💬 چت با هربی</a>
+    {% else %}
+    <span class="badge info">💬 چت با هربی — پس از افزودن گروه فعال می‌شود</span>
+    {% endif %}
+    <span class="badge on">⚡ پلتفرم فعال: Eitaa</span>
+    <button type="button" class="btn btn-sm" data-bridge-restart onclick="restartBridge(this)">♻️ ایجاد دوباره پل و باز کردن ایتا وب</button>
+  </div>
+  <div class="hero-visual" aria-hidden="true">
+    <span class="hero-core"></span>
+    <span class="hero-ring r1"></span>
+    <span class="hero-ring r2"></span>
+    <span class="hero-ring r3"></span>
+  </div>
+</div>
+
+<!-- Stat Cards -->
 <div class="grid">
   <div class="stat">
+    <span class="stat-icon">👥</span>
     <div class="value">{{ groups|length }}</div>
-    <div class="label">👥 گروه‌های ثبت‌شده</div>
+    <div class="label">گروه‌های ثبت‌شده</div>
   </div>
   <div class="stat">
-    <div class="value" style="font-size:1.1rem;" id="ollamaModel">{{ ollama_model }}</div>
-    <div class="label">🤖 مدل Ollama — <span id="ollamaStatus" class="badge warn">در حال بررسی…</span></div>
+    <span class="stat-icon">🤖</span>
+    <div class="value" style="font-size:1.25rem;">{{ ollama_model }}</div>
+    <div class="label">مدل Ollama محلی — <span id="ollamaStatus" class="badge warn">در حال بررسی…</span></div>
   </div>
   <div class="stat">
-    <div class="value" style="font-size:1.1rem;">Eitaa</div>
-    <div class="label">📨 پیام‌رسان — ارسال و اقدام‌ها از طریق حساب ایتای شما (پل ایتا وب)</div>
+    <span class="stat-icon">🌉</span>
+    <div class="value" id="bridgeStatus" style="font-size:1.25rem;">—</div>
+    <div class="label">پل ایتا وب — <span id="bridgeBadge" class="badge warn">در حال بارگذاری…</span></div>
+  </div>
+  <div class="stat">
+    <span class="stat-icon">📨</span>
+    <div class="value">Eitaa</div>
+    <div class="label">پیام‌رسان — ارسال از طریق حساب ایتای شما</div>
   </div>
 </div>
 
-<div class="card" style="margin-top:16px;">
-  <h2>💬 چت با هربی (هوش مصنوعی + دستورها)</h2>
-  <p class="muted">
-    اینجا می‌توانید با هربی فارسی حرف بزنید یا دستور بدهید؛ مثلاً
-    «قفل گروه»، «باز»، «آمار»، «خوشامد علی» یا «سلام، خودت را معرفی کن».
-    اگر گروهی انتخاب کنید، دستورها روی همان گروه اعمال می‌شوند.
-    روی هر پیام هربی دکمهٔ «↩️ پاسخ» را بزنید تا چت‌بات با در نظر گرفتن همان پیام جواب بدهد.
-  </p>
+<!-- Tabs Navigation -->
+<div class="tabs" role="tablist" aria-label="بخش‌های داشبورد">
+  <div class="tab active" role="tab" onclick="showTab('overview', this)">📊 داشبورد</div>
+  <div class="tab" role="tab" onclick="showTab('commands', this)">📋 دستورات هربی</div>
+  <div class="tab" role="tab" onclick="showTab('system', this)">🖥️ سیستم و پلتفرم</div>
+</div>
 
-  <div class="row">
-    <div class="field" style="max-width: 420px;">
-      <label for="chatGroup">🎯 گروه هدف</label>
-      <select id="chatGroup">
-        <option value="">— چت آزاد (بدون گروه) —</option>
+<!-- Tab: Overview -->
+<div id="tab-overview" class="tab-panel active">
+  <!-- Shared Eitaa Web bridge (recreate + open Eitaa Web login window) -->
+  <div class="card bridge-card" id="mainBridgeCard">
+    <h2>🌉 پل ایتا وب — ایجاد دوباره و باز کردن ایتا وب</h2>
+    <p class="muted">
+      پل ایتا وب بین همهٔ گروه‌های هربی مشترک است. اگر پل خاموش است یا پنجرهٔ ورود ایتا وب باز نمی‌شود،
+      روی دکمهٔ زیر بزنید: پل فعلی (از جمله حالت پس‌زمینه) بسته می‌شود و پل تازه با پنجرهٔ مرورگر
+      ایتا وب ایجاد می‌شود. سپس در همان پنجره با شماره تلفن و کد تأیید وارد شوید تا گفتگوهای
+      حساب شما بارگذاری و اتصال گروه‌ها ممکن شود.
+    </p>
+    <div id="mainBridgeAlert" class="alert"></div>
+    <div class="bridge-head">
+      <div class="bridge-status-line">
+        <span id="mainBridgeBadge" class="badge warn">⏳ در حال خواندن وضعیت پل…</span>
+        <span id="mainBridgePid" class="muted" style="font-size:0.8rem;"></span>
+      </div>
+      <div class="actions" style="flex-wrap:wrap;">
+        <button type="button" class="btn" id="restartBridgeBtn" data-bridge-restart onclick="restartBridge(this)">♻️ ایجاد دوباره پل و باز کردن ایتا وب</button>
+        <button type="button" class="btn btn-outline" id="refreshBridgeBtn" onclick="refreshBridgeStatus(this)">🔄 بررسی وضعیت پل</button>
+      </div>
+    </div>
+    <div id="mainBridgeAccount" class="bridge-account">وضعیت حساب ایتا وب در حال بررسی است…</div>
+    <div id="mainBridgeMessage" class="bridge-message" style="margin-top:8px;"></div>
+  </div>
+
+  <!-- System Status -->
+  <div class="card">
+    <h2>🖥️ وضعیت سیستم و پلتفرم‌ها</h2>
+    <p class="muted">وضعیت واقعی سرویس، دیتابیس، زمان‌بند و پل ایتا. کلیدها هرگز نمایش داده نمی‌شوند. تلگرام غیرفعال است (stub 503).</p>
+    <div class="actions" style="margin-bottom:14px; flex-wrap: wrap;">
+      <button class="btn" onclick="loadSystemStatus(this)">🔄 بررسی وضعیت سیستم</button>
+      <button class="btn btn-outline" onclick="loadPlatformStatus(this)">📡 وضعیت پلتفرم‌ها</button>
+      <button class="btn btn-outline" onclick="testPlatform('eitaa', this)">🌉 تست پل ایتا</button>
+      <button class="btn btn-outline" onclick="clearLogs(this)">🧹 پاک‌سازی لاگ‌ها</button>
+    </div>
+    <div id="systemAlert" class="alert"></div>
+    <div id="systemSummary" class="grid"></div>
+    <div id="systemDetails" style="margin-top:14px;"></div>
+    <details style="margin-top:14px;">
+      <summary>🧾 لاگ‌های عملیات اخیر</summary>
+      <div class="row" style="margin-top:10px;">
+        <div class="field" style="max-width:180px;">
+          <label for="logFilterPlatform">پلتفرم</label>
+          <select id="logFilterPlatform">
+            <option value="">همه</option>
+            <option value="eitaa">Eitaa</option>
+            <option value="dashboard">Dashboard</option>
+          </select>
+        </div>
+        <div class="field" style="max-width:200px;">
+          <label for="logFilterFeature">ویژگی</label>
+          <input id="logFilterFeature" placeholder="مثلاً rules یا security">
+        </div>
+        <div class="field" style="max-width:160px;">
+          <label for="logFilterStatus">وضعیت</label>
+          <select id="logFilterStatus">
+            <option value="">همه</option>
+            <option value="success">موفق</option>
+            <option value="pending">در انتظار</option>
+            <option value="failed">ناموفق</option>
+            <option value="unsupported">پشتیبانی‌نشده</option>
+          </select>
+        </div>
+        <button class="btn btn-outline" onclick="loadLogs(this)">📜 نمایش لاگ‌ها</button>
+      </div>
+      <div id="logsList" class="table-wrap" style="margin-top:12px;"></div>
+    </details>
+  </div>
+
+  <!-- Groups -->
+  <div class="card">
+    <h2>👥 گروه‌های هربی</h2>
+    <p class="muted">برای تنظیم مجوزها، قوانین، فیلترها و مدیریت اعضا، روی «مدیریت گروه» کلیک کنید.</p>
+    <table id="groupsTable">
+      <thead>
+        <tr>
+          <th>نام گروه</th>
+          <th>شناسه / لینک</th>
+          <th>وضعیت اتصال</th>
+          <th>اعضا</th>
+          <th>عملیات</th>
+        </tr>
+      </thead>
+      <tbody>
         {% for g in groups %}
-        <option value="{{ g.id }}">{{ g.title }}</option>
+        <tr data-group-id="{{ g.id }}">
+          <td><strong>{{ g.title }}</strong></td>
+          <td style="direction:ltr; font-size:0.85rem; word-break:break-all;">{{ g.telegram_id }}</td>
+          <td data-conn-cell>
+            <span class="badge {{ 'on' if g.bot_is_admin else 'warn' }}">
+              {{ '✅ متصل' if g.bot_is_admin else '⏳ نیاز به تست' }}
+            </span>
+          </td>
+          <td>{{ g.member_count if g.member_count is not none else '–' }}</td>
+          <td>
+            <div class="actions">
+              <a class="btn btn-outline btn-sm" href="/dashboard/groups/{{ g.id }}">⚙️ مدیریت گروه</a>
+              <button class="btn btn-outline btn-sm" onclick="testGroup('{{ g.id }}', this)">📨 پیام تست</button>
+              <button class="btn btn-danger btn-sm" onclick="deleteGroup('{{ g.id }}', this)">🗑️ حذف</button>
+            </div>
+          </td>
+        </tr>
         {% endfor %}
-      </select>
-    </div>
-    <label class="inline" style="margin-bottom:10px;">
-      <input type="checkbox" id="sendToGroup">
-      📤 پاسخ هربی به گروه هم ارسال شود
-    </label>
+        {% if not groups %}
+        <tr>
+          <td colspan="5" class="muted">
+            هنوز گروهی ثبت نشده است. از بخش «افزودن گروه ایتا» شروع کنید. 🌱
+          </td>
+        </tr>
+        {% endif %}
+      </tbody>
+    </table>
+    <div id="groupsAlert" class="alert"></div>
   </div>
 
-  <div id="chatMessages" class="chat-box" style="margin-top:12px;"></div>
-
-  <div id="replyBar" class="reply-bar hidden">
-    <span>↩️ پاسخ به:</span>
-    <span id="replyBarText" class="reply-text"></span>
-    <button type="button" onclick="clearReplyTarget()">✖ لغو</button>
-  </div>
-
-  <div class="row" style="align-items: stretch;">
-    <div class="field" style="flex:1;">
-      <textarea id="chatInput" rows="2" placeholder="مثلاً: قفل گروه • آمار • خوشامد علی • جوک • یا هر سؤالی… (Enter برای ارسال، Shift+Enter خط جدید)"></textarea>
-    </div>
-    <div class="actions" style="align-items: flex-end;">
-      <button class="btn" id="chatSendBtn" onclick="sendChat()">🚀 ارسال</button>
-      <button class="btn btn-outline" onclick="clearChat()">🧹 پاک کردن</button>
-    </div>
-  </div>
-  <div id="chatError" class="alert"></div>
-</div>
-
-<details class="card">
-  <summary>➕ افزودن گروه ایتا به هربی</summary>
-  <p class="muted" style="margin-top:10px;">
-    شناسه گروه/کانال در ایتا می‌تواند <strong>لینک دعوت</strong> (مثل
-    <code>https://eitaa.com/joinchat/…</code>)، <strong>یوزرنیم بدون @</strong> یا <strong>آیدی عددی</strong> باشد.
-    هربی از طریق حساب ایتای شما در «پل ایتا وب» کار می‌کند؛ پس از افزودن گروه، در صفحهٔ گروه
-    گفتگوی همان گروه را در کارت «پل دریافت واقعی از ایتا وب» به هربی متصل کنید. حساب شما باید در گروه/کانال مدیر باشد.
-  </p>
-  <form id="addGroupForm" style="margin-top:10px;">
-    <div class="row">
-      <div class="field" style="flex:2;">
-        <label for="groupChatId">لینک دعوت یا شناسه گروه *</label>
-        <input id="groupChatId" placeholder="https://eitaa.com/joinchat/… یا @group" required>
+  <!-- Add Group -->
+  <details class="card" id="addGroupCard" open>
+    <summary>➕ افزودن و اتصال گروه ایتا به هربی</summary>
+    <p class="muted" style="margin-top:10px;">
+      هر گروه یا کانال ایتا را می‌توانید به هربی اضافه کنید و دقیقاً همان پنل مدیریتی کامل
+      (قوانین، ۷ مجوز ایتا، امنیت، پاک‌سازی کلمات زشت، هوش مصنوعی و چت) را داشته باشید.
+      هربی از طریق حساب ایتای شما در «پل ایتا وب» کار می‌کند و حساب شما باید در گروه/کانال مدیر باشد.
+    </p>
+    <p class="muted" style="margin-top:6px;">
+      سریع‌ترین راه: اگر پل ایتا وب روشن و وارد حساب شماست، روی «🔄 دریافت گفتگوها از ایتا وب» بزنید و
+      گروه را از لیست انتخاب کنید تا نام و شناسه خودکار پر شود. در غیر این صورت می‌توانید
+      <strong>لینک دعوت</strong> (مثل <code>https://eitaa.com/joinchat/…</code>)،
+      <strong>یوزرنیم بدون @</strong> یا <strong>آیدی عددی</strong> را دستی وارد کنید. پس از ثبت،
+      در صفحهٔ گروه گفتگوی همان گروه را به هربی متصل کنید.
+    </p>
+    <form id="addGroupForm" style="margin-top:10px;">
+      <div class="row" style="margin-bottom:10px; align-items:flex-end;">
+        <div class="field" style="flex:2.5; min-width:240px;">
+          <label for="groupDialogPicker">انتخاب از گفتگوهای حساب واردشدهٔ ایتا وب (اختیاری)</label>
+          <select id="groupDialogPicker">
+            <option value="">— ابتدا روی «دریافت گفتگوها» بزنید —</option>
+          </select>
+        </div>
+        <button type="button" class="btn btn-outline" id="loadGroupDialogsBtn" onclick="loadGroupDialogs(this)">🔄 دریافت گفتگوها از ایتا وب</button>
       </div>
-      <div class="field" style="flex:1.5;">
-        <label for="groupTitle">نام گروه *</label>
-        <input id="groupTitle" placeholder="مثلاً مارول گپ" required>
+      <div id="groupDialogHint" class="muted" style="font-size:0.82rem; margin-bottom:10px;"></div>
+      <div class="row">
+        <div class="field" style="flex:2;">
+          <label for="groupChatId">لینک دعوت یا شناسه گروه *</label>
+          <input id="groupChatId" placeholder="https://eitaa.com/joinchat/… یا @group" required>
+        </div>
+        <div class="field" style="flex:1.5;">
+          <label for="groupTitle">نام گروه *</label>
+          <input id="groupTitle" placeholder="مثلاً نام گروه جدید" required>
+        </div>
+        <div class="field" style="flex:1;">
+          <label for="groupMembers">تعداد اعضا (اختیاری)</label>
+          <input id="groupMembers" type="number" min="0" placeholder="مثلاً 120">
+        </div>
+        <button type="submit" class="btn" id="addGroupSubmit">➕ ثبت گروه و رفتن به پنل مدیریت</button>
       </div>
+    </form>
+    <div id="addGroupAlert" class="alert"></div>
+  </details>
+
+  <!-- Broadcast -->
+  <div class="card">
+    <h2>📢 پیام همگانی به همه گروه‌ها</h2>
+    <p class="muted">این پیام از طریق حساب ایتای شما به همه گروه‌های فعال متصل به پل ایتا وب فرستاده می‌شود.</p>
+    <div class="row" style="align-items: stretch;">
       <div class="field" style="flex:1;">
-        <label for="groupMembers">تعداد اعضا (اختیاری)</label>
-        <input id="groupMembers" type="number" min="0" placeholder="مثلاً 120">
+        <textarea id="broadcastText" rows="2" placeholder="متن پیام همگانی…"></textarea>
       </div>
-      <button type="submit" class="btn">➕ افزودن گروه</button>
+      <button class="btn" onclick="sendBroadcast()">📣 ارسال به همه گروه‌ها</button>
     </div>
-  </form>
-  <div id="addGroupAlert" class="alert"></div>
-</details>
-
-<div class="card">
-  <h2>👥 گروه‌های هربی</h2>
-  <p class="muted">برای تنظیم ۳۶ قفل، فیلتر کلمات، قوانین و پیام خوشامد، روی «مدیریت گروه» کلیک کنید.</p>
-  <table id="groupsTable">
-    <thead>
-      <tr>
-        <th>نام گروه</th>
-        <th>شناسه / لینک</th>
-        <th>وضعیت</th>
-        <th>اعضا</th>
-        <th>عملیات</th>
-      </tr>
-    </thead>
-    <tbody>
-      {% for g in groups %}
-      <tr>
-        <td><strong>{{ g.title }}</strong></td>
-        <td style="direction:ltr; text-align:right; font-size:.85rem; word-break:break-all;">{{ g.telegram_id }}</td>
-        <td>
-          <span class="badge {{ 'on' if g.bot_is_admin else 'warn' }}">
-            {{ '✅ ثبت‌شده' if g.bot_is_admin else '⏳ نیاز به تست اتصال' }}
-          </span>
-        </td>
-        <td>{{ g.member_count if g.member_count is not none else '–' }}</td>
-        <td>
-          <div class="actions">
-            <a class="btn btn-outline btn-sm" href="/dashboard/groups/{{ g.id }}">⚙️ مدیریت گروه</a>
-            <button class="btn btn-outline btn-sm" onclick="testGroup('{{ g.id }}', this)">📨 ارسال پیام تست</button>
-            <button class="btn btn-danger btn-sm" onclick="deleteGroup('{{ g.id }}', this)">🗑️ حذف</button>
-          </div>
-        </td>
-      </tr>
-      {% endfor %}
-      {% if not groups %}
-      <tr>
-        <td colspan="5" class="muted">
-          هنوز گروهی ثبت نشده است. از بخش «افزودن گروه ایتا» شروع کنید. 🌱
-        </td>
-      </tr>
-      {% endif %}
-    </tbody>
-  </table>
-  <div id="groupsAlert" class="alert"></div>
-</div>
-
-<div class="card">
-  <h2>📢 پیام همگانی به همه گروه‌ها</h2>
-  <p class="muted">
-    این پیام از طریق حساب ایتای شما به همه گروه‌های فعالِ متصل به پل ایتا وب فرستاده می‌شود. پیام‌های
-    «روشن شدن» و «خاموش شدن» هربی هم به‌صورت خودکار در صف ارسال قرار می‌گیرند.
-  </p>
-  <div class="row">
-    <div class="field">
-      <textarea id="broadcastText" rows="2" placeholder="متن پیام همگانی…"></textarea>
-    </div>
-    <button class="btn" onclick="sendBroadcast()">📣 ارسال به همه گروه‌ها</button>
+    <div id="broadcastAlert" class="alert"></div>
   </div>
-  <div id="broadcastAlert" class="alert"></div>
+
+  <!-- Quick Commands Preview -->
+  <div class="card">
+    <h2>⚡ دستورات سریع هربی</h2>
+    <p class="muted">دستورهای پر استفاده برای مدیریت گروه. لیست کامل در تب «دستورات هربی» در دسترس است.</p>
+    <div class="cmd-grid">
+      {% for section in command_sections[:3] %}
+      <div class="cmd-card">
+        <div class="cmd-section-title">{{ section.title }}</div>
+        <div class="cmd-list-compact">
+          {% for cmd in section.commands[:4] %}
+          <div style="display:flex; justify-content:space-between; align-items:center; padding:6px 10px; border-bottom:1px solid #f1f5f9; font-size:0.88rem;">
+            <span style="font-weight:700; color:#1e40af;">{{ cmd.name }}</span>
+          </div>
+          {% endfor %}
+          {% if section.commands|length > 4 %}
+          <div style="padding:6px 10px; font-size:0.8rem; color:#64748b; font-style:italic;">و {{ section.commands|length - 4 }} دستور دیگر…</div>
+          {% endif %}
+        </div>
+      </div>
+      {% endfor %}
+    </div>
+    <div class="actions" style="margin-top:12px;">
+      <button class="btn btn-outline" onclick="showTab('commands', this)">📋 مشاهده کامل ۷۹ دستور</button>
+    </div>
+  </div>
+
 </div>
 
-<div class="card">
-  <h2>📋 راهنمای کامل دستورها (الهام‌گرفته از DIGI ANTI)</h2>
-  <div class="help-section" style="columns: 2; column-gap: 28px;">
-    {% for section in help_sections %}
-    <div style="break-inside: avoid; margin-bottom: 12px;">
-      <h4>{{ section.title }}</h4>
-      <ul class="muted">
+<!-- Tab: Commands (Complete List) -->
+<div id="tab-commands" class="tab-panel hidden">
+  <div class="card">
+    <h2>📋 مرجع کامل دستورات هربی</h2>
+    <p class="muted">همه دستورات هربی دسته‌بندی شده و مرتب شده‌اند. هر دستور شامل توضیحات نحوه کار است.</p>
+
+    {% for section in command_sections %}
+    <div class="cmd-section">
+      <div class="cmd-section-header">
+        <span class="cmd-section-title">{{ section.title }}</span>
+        <span class="cmd-section-badge">{{ section.count }} دستور</span>
+      </div>
+      <p class="muted" style="margin-bottom:10px; font-size:0.85rem;">{{ section.description }}</p>
+      <div class="cmd-list">
         {% for cmd in section.commands %}
-        <li>{{ cmd }}</li>
+        <div class="cmd-item">
+          <div class="cmd-name">
+            {{ cmd.name }}
+            {% if cmd.tag %}<span class="cmd-tag">{{ cmd.tag }}</span>{% endif %}
+          </div>
+          <div class="cmd-desc">{{ cmd.description }}</div>
+          <div class="cmd-usage">💡 نحوه استفاده: {{ cmd.usage }}</div>
+        </div>
         {% endfor %}
-      </ul>
+      </div>
     </div>
     {% endfor %}
+
+    <p class="muted" style="margin-top:20px;">
+      ⚡ هربی با حساب عادی و واردشدهٔ ایتای شما در «پل ایتا وب» کار می‌کند: پاسخ‌ها را به‌صورت ریپلای واقعی
+      روی همان پیام می‌فرستد و دستورهای مدیریتی مثل قفل، بن، سکوت، اخراج، حذف و پین را از همان حساب در گروه اجرا می‌کند.
+      «API ایتایار» کاملاً کنار گذاشته شده است.
+    </p>
   </div>
-  <p class="muted" style="margin-top:8px;">
-    ⚙️ هربی با حساب عادی و واردشدهٔ ایتای شما در «پل ایتا وب» کار می‌کند: پاسخ‌ها را به‌صورت
-    <strong>ریپلای واقعی</strong> روی همان پیام می‌فرستد و دستورهای مدیریتی مثل قفل، بن، سکوت، اخراج،
-    حذف و پین را از همان حساب در گروه اجرا می‌کند. «API ایتایار» کاملاً کنار گذاشته شده است. ✨
-  </p>
+</div>
+
+<!-- Tab: System & Platforms -->
+<div id="tab-system" class="tab-panel hidden">
+  <div class="card">
+    <h2>🖥️ وضعیت پلتفرم‌ها و ارائه‌دهندگان</h2>
+    <p class="muted">کلیدهای API هرگز نمایش داده نمی‌شوند. فقط وضعیت پیکربندی از محیط نمایش داده می‌شود.</p>
+    <div class="actions" style="margin-bottom:14px;">
+      <button class="btn btn-outline" onclick="loadPlatformStatus(this)">🔄 بروزرسانی وضعیت</button>
+    </div>
+    <div id="systemDetails" style="margin-top:14px;"></div>
+  </div>
 </div>
 
 {% endblock %}
 
 {% block scripts %}
 <script>
-  let chatHistory = [];
-  let replyTarget = null;
-  const chatBox = document.getElementById("chatMessages");
-  const chatInput = document.getElementById("chatInput");
-  const replyBar = document.getElementById("replyBar");
-  const replyBarText = document.getElementById("replyBarText");
+  /* Tab switching */
+  function showTab(tabId, btn) {
+    document.querySelectorAll('.tab-panel').forEach(p => p.classList.add('hidden'));
+    document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+    document.getElementById('tab-' + tabId).classList.remove('hidden');
+    btn.classList.add('active');
 
-  function setReplyTarget(text) {
-    replyTarget = String(text || "").slice(0, 2000);
-    replyBarText.textContent = replyTarget.replace(/\s+/g, " ").slice(0, 120);
-    replyBar.classList.remove("hidden");
-    chatInput.focus();
-  }
-
-  function clearReplyTarget() {
-    replyTarget = null;
-    replyBar.classList.add("hidden");
-    replyBarText.textContent = "";
-  }
-
-  function appendMessage(role, text, meta, replyTo, allowReply = true) {
-    const div = document.createElement("div");
-    div.className = "msg " + role;
-    if (replyTo) {
-      const quote = document.createElement("div");
-      quote.className = "quoted";
-      quote.textContent = "↩️ " + replyTo.replace(/\s+/g, " ").slice(0, 160);
-      div.appendChild(quote);
-    }
-    const body = document.createElement("div");
-    body.className = "bubble-content";
-    if (role === "bot") {
-      body.innerHTML = renderRich(text);
-    } else {
-      body.textContent = text;
-    }
-    div.appendChild(body);
-    if (meta) {
-      const span = document.createElement("span");
-      span.className = "meta";
-      span.textContent = meta;
-      div.appendChild(span);
-    }
-    if (role === "bot" && allowReply) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.className = "msg-reply-btn";
-      btn.textContent = "↩️ پاسخ به این پیام";
-      btn.addEventListener("click", () => setReplyTarget(text));
-      div.appendChild(btn);
-    }
-    chatBox.appendChild(div);
-    chatBox.scrollTop = chatBox.scrollHeight;
-  }
-
-  function clearChat() {
-    chatBox.innerHTML = "";
-    chatHistory.length = 0;
-    clearReplyTarget();
-    appendMessage("bot", "🧹 **چت پاک شد.** دوباره سلام کن! 🌿", null, null, false);
-  }
-
-  async function sendChat() {
-    const input = chatInput;
-    const message = input.value.trim();
-    if (!message) return;
-    const groupId = document.getElementById("chatGroup").value || null;
-    const sendToGroup = document.getElementById("sendToGroup").checked && !!groupId;
-    const btn = document.getElementById("chatSendBtn");
-    const replyTo = replyTarget;
-
-    appendMessage("user", message, null, replyTo);
-    input.value = "";
-    btn.disabled = true;
-    document.getElementById("chatError").className = "alert";
-
-    try {
-      const res = await apiFetch("/api/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          message: message,
-          group_id: groupId,
-          history: chatHistory.slice(-12),
-          send_to_group: sendToGroup,
-          reply_to: replyTo || null
-        })
-      });
-      const data = await readJson(res);
-      const metaParts = [];
-      if (data.intent && data.intent !== "chat") metaParts.push("⚙️ دستور: " + data.intent);
-      if (data.applied) metaParts.push("✅ اعمال/ثبت شد");
-      if (data.detail && data.detail.reply_to_used) metaParts.push("↩️ با در نظر گرفتن پیام قبلی");
-      if (data.detail && data.detail.queued_to_group) metaParts.push("📤 در صف ارسال پل ایتا وب قرار گرفت");
-      else if (data.sent_to_group) metaParts.push("📤 به گروه ارسال شد");
-      else if (data.detail && data.detail.send_error) metaParts.push("⚠️ " + data.detail.send_error);
-      else if (data.detail && data.detail.send_result && data.detail.send_result.ok === false) {
-        metaParts.push("⚠️ ارسال به گروه ناموفق: " + (data.detail.send_result.description || "خطای نامشخص"));
-      }
-      if (data.detail && data.detail.queued_actions && data.detail.queued_actions.length) {
-        metaParts.push("⚙️ " + data.detail.queued_actions.length + " اقدام برای اجرا در ایتا به پل سپرده شد");
-      }
-      appendMessage("bot", data.reply, metaParts.join(" • "));
-      chatHistory.push({ role: "user", content: message });
-      chatHistory.push({ role: "assistant", content: data.reply });
-      clearReplyTarget();
-    } catch (err) {
-      appendMessage("bot", "❌ **خطا:** " + err.message, null, null, false);
-    } finally {
-      btn.disabled = false;
-      input.focus();
+    if (tabId === 'system') {
+      loadPlatformStatus(null);
     }
   }
 
-  chatInput.addEventListener("keydown", function (e) {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      sendChat();
-    }
-  });
+  /* Heartbeat already initialized in base.html every 10 seconds */
 
   async function loadOllamaStatus() {
     const badge = document.getElementById("ollamaStatus");
@@ -304,132 +331,550 @@
       const res = await apiFetch("/api/ollama/status");
       const data = await readJson(res);
       if (!data.enabled) {
-        badge.className = "badge off";
-        badge.textContent = "⛔️ غیرفعال";
+        badge.className = "badge off"; badge.textContent = "⛔️ غیرفعال";
       } else if (data.available) {
-        badge.className = "badge on";
-        badge.textContent = "✅ متصل و آماده";
+        badge.className = "badge on"; badge.textContent = "✅ متصل و آماده";
       } else if (data.reachable) {
-        badge.className = "badge warn";
-        badge.textContent = "⚠️ مدل نصب نیست";
+        badge.className = "badge warn"; badge.textContent = "⚠️ مدل نصب نیست";
       } else {
-        badge.className = "badge off";
-        badge.textContent = "⚠️ Ollama در دسترس نیست";
+        badge.className = "badge off"; badge.textContent = "⚠️ Ollama در دسترس نیست";
       }
     } catch (e) {
-      badge.className = "badge off";
-      badge.textContent = "خطا";
+      badge.className = "badge off"; badge.textContent = "خطا";
     }
   }
 
-  document.getElementById("addGroupForm").addEventListener("submit", async function (e) {
-    e.preventDefault();
-    const chatId = document.getElementById("groupChatId").value.trim();
-    const title = document.getElementById("groupTitle").value.trim();
-    const membersRaw = document.getElementById("groupMembers").value.trim();
-    const alertEl = document.getElementById("addGroupAlert");
-    try {
-      const res = await apiFetch("/api/groups", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          chat_id: chatId,
-          title: title,
-          member_count: membersRaw ? parseInt(membersRaw, 10) : null,
-          bot_is_admin: true
-        })
-      });
-      await readJson(res);
-      alertEl.className = "alert show ok";
-      alertEl.textContent = "✅ گروه اضافه شد. حالا پیام تست بفرستید.";
-      setTimeout(() => location.reload(), 700);
-    } catch (err) {
-      alertEl.className = "alert show err";
-      alertEl.textContent = "❌ " + err.message;
-    }
-  });
+  function updateGroupConnectionCells(bridge) {
+    const groupsObj = (bridge && bridge.groups) || [];
+    const list = Array.isArray(groupsObj) ? groupsObj : Object.values(groupsObj);
+    const byId = {};
+    list.forEach(g => { if (g && g.group_id) byId[String(g.group_id)] = g; });
+    document.querySelectorAll("tr[data-group-id]").forEach(row => {
+      const cell = row.querySelector("[data-conn-cell]");
+      if (!cell) return;
+      const g = byId[row.getAttribute("data-group-id")];
+      if (!g) return;
+      if (g.binding) {
+        const title = g.binding.title || g.bound_title || g.binding.peer_id;
+        const connectedLive = !!(g.binding && g.running);
+        cell.innerHTML =
+          '<span class="badge ' + (connectedLive ? "on" : "warn") + '">' +
+            (connectedLive ? "🌉 متصل به پل" : "🌉 متصل به گفتگو (پل خاموش)") +
+          '</span>' +
+          '<div class="muted" style="font-size:0.78rem; margin-top:5px;">' +
+            escapeHtml(title) + ' • <code dir="ltr">' + escapeHtml(String(g.binding.peer_id)) + '</code>' +
+          '</div>';
+      } else {
+        cell.innerHTML =
+          '<span class="badge ' + (g.bot_is_admin ? "info" : "warn") + '">' +
+            (g.bot_is_admin ? "⏳ بدون اتصال به گفتگوی پل" : "⏳ نیاز به اتصال پل") +
+          '</span>' +
+          '<div class="muted" style="font-size:0.78rem; margin-top:5px;">در صفحهٔ گروه، گفتگوی ایتا وب را متصل کنید.</div>';
+      }
+    });
+  }
 
-  async function testGroup(id, btn) {
-    const alertEl = document.getElementById("groupsAlert");
-    alertEl.className = "alert show info";
-    alertEl.textContent = "⏳ در حال ارسال پیام تست…";
+  function renderMainBridge(bridge) {
+    bridge = bridge || {};
+    const badge = document.getElementById("mainBridgeBadge");
+    const pidEl = document.getElementById("mainBridgePid");
+    const accountEl = document.getElementById("mainBridgeAccount");
+    const messageEl = document.getElementById("mainBridgeMessage");
+    const running = !!bridge.running;
+    const loggedIn = !!bridge.logged_in;
+    if (badge) {
+      if (running && loggedIn) {
+        badge.className = "badge on";
+        badge.textContent = "🟢 پل فعال — " + (bridge.status_label || "در حال اجرا");
+      } else if (running) {
+        badge.className = "badge warn";
+        badge.textContent = "⏳ پل روشن است — " + (bridge.status_label || "در انتظار ورود حساب ایتا");
+      } else {
+        badge.className = "badge off";
+        badge.textContent = "⏹ پل خاموش" + (bridge.status_label ? " — " + bridge.status_label : "");
+      }
+    }
+    if (pidEl) {
+      pidEl.textContent = running && bridge.pid
+        ? ("PID " + bridge.pid + (bridge.mode ? " • حالت " + bridge.mode : ""))
+        : "";
+    }
+    if (accountEl) {
+      const self = bridge.self || {};
+      if (self && self.id) {
+        const name = self.name || self.title || self.username || "حساب ایتا";
+        const uname = self.username ? " (@" + String(self.username).replace(/^@/, "") + ")" : "";
+        accountEl.innerHTML = "👤 حساب واردشده به ایتا وب: <b>" + escapeHtml(name) + "</b>" +
+          escapeHtml(uname) + " — شناسه <code>" + escapeHtml(self.id) + "</code>";
+      } else if (running) {
+        accountEl.textContent = "⏳ هنوز وارد حساب ایتا وب نشده‌اید. اگر پنجرهٔ ورود باز است، وارد شوید و چند لحظه صبر کنید.";
+      } else {
+        accountEl.textContent = "برای ورود یا ایجاد دوبارهٔ پل، روی «♻️ ایجاد دوباره پل و باز کردن ایتا وب» بزنید.";
+      }
+    }
+    if (messageEl) messageEl.textContent = bridge.message || "";
+  }
+
+  async function loadBridgeStatus() {
+    const el = document.getElementById("bridgeStatus");
+    const hb = document.getElementById("bridgeBadge");
+    try {
+      const res = await apiFetch("/api/system/status");
+      const data = await readJson(res);
+      const bridge = data.bridge || {};
+      const list = Array.isArray(bridge.groups) ? bridge.groups : Object.values(bridge.groups || {});
+      const boundCount = list.filter(g => g && g.binding).length;
+      if (el) {
+        if (bridge.running) {
+          el.textContent = bridge.logged_in ? "فعال" : "در حال ورود";
+        } else {
+          el.textContent = "خاموش";
+        }
+      }
+      if (hb) {
+        if (bridge.running && bridge.logged_in) {
+          hb.className = "badge on";
+          hb.textContent = "🟢 پل فعال — " + boundCount + " گروه متصل";
+        } else if (bridge.running) {
+          hb.className = "badge warn";
+          hb.textContent = "⏳ پل روشن است — در انتظار ورود حساب ایتا";
+        } else {
+          hb.className = "badge off";
+          hb.textContent = "⏹ پل خاموش — " + boundCount + " گروه متصل";
+        }
+      }
+      renderMainBridge(bridge);
+      updateGroupConnectionCells(bridge);
+      return bridge;
+    } catch (e) {
+      if (el) el.textContent = "خطا";
+      if (hb) { hb.className = "badge off"; hb.textContent = "⛔️ وضعیت پل دریافت نشد"; }
+      const badge = document.getElementById("mainBridgeBadge");
+      if (badge) { badge.className = "badge off"; badge.textContent = "⛔️ وضعیت پل دریافت نشد"; }
+      return null;
+    }
+  }
+
+  async function refreshBridgeStatus(btn) {
     if (btn) btn.disabled = true;
     try {
-      const res = await apiFetch(`/api/groups/${id}/test`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({})
-      });
-      const data = await readJson(res);
-      if (data.ok) {
-        alertEl.className = "alert show ok";
-        alertEl.textContent = "✅ پیام تست (بولد) با موفقیت به گروه ارسال شد.";
+      const bridge = await loadBridgeStatus();
+      if (bridge) {
+        showAlert("mainBridgeAlert", "✅ وضعیت پل به‌روزرسانی شد.", "ok");
       } else {
-        alertEl.className = "alert show err";
-        alertEl.textContent = "❌ ارسال ناموفق: " + (data.description || "خطای نامشخص") + (data.hint ? "\n💡 " + data.hint : "");
+        showAlert("mainBridgeAlert", "❌ دریافت وضعیت پل ناموفق بود؛ سرور محلی را بررسی کنید.", "err");
       }
-    } catch (err) {
-      alertEl.className = "alert show err";
-      alertEl.textContent = "❌ " + err.message;
     } finally {
       if (btn) btn.disabled = false;
     }
   }
 
+  async function restartBridge(btn) {
+    const buttons = document.querySelectorAll("[data-bridge-restart]");
+    buttons.forEach(b => { b.disabled = true; });
+    const card = document.getElementById("mainBridgeCard");
+    if (card && card.scrollIntoView) {
+      try { card.scrollIntoView({ behavior: "smooth", block: "start" }); } catch (e) {}
+    }
+    showAlert("mainBridgeAlert", "⏳ در حال بستن پل فعلی و ایجاد دوبارهٔ پل با پنجرهٔ ورود ایتا وب…", "info");
+    try {
+      const res = await apiFetch("/api/bridge/restart", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ login: true, headed: true }),
+        timeoutMs: 40000,
+      });
+      const data = await readJson(res);
+      renderMainBridge(data);
+      const info = data.restart || {};
+      if (info.started) {
+        showAlert("mainBridgeAlert",
+          "✅ پل دوباره ایجاد شد" + (info.pid ? " (PID " + info.pid + ")" : "") +
+          ". پنجرهٔ ورود ایتا وب در حال باز شدن است؛ در همان پنجره وارد حساب ایتای خود شوید.",
+          "ok");
+      } else if (info.already_running) {
+        showAlert("mainBridgeAlert",
+          "⚠️ پل قبلی هنوز در حال اجراست و متوقف نشد (PID " + fmtStatus(info.pid) + "). چند لحظه صبر کنید و دوباره تلاش کنید.",
+          "warn");
+      } else {
+        showAlert("mainBridgeAlert", "⚠️ پل دوباره ایجاد نشد: " + (data.message || "علت نامشخص"), "warn");
+      }
+      await loadBridgeStatus();
+      [2000, 5000, 10000].forEach(function (ms) {
+        setTimeout(function () { if (!document.hidden) loadBridgeStatus(); }, ms);
+      });
+    } catch (err) {
+      showAlert("mainBridgeAlert", "❌ " + err.message, "err");
+    } finally {
+      buttons.forEach(b => { b.disabled = false; });
+    }
+  }
+
+  /* ------------------------------------------------------------------ */
+  /* Add group + connect it to a real Eitaa Web dialog                  */
+  /* ------------------------------------------------------------------ */
+  let groupDialogOptions = [];
+
+  /* Local fallbacks keep the add-group form working even if the cached
+     /static/js/herbie.js bundle is stale or failed to load (the original
+     cause of "click submit and nothing happens"); the server-side calls
+     still surface every real error in #addGroupAlert. */
+  function addGroupAlert(message, kind) {
+    const el = document.getElementById("addGroupAlert");
+    if (typeof window.showAlert === "function") {
+      window.showAlert("addGroupAlert", message, kind);
+      return;
+    }
+    if (!el) return;
+    el.className = "alert show " + (kind || "ok");
+    el.textContent = message;
+  }
+
+  async function addGroupFetch(url, options) {
+    if (typeof window.apiFetch === "function") return window.apiFetch(url, options);
+    const opts = Object.assign({ credentials: "same-origin" }, options || {});
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 25000;
+    delete opts.timeoutMs;
+    const method = String(opts.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      const match = document.cookie.match(/(?:^|; )herby_csrf=([^;]+)/);
+      if (match) {
+        opts.headers = Object.assign({}, opts.headers || {}, {
+          "X-CSRF-Token": decodeURIComponent(match[1]),
+        });
+      }
+    }
+    let timer = null;
+    if (typeof AbortController !== "undefined" && !opts.signal) {
+      const controller = new AbortController();
+      opts.signal = controller.signal;
+      timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+    }
+    let res;
+    try {
+      res = await fetch(url, opts);
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw new Error("زمان انتظار برای پاسخ سرور تمام شد؛ دوباره تلاش کنید.");
+      }
+      throw new Error("ارتباط با سرور برقرار نشد؛ اتصال سرور محلی را بررسی کنید.");
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (res.status === 401) {
+      window.location.href = "/dashboard";
+      throw new Error("نشست شما منقضی شده است؛ دوباره وارد شوید.");
+    }
+    return res;
+  }
+
+  async function addGroupJson(res) {
+    if (typeof window.readJson === "function") return window.readJson(res);
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) {
+      const detail = data && (data.detail || data.message);
+      throw new Error(typeof detail === "string" ? detail : "خطای سرور: " + res.status);
+    }
+    return data;
+  }
+
+  function fillDialogPicker(dialogs) {
+    const picker = document.getElementById("groupDialogPicker");
+    if (!picker) return;
+    picker.innerHTML = "";
+    const first = document.createElement("option");
+    first.value = "";
+    first.textContent = dialogs.length
+      ? "— یکی از گروه‌ها/کانال‌ها را انتخاب کنید —"
+      : "— گفتگویی پیدا نشد —";
+    picker.appendChild(first);
+    dialogs.forEach(d => {
+      const opt = document.createElement("option");
+      opt.value = String(d.peer_id);
+      const parts = [d.title || String(d.peer_id)];
+      parts.push(d.type === "channel" ? "کانال" : "گروه");
+      if (d.username) parts.push("@" + String(d.username).replace(/^@/, ""));
+      if (d.member_count !== undefined && d.member_count !== null) parts.push(d.member_count + " عضو");
+      opt.textContent = parts.join(" • ");
+      picker.appendChild(opt);
+    });
+  }
+
+  async function loadGroupDialogs(btn) {
+    const hint = document.getElementById("groupDialogHint");
+    if (btn) btn.disabled = true;
+    if (hint) hint.textContent = "⏳ در حال خواندن گفتگوهای حساب ایتا وب…";
+    try {
+      const res = await addGroupFetch("/api/bridge/dialogs", { timeoutMs: 20000 });
+      const data = await addGroupJson(res);
+      groupDialogOptions = Array.isArray(data.dialogs) ? data.dialogs : [];
+      fillDialogPicker(groupDialogOptions);
+      if (hint) {
+        if (groupDialogOptions.length) {
+          const self = data.self || {};
+          const who = self.name || self.username || "حساب ایتا";
+          hint.textContent = "✅ " + groupDialogOptions.length + " گروه/کانال برای " + who +
+            " پیدا شد. یکی را انتخاب کنید تا نام و شناسه خودکار پر شود؛ پس از ثبت، همان گفتگو به‌صورت خودکار به گروه متصل می‌شود.";
+        } else if (!data.running) {
+          hint.textContent = "⏹ پل ایتا وب خاموش است. ابتدا می‌توانید گروه را دستی ثبت کنید؛ سپس در صفحهٔ گروه پنجرهٔ ورود ایتا وب را باز کنید و به اینجا برگردید.";
+        } else if (!data.logged_in) {
+          hint.textContent = "⏳ پل روشن است اما هنوز وارد حساب ایتا وب نشده‌اید. پنجرهٔ ورود را از صفحهٔ گروه باز کنید، وارد شوید و دوباره اینجا «دریافت گفتگوها» را بزنید.";
+        } else {
+          hint.textContent = "هیچ گروه یا کانالی در گفتگوهای حساب پیدا نشد. " + (data.message || "مطمئن شوید حساب شما عضو گروه است.");
+        }
+      }
+    } catch (err) {
+      groupDialogOptions = [];
+      fillDialogPicker([]);
+      if (hint) hint.textContent = "❌ " + err.message;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function bindDialogPicker() {
+    const picker = document.getElementById("groupDialogPicker");
+    if (!picker) return;
+    picker.addEventListener("change", () => {
+      const chosen = groupDialogOptions.find(d => String(d.peer_id) === picker.value);
+      if (!chosen) return;
+      const chatEl = document.getElementById("groupChatId");
+      const titleEl = document.getElementById("groupTitle");
+      const membersEl = document.getElementById("groupMembers");
+      if (chatEl) chatEl.value = String(chosen.peer_id);
+      if (titleEl) titleEl.value = chosen.title || String(chosen.peer_id);
+      if (membersEl && chosen.member_count !== undefined && chosen.member_count !== null) {
+        membersEl.value = String(chosen.member_count);
+      }
+    });
+  }
+
+  function bindAddGroupForm() {
+    const form = document.getElementById("addGroupForm");
+    if (!form) return;
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const chatEl = document.getElementById("groupChatId");
+      const titleEl = document.getElementById("groupTitle");
+      const membersEl = document.getElementById("groupMembers");
+      const submitBtn = document.getElementById("addGroupSubmit");
+      const originalLabel = submitBtn ? submitBtn.textContent : "";
+      let chatId = (chatEl && chatEl.value || "").trim();
+      const title = (titleEl && titleEl.value || "").trim();
+      const membersRaw = (membersEl && membersEl.value || "").trim();
+      if (!chatId || !title) {
+        addGroupAlert("لینک/شناسه گروه و نام گروه ضروری است.", "err");
+        return;
+      }
+      // Accept pasted links without a scheme, e.g. "eitaa.com/joinchat/…".
+      if (/^(?:www\.)?eitaa\.com\//i.test(chatId)) {
+        chatId = "https://" + chatId;
+      }
+      const members = membersRaw === "" ? null : parseInt(membersRaw, 10);
+      if (members !== null && (!Number.isFinite(members) || members < 0)) {
+        addGroupAlert("تعداد اعضا باید عدد صحیح و نامنفی باشد.", "err");
+        return;
+      }
+      const picker = document.getElementById("groupDialogPicker");
+      const chosenPeer = picker && picker.value ? picker.value : "";
+      const chosen = chosenPeer
+        ? groupDialogOptions.find(d => String(d.peer_id) === chosenPeer)
+        : null;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "⏳ در حال ثبت گروه…";
+      }
+      addGroupAlert(chosenPeer
+        ? "⏳ در حال ثبت گروه و اتصال به گفتگوی انتخاب‌شده…"
+        : "⏳ در حال ثبت گروه…", "info");
+      let navigating = false;
+      try {
+        const res = await addGroupFetch("/api/groups", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: chatId,
+            title,
+            username: chosen && chosen.username ? chosen.username : null,
+            member_count: members,
+            bot_is_admin: false,
+          }),
+          timeoutMs: 30000,
+        });
+        const group = await addGroupJson(res);
+        if (!group || !group.id) {
+          throw new Error("پاسخ سرور شناسهٔ گروه را برنگرداند؛ دوباره تلاش کنید.");
+        }
+        let bound = false;
+        let bindError = "";
+        if (chosenPeer) {
+          try {
+            const bindRes = await addGroupFetch(`/api/groups/${group.id}/bridge/bind`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ peer_id: chosenPeer }),
+              timeoutMs: 30000,
+            });
+            await addGroupJson(bindRes);
+            bound = true;
+          } catch (err) {
+            bindError = err.message;
+          }
+        }
+        const params = new URLSearchParams();
+        params.set("new", "1");
+        if (bound) params.set("bound", "1");
+        if (bindError) params.set("bind_error", bindError);
+        navigating = true;
+        window.location.href = `/dashboard/groups/${group.id}?${params.toString()}`;
+      } catch (err) {
+        addGroupAlert("❌ " + (err && err.message ? err.message : "ثبت گروه ناموفق بود."), "err");
+      } finally {
+        if (submitBtn && !navigating) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = originalLabel || "➕ ثبت گروه و رفتن به پنل مدیریت";
+        }
+      }
+    });
+  }
+
+  function sysTable(headers, rows) {
+    if (!rows || !rows.length) return '<p class="muted">داده‌ای ثبت نشده است.</p>';
+    let html = '<table><thead><tr>' + headers.map(h => '<th>' + escapeHtml(h) + '</th>').join('') + '</tr></thead><tbody>';
+    rows.forEach(r => { html += '<tr>' + r.map(c => '<td>' + c + '</td>').join('') + '</tr>'; });
+    return html + '</tbody></table>';
+  }
+
+  async function loadSystemStatus(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/system/status");
+      const data = await readJson(res);
+      const svc = data.service || {};
+      const db = data.database || {};
+      const counts = db.counts || {};
+      document.getElementById("systemSummary").innerHTML =
+        '<div class="stat"><div class="value">' + escapeHtml(svc.status || "?") + '</div><div class="label">وضعیت سرویس • نسخه ' + escapeHtml(fmtStatus(svc.version)) + '</div></div>' +
+        '<div class="stat"><div class="value">' + (db.ok ? "✅" : "❌") + '</div><div class="label">دیتابیس ' + escapeHtml(fmtStatus(db.dialect)) + '</div></div>' +
+        '<div class="stat"><div class="value">' + escapeHtml(fmtStatus((data.scheduler || {}).enabled ? "روشن" : "خاموش")) + '</div><div class="label">زمان‌بند • فاصله ' + escapeHtml(fmtStatus((data.scheduler || {}).interval_seconds)) + ' ثانیه</div></div>' +
+        '<div class="stat"><div class="value">' + escapeHtml(fmtStatus((data.providers || {}).configured)) + '/' + escapeHtml(fmtStatus((data.providers || {}).total)) + '</div><div class="label">ارائه‌دهندگان پیکربندی‌شده</div></div>';
+      let html = "<h4>📊 شمارش رکوردها</h4>" + sysTable(["جدول","تعداد"], Object.keys(counts).map(k => [escapeHtml(k), escapeHtml(String(counts[k]))]));
+      html += "<h4>🧾 خطاهای اخیر</h4>" + sysTable(["منبع","پیام","گروه","رفع‌شده","زمان"], (data.recent_errors || []).map(e => [escapeHtml(e.source), escapeHtml(e.message), escapeHtml(fmtStatus(e.group_id)), escapeHtml(e.resolved ? "بله":"خیر"), escapeHtml(fmtStatus(e.created_at))]));
+      html += "<h4>ℹ️ محیط اجرا</h4><p class='muted'>" +
+        "Python: " + escapeHtml(fmtStatus((svc.runtime || {}).python)) +
+        " • پلتفرم: " + escapeHtml(fmtStatus((svc.runtime || {}).platform)) +
+        " • پیام‌رسان: " + escapeHtml(fmtStatus((svc.runtime || {}).messaging_platform)) + "</p>";
+      document.getElementById("systemDetails").innerHTML = html;
+      showAlert("systemAlert", "✅ وضعیت سیستم خوانده شد.", "ok");
+      await loadLogs();
+    } catch (err) {
+      showAlert("systemAlert", "❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function loadPlatformStatus(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/platforms/status");
+      const data = await readJson(res);
+      let html = "<h4>🧩 قابلیت‌های پلتفرم‌ها</h4>" + sysTable(["پلتفرم","متن","عکس","صوت","فایل","وضعیت"],
+        Object.keys(data.platforms || {}).map(key => {
+          const p = data.platforms[key] || {};
+          return [escapeHtml(fmtStatus(p.label||key)), escapeHtml(fmtStatus(p.text)), escapeHtml(fmtStatus(p.photo)), escapeHtml(fmtStatus(p.voice_audio)), escapeHtml(fmtStatus(p.document_file)), escapeHtml(fmtStatus(p.delivery_truth||p.runtime))];
+        }));
+      document.getElementById("systemDetails").innerHTML = html;
+      showAlert("systemAlert", "✅ وضعیت پلتفرم‌ها خوانده شد.", "ok");
+    } catch (err) {
+      showAlert("systemAlert", "❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function testPlatform(name, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/platforms/" + encodeURIComponent(name) + "/test", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({}) });
+      const data = await readJson(res);
+      showAlert("systemAlert", (data.supported ? "✅" : "⛔️") + " " + name + ": " + fmtStatus(data.status || data.message), data.supported ? "info" : "err");
+    } catch (err) { showAlert("systemAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function clearLogs(btn) {
+    if (!window.confirm("لاگ‌های قدیمی‌تر از بازه نگهداری پاک شوند؟")) return;
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/logs/cleanup", { method: "POST" });
+      const data = await readJson(res);
+      showAlert("systemAlert", "✅ پاک‌سازی انجام شد: " + JSON.stringify(data.removed || {}), "ok");
+      await loadLogs();
+    } catch (err) { showAlert("systemAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function loadLogs(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const params = new URLSearchParams();
+      const platform = document.getElementById("logFilterPlatform").value;
+      const feature = document.getElementById("logFilterFeature").value.trim();
+      const status = document.getElementById("logFilterStatus").value;
+      if (platform) params.set("platform", platform);
+      if (feature) params.set("feature", feature);
+      if (status) params.set("status", status);
+      const res = await apiFetch("/api/logs?" + params.toString());
+      const data = await readJson(res);
+      document.getElementById("logsList").innerHTML = sysTable(["زمان","ویژگی","عملیات","وضعیت","پلتفرم","گروه","منبع"],
+        (data.logs || []).map(l => [escapeHtml(fmtStatus(l.created_at)), escapeHtml(fmtStatus(l.feature)), escapeHtml(fmtStatus(l.operation||l.action)), escapeHtml(fmtStatus(l.status)), escapeHtml(fmtStatus(l.platform)), escapeHtml(fmtStatus(l.group_id)), escapeHtml(fmtStatus(l.source))]));
+      if (btn) showAlert("systemAlert", "✅ " + escapeHtml(String((data.logs||[]).length)) + " لاگ نمایش داده شد.", "ok");
+    } catch (err) { showAlert("systemAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function testGroup(id, btn) {
+    const alertEl = document.getElementById("groupsAlert");
+    alertEl.className = "alert show info"; alertEl.textContent = "⏳ در حال ارسال پیام تست…";
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/groups/${id}/test`, { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({}) });
+      const data = await readJson(res);
+      if (data.ok) { alertEl.className = "alert show ok"; alertEl.textContent = "✅ پیام تست با موفقیت ارسال شد."; }
+      else { alertEl.className = "alert show err"; alertEl.textContent = "❌ ناموفق: " + (data.description || "خطا"); }
+    } catch (err) { alertEl.className = "alert show err"; alertEl.textContent = "❌ " + err.message; } finally { if (btn) btn.disabled = false; }
+  }
+
   async function deleteGroup(id, btn) {
     const row = btn ? btn.closest("tr") : null;
     const title = row ? row.querySelector("strong").textContent : "این گروه";
-    if (!confirm(`گروه «${title}» از هربی حذف شود؟`)) return;
+    if (!confirm(`گروه «${title}» حذف شود؟`)) return;
     try {
       const res = await apiFetch(`/api/groups/${id}`, { method: "DELETE" });
-      await readJson(res);
-      location.reload();
+      await readJson(res); location.reload();
     } catch (err) {
       const alertEl = document.getElementById("groupsAlert");
-      alertEl.className = "alert show err";
-      alertEl.textContent = "❌ " + err.message;
+      alertEl.className = "alert show err"; alertEl.textContent = "❌ " + err.message;
     }
   }
 
   async function sendBroadcast() {
     const text = document.getElementById("broadcastText").value.trim();
     const alertEl = document.getElementById("broadcastAlert");
-    if (!text) {
-      alertEl.className = "alert show err";
-      alertEl.textContent = "لطفاً متن پیام را وارد کنید.";
-      return;
-    }
-    alertEl.className = "alert show info";
-    alertEl.textContent = "⏳ در حال ارسال…";
+    if (!text) { alertEl.className = "alert show err"; alertEl.textContent = "لطفاً متن پیام را وارد کنید."; return; }
+    alertEl.className = "alert show info"; alertEl.textContent = "⏳ در حال ارسال…";
     try {
-      const res = await apiFetch("/api/broadcast", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: text })
-      });
+      const res = await apiFetch("/api/broadcast", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ text }) });
       const data = await readJson(res);
-      alertEl.className = "alert show ok";
-      alertEl.textContent = data.message || "ارسال شد.";
-      if (data.detail && data.detail.failed && data.detail.failed.length) {
-        const lines = data.detail.failed.map(f => `• ${f.id}: ${f.description}`);
-        alertEl.textContent += "\n" + lines.join("\n");
-      }
-    } catch (err) {
-      alertEl.className = "alert show err";
-      alertEl.textContent = "❌ " + err.message;
-    }
+      alertEl.className = "alert show ok"; alertEl.textContent = data.message || "ارسال شد.";
+    } catch (err) { alertEl.className = "alert show err"; alertEl.textContent = "❌ " + err.message; }
   }
 
-  appendMessage(
-    "bot",
-    "🌿 **سلام! من هربی هستم.** ✨\n\n" +
-      "💬 سؤال بپرس، دستور بده یا از گروه‌ها مدیریت کن.\n" +
-      "⚡ دستورهای کوتاه: «قفل گروه»، «باز»، «آمار»، «خوشامد علی».\n" +
-      "↩️ روی هر پیام من دکمهٔ «پاسخ به این پیام» را بزن تا با در نظر گرفتن همان پیام جواب بدم!",
-    null,
-    null,
-    true
-  );
-  loadOllamaStatus();
+  async function init() {
+    bindDialogPicker();
+    bindAddGroupForm();
+    await loadOllamaStatus();
+    await loadBridgeStatus();
+    await loadSystemStatus();
+  }
+  init();
+  setInterval(function () {
+    if (!document.hidden) loadBridgeStatus();
+  }, 1000);
 </script>
 {% endblock %}

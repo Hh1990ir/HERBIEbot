@@ -15,7 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 import app.models  # noqa: F401 - register all mappers
 from app.bot.handlers.natural import HELP_TEXT, parse_natural
 from app.bot.services import image_gen
-from app.bot.services.ai_provider import AIGateway, ImageGenerationError, ImageResult
+from app.bot.services.image_gen import ImageGenerator, ImageGenerationError, ImageResult
 from app.models.base import Base
 
 
@@ -122,7 +122,7 @@ def test_public_action_hides_base64():
 
 
 # ---------------------------------------------------------------------------
-# AIGateway.generate_image
+# ImageGenerator.generate_image
 # ---------------------------------------------------------------------------
 
 
@@ -161,7 +161,6 @@ def _enable_image_settings(monkeypatch, **overrides):
 
     values = {
         "IMAGE_GENERATION_ENABLED": True,
-        "NVIDIA_ENABLED": True,
         "NVIDIA_IMAGE_ENABLED": True,
         "NVIDIA_API_KEY": "nvapi-test-key",
         "NVIDIA_IMAGE_URL": "https://example.test/v1/genai/flux",
@@ -194,7 +193,7 @@ def test_generate_image_success_sends_only_prompt(monkeypatch):
     )
 
     async def scenario():
-        gateway = AIGateway()
+        gateway = ImageGenerator()
         gateway._client = client
         result = await gateway.generate_image("  a  cat   in space  ")
         return result
@@ -229,7 +228,7 @@ def test_generate_image_content_filtered(monkeypatch):
     )
 
     async def scenario():
-        gateway = AIGateway()
+        gateway = ImageGenerator()
         gateway._client = client
         with pytest.raises(ImageGenerationError) as exc:
             await gateway.generate_image("something unsafe")
@@ -251,7 +250,7 @@ def test_generate_image_http_422_filter_detail(monkeypatch):
     )
 
     async def scenario():
-        gateway = AIGateway()
+        gateway = ImageGenerator()
         gateway._client = client
         with pytest.raises(ImageGenerationError) as exc:
             await gateway.generate_image("bad prompt")
@@ -264,7 +263,7 @@ def test_generate_image_disabled_without_key(monkeypatch):
     _enable_image_settings(monkeypatch, NVIDIA_API_KEY="")
 
     async def scenario():
-        gateway = AIGateway()
+        gateway = ImageGenerator()
         with pytest.raises(ImageGenerationError) as exc:
             await gateway.generate_image("a cat")
         return str(exc.value)
@@ -277,7 +276,7 @@ def test_generate_image_empty_prompt(monkeypatch):
     _enable_image_settings(monkeypatch)
 
     async def scenario():
-        gateway = AIGateway()
+        gateway = ImageGenerator()
         with pytest.raises(ImageGenerationError) as exc:
             await gateway.generate_image("   ")
         return str(exc.value)

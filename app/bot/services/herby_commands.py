@@ -25,6 +25,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.bot.handlers.natural import HELP_TEXT, parse_natural
 from app.bot.services import fun as fun_service
 from app.bot.services import image_gen as image_service
+from app.bot.services import rules as rules_service
 from app.bot.services.formatting import fa_digits, fa_number
 from app.bot.services.locks import (
     GROUP_MEMBER_RIGHTS,
@@ -34,7 +35,8 @@ from app.bot.services.locks import (
     group_profile_from_locks,
     lock_label,
 )
-from app.bot.services.ollama_service import OllamaService
+from app.bot.services.ai import OllamaEngine, build_messages
+from app.bot.services.ai.identity import IDENTITY_PROMPT, creator_guard_reply
 from app.bot.services.welcome import (
     build_welcome_context,
     preview_welcome,
@@ -62,6 +64,7 @@ MANUAL_ACTIONS = {
     "delete_message": "حذف پیام",
     "purge_messages": "حذف گروهی پیام‌ها",
     "purge_spam": "پاک‌سازی اسپم",
+    "cleanup_curse_words": "پاک‌سازی کلمات زشت",
 }
 
 _ADMIN_ROLES = ("OWNER", "SUPER_ADMIN", "ADMIN", "MODERATOR")
@@ -105,6 +108,17 @@ def _format_dt(value: Optional[datetime]) -> str:
     if moment is None:
         return "—"
     return fa_digits(moment.strftime("%Y-%m-%d %H:%M UTC"))
+
+
+def _actor_user_id(actor: Optional[Dict[str, Any]]) -> Optional[str]:
+    if not isinstance(actor, dict):
+        return None
+    value = actor.get("user_id") or actor.get("id")
+    return str(value) if value not in (None, "") else None
+
+
+def _is_denied_admin(context: Optional[Dict[str, Any]]) -> bool:
+    return isinstance(context, dict) and context.get("is_admin") is False
 
 
 async def _get_or_create_config(db: AsyncSession, group: Group) -> GroupConfig:
@@ -296,11 +310,12 @@ _AI_RULES = (
     "به سؤال‌ها با ریپلای واقعی روی همان پیام جواب می‌دهد و دستورهای مدیریتی مثل قفل، بن، سکوت، اخراج، حذف و پین را "
     "از همان حساب در ایتا اجرا می‌کند.\n"
     "۷) هرگز ادعا نکن کاری را انجام داده‌ای که انجام نشده و اطلاعات نادرست نساز."
+    + IDENTITY_PROMPT
 )
 
 
 async def _ai_reply(
-    ollama: OllamaService,
+    ollama: OllamaEngine,
     group: Optional[Group],
     text: str,
     history: Optional[List[Dict[str, str]]] = None,
@@ -310,18 +325,7 @@ async def _ai_reply(
     if group is not None:
         system += f"\nنام گروه فعلی: «{group.title}»."
 
-    messages: List[Dict[str, str]] = [{"role": "system", "content": system}]
-    for item in (history or [])[-12:]:
-        role = item.get("role")
-        content = item.get("content")
-        if role in {"user", "assistant"} and content:
-            messages.append({"role": role, "content": content})
-    if reply_to and reply_to.strip():
-        # The dashboard's reply button quotes a previous bot message. Passing
-        # it as an assistant turn teaches the model what the user replied to,
-        # which works far better than describing the quote in the system prompt.
-        messages.append({"role": "assistant", "content": reply_to.strip()})
-    messages.append({"role": "user", "content": text})
+    messages = build_messages(system, history, text, reply_to)
     return await ollama.chat(messages)
 
 
@@ -510,6 +514,621 @@ async def _build_stats(
 
 
 # ---------------------------------------------------------------------------
+# Extended feature dispatcher (Parts 01-10)
+# ---------------------------------------------------------------------------
+
+
+def _parse_custom_range(range_key: str) -> Tuple[str, Optional[datetime], Optional[datetime]]:
+    key = str(range_key or "").strip()
+    if key.startswith("custom:"):
+        parts = key.split(":")
+        if len(parts) >= 3:
+            def _dt(value: str) -> Optional[datetime]:
+                value = value.strip().replace("/", "-")
+                try:
+                    parsed = datetime.fromisoformat(value)
+                except ValueError:
+                    try:
+                        from datetime import date as _date
+
+                        d = _date.fromisoformat(value)
+                        parsed = datetime(d.year, d.month, d.day)
+                    except ValueError:
+                        return None
+                if parsed.tzinfo is None:
+                    parsed = parsed.replace(tzinfo=timezone.utc)
+                return parsed
+            return "custom", _dt(parts[1]), _dt(parts[2])
+    return key or "24h", None, None
+
+
+def _format_saved_reports(items: List[Dict[str, Any]]) -> str:
+    if not items:
+        return "🗂 هیچ گزارش ذخیره‌شده‌ای وجود ندارد."
+    lines = ["🗂 **گزارش‌های ذخیره‌شده:**"]
+    for idx, item in enumerate(items[:30], start=1):
+        lines.append(
+            f"{fa_digits(idx)}. **{item.get('name')}** — بازه: {item.get('range_key')} | "
+            f"شناسه: `{item.get('id')}`"
+        )
+    return "\n".join(lines)
+
+
+async def _dispatch_extended_command(
+    db: AsyncSession,
+    group: Group,
+    config: GroupConfig,
+    parsed: Any,
+    *,
+    ollama: OllamaEngine,
+    text: str,
+    clean_reply_to: Optional[str],
+    actor: Optional[Dict[str, Any]],
+    actor_id: Optional[str],
+    context: Optional[Dict[str, Any]],
+) -> Optional[CommandResult]:
+    intent = parsed.intent
+    reply_source = None
+    if isinstance(context, dict):
+        reply_source = context.get("reply_to_text")
+    if not reply_source:
+        reply_source = clean_reply_to
+
+    if intent == "translate_text":
+        from app.bot.services import translate_service
+        from app.bot.services.feature_settings import get_feature_settings
+
+        source_text = (parsed.text_arg or reply_source or "").strip()
+        if not source_text:
+            return CommandResult(
+                reply=(
+                    "🌐 **متن ترجمه مشخص نیست.**\n"
+                    "مثلاً بنویس: «ترجمه به انگلیسی: سلام دنیا» یا روی یک پیام ریپلای کن "
+                    "و بگو «ترجمه کن به انگلیسی»."
+                ),
+                intent=intent,
+            )
+        target = translate_service.resolve_target_language(parsed.text_arg2)
+        if parsed.text_arg2 and target is None:
+            return CommandResult(
+                reply=f"🌐 زبان مقصد «{parsed.text_arg2}» پشتیبانی نمی‌شود.",
+                intent=intent,
+                detail={"error": "unsupported_target"},
+            )
+        if target is None:
+            target = str(
+                (get_feature_settings(config, "translation") or {}).get("default_target")
+                or "fa"
+            )
+        try:
+            result = await translate_service.translate_text(
+                db,
+                group,
+                config,
+                source_text,
+                target=target,
+                user_id=actor_id,
+                commit=True,
+            )
+            return CommandResult(
+                reply=translate_service.format_translation_reply(result),
+                intent=intent,
+                applied=bool(result.get("ok")),
+                detail={
+                    "ok": result.get("ok"),
+                    "provider": result.get("provider"),
+                    "source_language": result.get("source_language"),
+                    "target_language": result.get("target_language"),
+                    "line_breaks_preserved": result.get("line_breaks_preserved"),
+                    "cache_hits": result.get("cache_hits"),
+                    "error": result.get("error"),
+                },
+            )
+        except Exception as exc:
+            return CommandResult(
+                reply=f"🌐 ترجمه ناموفق بود: {exc}",
+                intent=intent,
+                detail={"error": str(exc)},
+            )
+
+    if intent == "web_search":
+        from app.bot.services import web_services
+
+        query = (parsed.text_arg or "").strip()
+        if not query:
+            return CommandResult(
+                reply="🔎 عبارت جستجو را بنویس؛ مثلاً: «جستجو کن هوش مصنوعی».",
+                intent=intent,
+            )
+        result = await web_services.search_web(
+            db, query, group=group, config=config, commit=True
+        )
+        return CommandResult(
+            reply=web_services.format_search_reply(result),
+            intent=intent,
+            applied=bool(result.get("ok")),
+            detail={
+                "ok": result.get("ok"),
+                "provider": result.get("provider"),
+                "stale": result.get("stale"),
+                "urls": result.get("urls"),
+                "fetched_at": result.get("fetched_at"),
+                "error": result.get("error"),
+            },
+        )
+
+    if intent == "ai_poem":
+        from app.bot.services import entertainment as ent_service
+
+        topic = (parsed.text_arg or "").strip()
+        if not topic:
+            return CommandResult(
+                reply="✍️ موضوع شعر را بنویس؛ مثلاً: «شعر درباره باران بساز».",
+                intent=intent,
+            )
+        try:
+            result = await ent_service.create_ai_poem(
+                db,
+                group,
+                config,
+                ollama,
+                topic=topic,
+                user_id=actor_id,
+            )
+            await db.commit()
+            return CommandResult(
+                reply=result["text"],
+                intent=intent,
+                applied=True,
+                detail={
+                    "ai_generated": True,
+                    "style": result.get("style"),
+                    "poet": result.get("poet"),
+                    "content_id": result.get("content_id"),
+                },
+            )
+        except Exception as exc:
+            return CommandResult(
+                reply=str(exc),
+                intent=intent,
+                detail={"error": "poem_failed"},
+            )
+
+    if intent == "content_history":
+        from app.bot.services import entertainment as ent_service
+
+        rows = await ent_service.content_history(db, group.id, limit=15)
+        if not rows:
+            return CommandResult(
+                reply="🕘 هنوز محتوای سرگرمی برای این گروه ارائه نشده است.",
+                intent=intent,
+            )
+        lines = ["🕘 **تاریخچه محتوای سرگرمی:**"]
+        for idx, item in enumerate(rows, start=1):
+            label = {
+                "joke": "جوک", "fact": "فکت", "quote": "نقل‌قول",
+                "hafez": "حافظ", "poem": "شعر", "quran": "قرآن",
+            }.get(str(item.get("type")), str(item.get("type")))
+            extra = " (هوش مصنوعی)" if item.get("ai_generated") else ""
+            lines.append(
+                f"{fa_digits(idx)}. [{label}{extra}] {str(item.get('preview') or '')[:90]} "
+                f"— {fa_digits(str(item.get('used_at') or '')[:19])}"
+            )
+        return CommandResult(
+            reply="\n".join(lines), intent=intent, detail={"count": len(rows)}
+        )
+
+    if intent in {"analytics_report", "member_report"}:
+        from app.bot.services import analytics as analytics_service
+
+        range_key, start, end = _parse_custom_range(parsed.text_arg or "24h")
+        if intent == "analytics_report":
+            data = await analytics_service.collect_analytics(
+                db, group, config, range_key=range_key, start=start, end=end
+            )
+            return CommandResult(
+                reply=analytics_service.format_text_report(data),
+                intent=intent,
+                detail={
+                    "range": data.get("range"),
+                    "metrics": data.get("metrics"),
+                    "changes": data.get("changes"),
+                },
+            )
+        rows = await analytics_service.member_activity_report(
+            db,
+            group,
+            config,
+            range_key=range_key,
+            sort_by=str(parsed.action or "messages"),
+            limit=15,
+            start=start,
+            end=end,
+        )
+        if not rows:
+            return CommandResult(
+                reply="👥 فعالیتی از اعضا در این بازه ثبت نشده است.", intent=intent
+            )
+        lines = [f"👥 **فعالیت اعضا ({range_key})**"]
+        for idx, row in enumerate(rows, start=1):
+            lines.append(
+                f"{fa_digits(idx)}. {row.get('name') or row.get('user_id')} — "
+                f"پیام: {fa_digits(row.get('messages', 0))} | "
+                f"روز فعال: {fa_digits(row.get('active_days', 0))} | "
+                f"تخلف: {fa_digits(row.get('violations', 0))}"
+            )
+        return CommandResult(
+            reply="\n".join(lines), intent=intent, detail={"count": len(rows)}
+        )
+
+    if intent == "saved_reports_list":
+        from app.bot.services import analytics as analytics_service
+
+        rows = await analytics_service.list_saved_reports(db, group, config)
+        return CommandResult(
+            reply=_format_saved_reports(rows), intent=intent, detail={"count": len(rows)}
+        )
+
+    if intent == "saved_report_save":
+        from app.bot.services import analytics as analytics_service
+
+        name = (parsed.text_arg or "").strip()
+        if not name:
+            return CommandResult(
+                reply="🗂 نام گزارش را بنویس؛ مثلاً: «ذخیره گزارش با نام گزارش هفتگی».",
+                intent=intent,
+            )
+        range_key, start, end = _parse_custom_range(parsed.text_arg2 or "24h")
+        try:
+            report = await analytics_service.save_report(
+                db,
+                group,
+                config,
+                name=name,
+                range_key=range_key,
+                start=start,
+                end=end,
+                created_by=actor_id,
+                commit=True,
+            )
+            return CommandResult(
+                reply=f"🗂 گزارش «{report['name']}» ذخیره شد (`{report['id']}`).",
+                intent=intent,
+                applied=True,
+                detail={"report": report},
+            )
+        except Exception as exc:
+            return CommandResult(
+                reply=f"🗂 ذخیره گزارش ناموفق بود: {exc}",
+                intent=intent,
+                detail={"error": str(exc)},
+            )
+
+    if intent == "saved_report_select":
+        from app.bot.services import analytics as analytics_service
+
+        wanted = (parsed.text_arg or "").strip()
+        rows = await analytics_service.list_saved_reports(db, group, config)
+        chosen = next(
+            (
+                item for item in rows
+                if str(item.get("id")) == wanted or item.get("name") == wanted
+            ),
+            None,
+        )
+        if chosen is None:
+            return CommandResult(
+                reply="🗂 گزارش ذخیره‌شده‌ای با این نام یا شناسه پیدا نشد.",
+                intent=intent,
+            )
+        selected = await analytics_service.select_saved_report(
+            db, group, config, str(chosen["id"]), commit=True
+        )
+        start = end = None
+        try:
+            if chosen.get("start"):
+                start = datetime.fromisoformat(str(chosen["start"]))
+            if chosen.get("end"):
+                end = datetime.fromisoformat(str(chosen["end"]))
+        except ValueError:
+            start = end = None
+        data = await analytics_service.collect_analytics(
+            db,
+            group,
+            config,
+            range_key=str(chosen.get("range_key") or "24h"),
+            start=start,
+            end=end,
+        )
+        return CommandResult(
+            reply=(
+                f"🗂 **گزارش انتخاب‌شده: {chosen.get('name')}**\n\n"
+                + analytics_service.format_text_report(data)
+            ),
+            intent=intent,
+            detail={"report": selected, "range": data.get("range")},
+        )
+
+    if intent == "saved_report_delete":
+        from app.bot.services import analytics as analytics_service
+
+        wanted = (parsed.text_arg or "").strip()
+        rows = await analytics_service.list_saved_reports(db, group, config)
+        chosen = next(
+            (
+                item for item in rows
+                if str(item.get("id")) == wanted or item.get("name") == wanted
+            ),
+            None,
+        )
+        if chosen is None:
+            return CommandResult(
+                reply="🗂 گزارش ذخیره‌شده‌ای با این نام یا شناسه پیدا نشد.",
+                intent=intent,
+            )
+        deleted = await analytics_service.delete_saved_report(
+            db, group, config, str(chosen["id"]), commit=True
+        )
+        return CommandResult(
+            reply=(
+                f"🗑 گزارش «{chosen.get('name')}» حذف شد."
+                if deleted
+                else "🗂 حذف گزارش ناموفق بود."
+            ),
+            intent=intent,
+            applied=bool(deleted),
+            detail={"deleted": deleted},
+        )
+
+    if intent == "cleanup_messages":
+        from app.bot.services import security as security_service
+
+        if _is_denied_admin(context):
+            return CommandResult(
+                reply="⛔️ فقط مدیران گروه اجازه پاک‌سازی پیام‌ها را دارند.",
+                intent=intent,
+                detail={"error": "permission_denied"},
+            )
+        category = str(parsed.text_arg or "all")
+        raw_arg = str(parsed.text_arg2 or "|0")
+        parts = raw_arg.split("|")
+        range_text = parts[0] if parts else ""
+        confirm = bool(parts[1] == "1") if len(parts) > 1 else False
+        start = end = None
+        if "|" in range_text:
+            raw_start, raw_end = range_text.split("|", 1)
+            try:
+                start = datetime.fromisoformat(raw_start.replace("/", "-")).replace(
+                    tzinfo=timezone.utc
+                )
+                end = datetime.fromisoformat(raw_end.replace("/", "-")).replace(
+                    tzinfo=timezone.utc
+                )
+            except ValueError:
+                start = end = None
+        try:
+            report = await security_service.cleanup_messages(
+                db,
+                group,
+                category=category,
+                range_start=start,
+                range_end=end,
+                confirm=confirm,
+                actor_user_id=actor_id,
+                commit=True,
+            )
+        except Exception as exc:
+            return CommandResult(
+                reply=f"🧹 پاک‌سازی ناموفق بود: {exc}",
+                intent=intent,
+                detail={"error": str(exc)},
+            )
+        detail = report.detail if isinstance(report.detail, dict) else {}
+        if report.status == "awaiting_confirmation":
+            candidates = int(detail.get("candidate_count") or 0)
+            return CommandResult(
+                reply=(
+                    "🧹 **پاک‌سازی نیازمند تأیید است.**\n"
+                    f"دسته: {report.category} | نامزدها: {fa_digits(candidates)} پیام\n"
+                    f"برای اجرا دوباره با «تایید» بفرست: "
+                    f"«پاک‌سازی {report.category} تایید»."
+                ),
+                intent=intent,
+                applied=False,
+                detail={"report_id": report.id, "status": report.status, **detail},
+            )
+        if report.status == "pending_bridge":
+            return CommandResult(
+                reply=(
+                    "🧹 **پاک‌سازی در صف پل ایتا قرار گرفت.**\n"
+                    f"دسته: {report.category} | نامزدها: {fa_digits(int(detail.get('candidate_count') or 0))}\n"
+                    "حذف واقعی پس از نتیجه موفق پل تأیید می‌شود."
+                ),
+                intent=intent,
+                applied=True,
+                detail={"report_id": report.id, "status": report.status, **detail},
+            )
+        return CommandResult(
+            reply=(
+                "🧹 **پاک‌سازی انجام نشد.**\n"
+                f"وضعیت: {report.status} | نامزدها: {fa_digits(int(detail.get('candidate_count') or 0))}\n"
+                + (str(detail.get("error") or ""))
+            ),
+            intent=intent,
+            detail={"report_id": report.id, "status": report.status, **detail},
+        )
+
+    if intent == "violation_history":
+        from app.bot.services import security as security_service
+        from app.bot.services.feature_settings import get_feature_settings
+
+        if str(parsed.action or "") == "security_status":
+            sec = get_feature_settings(config, "security")
+            lines = ["🛡 **وضعیت امنیت گروه:**"]
+            for key, label in (
+                ("anti_spam_enabled", "ضد اسپم"),
+                ("flood_enabled", "سیل پیام"),
+                ("repeat_enabled", "پیام تکراری"),
+                ("gif_enabled", "گیف"),
+                ("ads_enabled", "تبلیغات"),
+                ("link_enabled", "لینک"),
+            ):
+                lines.append(
+                    f"{'✅' if sec.get(key) else '⛔️'} {label}: "
+                    f"{'فعال' if sec.get(key) else 'غیرفعال'}"
+                )
+            lines.append(
+                f"⚙️ اقدام پیش‌فرض: {sec.get('action')} | سکوت: {fa_digits(sec.get('mute_minutes', 60))} دقیقه | "
+                f"حد اخطار: {fa_digits(sec.get('warn_limit', 3))}"
+            )
+            return CommandResult(reply="\n".join(lines), intent=intent, detail=sec)
+        rows = await security_service.violation_history(db, group.id, limit=15)
+        if not rows:
+            return CommandResult(
+                reply="🛡 تخلفی ثبت نشده است.", intent=intent
+            )
+        lines = ["🛡 **تاریخچه تخلفات:**"]
+        for idx, row in enumerate(rows, start=1):
+            lines.append(
+                f"{fa_digits(idx)}. {row.violation_type} — کاربر {row.user_id or '—'} | "
+                f"اقدام: {row.action} | وضعیت: {row.result} | "
+                f"{fa_digits(str(row.occurred_at or '')[:19])}"
+            )
+        return CommandResult(
+            reply="\n".join(lines), intent=intent, detail={"count": len(rows)}
+        )
+
+    if intent == "rules_history":
+        rows = await rules_service.rule_history(db, group.id, limit=15)
+        if not rows:
+            return CommandResult(
+                reply="📜 تاریخچه‌ای برای قوانین ثبت نشده است.", intent=intent
+            )
+        lines = ["📜 **تاریخچه نسخه‌های قوانین:**"]
+        for idx, row in enumerate(rows, start=1):
+            lines.append(
+                f"{fa_digits(idx)}. نسخه {fa_digits(row.get('version'))} — "
+                f"{row.get('change') or '—'} | {row.get('actor') or '—'} | "
+                f"{fa_digits(str(row.get('created_at') or '')[:19])}"
+            )
+        return CommandResult(
+            reply="\n".join(lines), intent=intent, detail={"count": len(rows)}
+        )
+
+    if intent in {"schedule_action", "schedule_list", "schedule_cancel"}:
+        from app.bot.services import scheduler as scheduler_service
+        from app.bot.services.analytics import analytics_timezone
+
+        if intent == "schedule_list":
+            rows = await scheduler_service.list_actions(db, group.id)
+            if not rows:
+                return CommandResult(
+                    reply="🗓 زمان‌بندی فعالی ثبت نشده است.", intent=intent
+                )
+            lines = ["🗓 **زمان‌بندی‌ها:**"]
+            for idx, row in enumerate(rows[:30], start=1):
+                lines.append(
+                    f"{fa_digits(idx)}. `{row.id}` — {row.action} | "
+                    f"{row.status} | {fa_digits(str(row.run_at)[:16])} | تکرار: {row.recurrence}"
+                )
+            return CommandResult(
+                reply="\n".join(lines), intent=intent, detail={"count": len(rows)}
+            )
+
+        if _is_denied_admin(context):
+            return CommandResult(
+                reply="⛔️ فقط مدیران گروه اجازه مدیریت زمان‌بندی را دارند.",
+                intent=intent,
+                detail={"error": "permission_denied"},
+            )
+
+        if intent == "schedule_cancel":
+            action_id = (parsed.text_arg or "").strip()
+            rows = await scheduler_service.list_actions(db, group.id)
+            if not any(row.id == action_id for row in rows):
+                return CommandResult(
+                    reply="🗓 زمان‌بندی با این شناسه در این گروه پیدا نشد.",
+                    intent=intent,
+                )
+            cancelled = await scheduler_service.cancel_action(
+                db, action_id, commit=True
+            )
+            return CommandResult(
+                reply=(
+                    "🗑 زمان‌بندی لغو شد." if cancelled else "🗓 لغو زمان‌بندی ناموفق بود."
+                ),
+                intent=intent,
+                applied=bool(cancelled),
+                detail={"action_id": action_id},
+            )
+
+        action = str(parsed.action or "lock_all")
+        hour_text = str(parsed.text_arg or "").strip()
+        recurrence = str(parsed.duration or "once")
+        payload_text = (parsed.text_arg2 or "").strip()
+        try:
+            hh, mm = (int(part) for part in hour_text.split(":", 1))
+            if not (0 <= hh <= 23 and 0 <= mm <= 59):
+                raise ValueError("invalid time")
+        except Exception:
+            return CommandResult(
+                reply="🗓 ساعت را به شکل HH:MM بنویس؛ مثلاً: «زمان‌بندی قفل ساعت 23:00».",
+                intent=intent,
+            )
+        tz_name = analytics_timezone(config)
+        try:
+            from zoneinfo import ZoneInfo
+
+            zone = ZoneInfo(tz_name)
+        except Exception:
+            zone = timezone.utc
+        now_local = datetime.now(zone)
+        run_at = now_local.replace(hour=hh, minute=mm, second=0, microsecond=0)
+        if run_at <= now_local:
+            run_at = run_at + timedelta(days=1)
+        payload: Dict[str, Any] = {}
+        if action == "send_message":
+            if not payload_text:
+                return CommandResult(
+                    reply="🗓 متن پیام زمان‌بندی‌شده را بعد از ساعت بنویس.",
+                    intent=intent,
+                )
+            payload = {"text": payload_text}
+        elif action == "unpin" and payload_text.isdigit():
+            payload = {"message_id": int(payload_text)}
+        try:
+            row = await scheduler_service.schedule_action(
+                db,
+                group.id,
+                action,
+                run_at=run_at.astimezone(timezone.utc),
+                payload=payload,
+                timezone_name=tz_name,
+                created_by=actor_id,
+                recurrence=recurrence,
+                commit=True,
+            )
+        except Exception as exc:
+            return CommandResult(
+                reply=f"🗓 ثبت زمان‌بندی ناموفق بود: {exc}",
+                intent=intent,
+                detail={"error": str(exc)},
+            )
+        return CommandResult(
+            reply=(
+                "🗓 **زمان‌بندی ثبت شد.** ✅\n"
+                f"شناسه: `{row.id}` | اقدام: {row.action} | تکرار: {row.recurrence}\n"
+                f"اجرا: {fa_digits(str(row.run_at)[:16])} ({tz_name})"
+            ),
+            intent=intent,
+            applied=True,
+            detail={"action_id": row.id, "action": row.action, "run_at": str(row.run_at)},
+        )
+
+    return None
+
+
+# ---------------------------------------------------------------------------
 # Main dispatcher
 # ---------------------------------------------------------------------------
 
@@ -518,7 +1137,7 @@ async def handle_text_command(
     db: AsyncSession,
     group: Optional[Group],
     text: str,
-    ollama: OllamaService,
+    ollama: OllamaEngine,
     history: Optional[List[Dict[str, str]]] = None,
     reply_to: Optional[str] = None,
     allow_commands: bool = True,
@@ -542,19 +1161,137 @@ async def handle_text_command(
     intent = parsed.intent if allow_commands else "unknown"
     clean_reply_to = (reply_to or "").strip() or None
 
+    # Herby protects her creator: an insult aimed at «حسین چمن» always gets a
+    # firm, deterministic Persian defence, whatever else the message contains.
+    guard = creator_guard_reply(text)
+    if guard is not None:
+        return CommandResult(
+            reply=guard,
+            intent="creator_guard",
+            detail={"creator_guard": True},
+        )
+
     if intent == "help":
         return CommandResult(reply=HELP_TEXT, intent=intent, applied=False)
 
     # --- Fun & status commands work even without a selected group ---------
+    actor_id = _actor_user_id(actor)
+    has_group_db = group is not None and db is not None
+
     if intent == "fun_joke":
+        if has_group_db:
+            try:
+                from app.bot.services import entertainment as ent_service
+
+                cfg = await _get_or_create_config(db, group)
+                reply = await ent_service.get_joke(
+                    db, group, cfg, user_id=actor_id
+                )
+                await db.commit()
+                return CommandResult(reply=reply, intent=intent)
+            except Exception as exc:
+                from app.bot.services.entertainment import EntertainmentError
+
+                if isinstance(exc, EntertainmentError):
+                    return CommandResult(reply=str(exc), intent=intent)
+                logger.debug("DB joke fallback: %s", exc)
         return CommandResult(reply=fun_service.get_joke(), intent=intent)
     if intent == "fun_fact":
+        if has_group_db:
+            try:
+                from app.bot.services import entertainment as ent_service
+
+                cfg = await _get_or_create_config(db, group)
+                reply = await ent_service.get_fact(
+                    db, group, cfg, user_id=actor_id
+                )
+                await db.commit()
+                return CommandResult(reply=reply, intent=intent)
+            except Exception as exc:
+                from app.bot.services.entertainment import EntertainmentError
+
+                if isinstance(exc, EntertainmentError):
+                    return CommandResult(reply=str(exc), intent=intent)
+                logger.debug("DB fact fallback: %s", exc)
         return CommandResult(reply=fun_service.get_fact(), intent=intent)
     if intent == "fun_hafez":
+        if has_group_db:
+            try:
+                from app.bot.services import entertainment as ent_service
+
+                cfg = await _get_or_create_config(db, group)
+                reply = await ent_service.get_hafez(
+                    db, group, cfg, user_id=actor_id
+                )
+                await db.commit()
+                return CommandResult(reply=reply, intent=intent)
+            except Exception as exc:
+                from app.bot.services.entertainment import EntertainmentError
+
+                if isinstance(exc, EntertainmentError):
+                    return CommandResult(reply=str(exc), intent=intent)
+                logger.debug("DB hafez fallback: %s", exc)
         return CommandResult(reply=fun_service.get_hafez(), intent=intent)
     if intent == "fun_quote":
+        if has_group_db:
+            try:
+                from app.bot.services import entertainment as ent_service
+
+                cfg = await _get_or_create_config(db, group)
+                reply = await ent_service.get_quote(
+                    db, group, cfg, user_id=actor_id
+                )
+                await db.commit()
+                return CommandResult(reply=reply, intent=intent)
+            except Exception as exc:
+                from app.bot.services.entertainment import EntertainmentError
+
+                if isinstance(exc, EntertainmentError):
+                    return CommandResult(reply=str(exc), intent=intent)
+                logger.debug("DB quote fallback: %s", exc)
         return CommandResult(reply=fun_service.get_daily_quote(), intent=intent)
+    if intent == "fun_quran":
+        if not has_group_db:
+            return CommandResult(
+                reply="📖 آیه قرآن فقط داخل یک گروه فعال قابل ارائه است.",
+                intent=intent,
+            )
+        try:
+            from app.bot.services import entertainment as ent_service
+
+            cfg = await _get_or_create_config(db, group)
+            reply = await ent_service.get_quran(db, group, cfg, user_id=actor_id)
+            await db.commit()
+            return CommandResult(reply=reply, intent=intent)
+        except Exception as exc:
+            return CommandResult(reply=str(exc), intent=intent)
     if intent == "fun_weather":
+        city = (parsed.text_arg or "").strip()
+        if has_group_db:
+            try:
+                from app.bot.services import web_services
+                from app.bot.services.feature_settings import get_feature_settings
+
+                cfg = await _get_or_create_config(db, group)
+                if not city:
+                    city = str(
+                        (get_feature_settings(cfg, "weather") or {}).get("default_city")
+                        or "تهران"
+                    )
+                data = await web_services.get_weather_data(
+                    db, city, group=group, config=cfg, commit=True
+                )
+                return CommandResult(
+                    reply=web_services.format_weather_reply(data),
+                    intent=intent,
+                    detail={
+                        "provider": data.get("provider"),
+                        "stale": data.get("stale"),
+                        "ok": data.get("ok"),
+                    },
+                )
+            except Exception as exc:
+                logger.debug("DB weather fallback: %s", exc)
         return CommandResult(
             reply=await fun_service.get_weather(parsed.text_arg or ""), intent=intent
         )
@@ -562,25 +1299,76 @@ async def handle_text_command(
         return CommandResult(
             reply=fun_service.get_math(parsed.text_arg or ""), intent=intent
         )
-    if intent == "fun_image":
-        image_prompt = (parsed.text_arg or "").strip()
-        if not image_prompt:
-            return CommandResult(reply=image_service.IMAGE_USAGE, intent=intent)
-        outcome = await image_service.generate_image_for_command(
-            image_prompt, gateway=ollama, from_reply=True
-        )
-        return CommandResult(
-            reply=outcome.caption,
-            intent=intent,
-            applied=outcome.ok,
-            actions=[outcome.action] if outcome.action else [],
-            detail=dict(outcome.detail or {}),
-        )
-    if intent == "fun_currency":
+    if intent in {"fun_currency", "fun_bourse", "economy_rates"}:
+        if has_group_db:
+            try:
+                from app.bot.services import economy as economy_service
+
+                cfg = await _get_or_create_config(db, group)
+                if intent == "fun_bourse":
+                    category = "bourse"
+                elif intent == "economy_rates":
+                    category = economy_service.normalize_category(parsed.text_arg)
+                elif intent == "fun_currency":
+                    raw_low = (text or "").casefold()
+                    if "طلا" in raw_low or "سکه" in raw_low:
+                        category = economy_service.normalize_category(
+                            "coin" if "سکه" in raw_low and "طلا" not in raw_low else "gold"
+                        )
+                    elif "بورس" in raw_low:
+                        category = "bourse"
+                    else:
+                        category = "currency"
+                else:
+                    category = "all"
+                data = await economy_service.get_economy_rates(
+                    db, category=category, group=group, config=cfg, commit=True
+                )
+                return CommandResult(
+                    reply=economy_service.format_economy_reply(data),
+                    intent=intent,
+                    applied=bool(data.get("ok")),
+                    detail={
+                        "provider": data.get("provider"),
+                        "stale": data.get("stale"),
+                        "ok": data.get("ok"),
+                        "category": category,
+                    },
+                )
+            except Exception as exc:
+                logger.debug("DB economy fallback: %s", exc)
+        if intent == "fun_bourse":
+            return CommandResult(reply=await fun_service.get_bourse(), intent=intent)
+        if intent == "economy_rates":
+            return CommandResult(
+                reply="💱 سرویس نرخ‌ها در این حالت بدون گروه/پایگاه‌داده در دسترس نیست.",
+                intent=intent,
+            )
         return CommandResult(reply=await fun_service.get_currency(), intent=intent)
-    if intent == "fun_bourse":
-        return CommandResult(reply=await fun_service.get_bourse(), intent=intent)
     if intent == "fun_news":
+        if has_group_db:
+            try:
+                from app.bot.services import web_services
+
+                cfg = await _get_or_create_config(db, group)
+                data = await web_services.get_news_items(
+                    db,
+                    query=(parsed.text_arg or "").strip(),
+                    group=group,
+                    config=cfg,
+                    commit=True,
+                )
+                return CommandResult(
+                    reply=web_services.format_news_reply(data),
+                    intent=intent,
+                    detail={
+                        "provider": data.get("provider"),
+                        "stale": data.get("stale"),
+                        "ok": data.get("ok"),
+                    },
+                )
+            except Exception as exc:
+                logger.debug("DB news fallback: %s", exc)
         return CommandResult(reply=await fun_service.get_news(), intent=intent)
     if intent == "reload":
         health = await ollama.health()
@@ -600,6 +1388,38 @@ async def handle_text_command(
         )
         return CommandResult(reply=reply, intent=intent, detail=health)
 
+    if intent == "calendar_today":
+        try:
+            from app.bot.services import calendar_service
+
+            tz = "Asia/Tehran"
+            if has_group_db:
+                from app.bot.services.analytics import analytics_timezone
+
+                cfg = await _get_or_create_config(db, group)
+                tz = analytics_timezone(cfg)
+            return CommandResult(
+                reply=calendar_service.format_calendar_reply(tz),
+                intent=intent,
+                detail={"timezone": tz},
+            )
+        except Exception as exc:
+            return CommandResult(
+                reply=f"📅 نمایش تقویم ممکن نشد: {exc}", intent=intent
+            )
+    if intent == "date_convert":
+        try:
+            from app.bot.services import calendar_service
+
+            reply = calendar_service.format_date_conversion(
+                parsed.text_arg or "", source=parsed.action or "auto"
+            )
+            return CommandResult(reply=reply, intent=intent)
+        except Exception as exc:
+            return CommandResult(
+                reply=f"📅 تبدیل تاریخ ممکن نشد: {exc}", intent=intent
+            )
+
     if group is None:
         reply = await _ai_reply(
             ollama, None, text, history, reply_to=clean_reply_to
@@ -611,6 +1431,125 @@ async def handle_text_command(
         )
 
     config = await _get_or_create_config(db, group)
+
+    # --- Curse-word cleanup (dashboard-managed list) ----------------------
+    if intent == "cleanup_curse_words":
+        from app.bot.services import security as security_service
+
+        if _is_denied_admin(context):
+            return CommandResult(
+                reply="⛔️ فقط مدیران گروه اجازه پاک‌سازی پیام‌ها را دارند.",
+                intent=intent,
+                detail={"error": "permission_denied"},
+            )
+        bridge_context = bool(isinstance(context, dict) and context.get("bridge"))
+        filters = await security_service.get_curse_filters(db, group.id)
+        action = security_service.curse_word_action(filters)
+        filters_count = len(filters)
+        words_count = len(action.get("words") or [])
+        if not filters or not words_count:
+            return CommandResult(
+                reply=(
+                    "⚠️ **لیست کلمات زشت خالی است.**\n"
+                    "ابتدا از داشبورد هربی، بخش «کلمات زشت / فحش‌ها» کلمات را اضافه کن، "
+                    "سپس دوباره «پاک‌سازی کلمه» را بفرست."
+                ),
+                intent=intent,
+                applied=False,
+                detail={
+                    "status": "no_filters",
+                    "filters_count": filters_count,
+                    "words_count": words_count,
+                },
+            )
+        if bridge_context:
+            # The signed-in bridge executes this action synchronously, scans the
+            # entire chat and reports the confirmed deleted count in its reply.
+            return CommandResult(
+                reply="",
+                intent=intent,
+                applied=True,
+                detail={
+                    "status": "bridge_action",
+                    "action": "cleanup_curse_words",
+                    "full_history": True,
+                    "filters_count": filters_count,
+                    "words_count": words_count,
+                },
+                actions=[action],
+            )
+        try:
+            report = await security_service.cleanup_curse_messages(
+                db,
+                group,
+                actor_user_id=actor_id,
+                commit=True,
+            )
+        except Exception as exc:
+            return CommandResult(
+                reply=f"🧹 پاک‌سازی کلمات ناموفق بود: {exc}",
+                intent=intent,
+                detail={"error": str(exc)},
+            )
+        detail = dict(report.detail or {})
+        if report.status == "no_filters":
+            return CommandResult(
+                reply=(
+                    "⚠️ **لیست کلمات زشت خالی است.**\n"
+                    "ابتدا از داشبورد هربی، بخش «کلمات زشت / فحش‌ها» کلمات را اضافه کن، "
+                    "سپس دوباره «پاک‌سازی کلمه» را بفرست."
+                ),
+                intent=intent,
+                applied=False,
+                detail={"report_id": report.id, "status": report.status, **detail},
+            )
+        if report.status == "pending_bridge":
+            return CommandResult(
+                reply=(
+                    "🧹 **پاک‌سازی کلمه در صف پل ایتا قرار گرفت.**\n"
+                    f"تعداد کلمات فعال: {fa_digits(filters_count)} | "
+                    f"تعداد پیام‌های اخیر نمایه‌شده: {fa_digits(int(detail.get('indexed_count') or 0))}\n"
+                    "پل ایتا کل تاریخچه گروه را از ابتدا بررسی می‌کند و همه پیام‌های حاوی "
+                    "کلمات زشت را حذف می‌کند؛ تعداد حذف‌شده پس از نتیجه موفق پل اعلام می‌شود.\n"
+                    "⚠️ صف به‌معنای حذف قطعی نیست؛ اگر پل فعال نباشد حذفی انجام نمی‌شود."
+                ),
+                intent=intent,
+                applied=True,
+                detail={"report_id": report.id, "status": report.status, **detail},
+            )
+        return CommandResult(
+            reply=(
+                "🧹 **پاک‌سازی کلمه ناموفق بود.**\n"
+                f"وضعیت: {report.status}\n"
+                "صف پل ایتا در دسترس نبود یا نوشتن در صف ناموفق بود."
+            ),
+            intent=intent,
+            applied=False,
+            detail={"report_id": report.id, "status": report.status, **detail},
+        )
+
+    # --- Part 01-10 extended service commands ----------------------------
+    if intent in {
+        "translate_text", "web_search", "ai_poem",
+        "content_history", "analytics_report", "member_report",
+        "saved_reports_list", "saved_report_save", "saved_report_select",
+        "saved_report_delete", "cleanup_messages", "violation_history",
+        "rules_history", "schedule_action", "schedule_list", "schedule_cancel",
+    }:
+        extended_result = await _dispatch_extended_command(
+            db,
+            group,
+            config,
+            parsed,
+            ollama=ollama,
+            text=text,
+            clean_reply_to=clean_reply_to,
+            actor=actor,
+            actor_id=actor_id,
+            context=context,
+        )
+        if extended_result is not None:
+            return extended_result
 
     # --- Locks -----------------------------------------------------------
     if intent.startswith("lock_") or intent.startswith("unlock_"):
@@ -703,8 +1642,15 @@ async def handle_text_command(
 
     # --- Rename the actual Eitaa group/channel ---------------------------
     if intent == "rename_group":
-        new_title = " ".join((parsed.text_arg or "").split()).strip().strip("«»\"'“”`")
-        if not new_title:
+        from app.bot.services.fonts import apply_font, supported_font_names
+
+        raw_title = " ".join((parsed.text_arg or "").split()).strip().strip("«»\"'“”`")
+        font_name = parsed.font
+        if not raw_title and font_name and group is not None:
+            # Font-only request such as «اسم گپ رو با فونت بولد بساز»:
+            # restyle the current title with the requested Unicode font.
+            raw_title = " ".join((group.title or "").split()).strip()
+        if not raw_title:
             return CommandResult(
                 reply=(
                     "✏️ **اسم جدید گروه یا کانال را بگو.**\n"
@@ -713,8 +1659,25 @@ async def handle_text_command(
                 ),
                 intent=intent,
                 applied=False,
-                detail={"needs_title": True},
+                detail={"needs_title": True, "font": font_name},
             )
+        new_title = raw_title
+        font_result: Optional[Dict[str, Any]] = None
+        if font_name:
+            font_result = apply_font(raw_title, font_name)
+            if not font_result.get("ok"):
+                return CommandResult(
+                    reply="🎨 **اعمال فونت ممکن نشد.**\n"
+                    + str(font_result.get("message") or "فونت نامعتبر است."),
+                    intent=intent,
+                    applied=False,
+                    detail={
+                        "error": font_result.get("error"),
+                        "font": font_result.get("font"),
+                        "supported_fonts": supported_font_names(),
+                    },
+                )
+            new_title = str(font_result.get("text") or raw_title)
         if len(new_title) > 128:
             return CommandResult(
                 reply="✏️ اسم جدید بیش از ۱۲۸ کاراکتر است؛ یک اسم کوتاه‌تر بفرست. 🙏",
@@ -725,20 +1688,36 @@ async def handle_text_command(
         group.title = new_title
         await db.commit()
         action = {"action": "edit_title", "title": new_title}
+        reply = (
+            f"✏️ **نام گروه تغییر کرد.** ✅\n"
+            f"از «{old_title}» به «{new_title}»\n\n"
+            "⚙️ این تغییر از طریق حساب ایتای شما روی عنوان واقعی گروه/کانال اعمال می‌شود. 🙏"
+        )
+        if font_result is not None and font_result.get("partial"):
+            reply += (
+                "\n\n🎨 فونت یونیکد روی حروف لاتین/اعداد اعمال شد؛ حروف فارسی در ایتا "
+                "فونت جداگانه ندارند و بدون تغییر ماندند."
+            )
+        detail: Dict[str, Any] = {
+            "queued": True,
+            "action": "edit_title",
+            "old_title": old_title,
+            "new_title": new_title,
+        }
+        if font_result is not None:
+            detail.update(
+                {
+                    "font": font_result.get("font"),
+                    "font_converted": font_result.get("converted"),
+                    "font_partial": font_result.get("partial"),
+                    "font_unsupported_chars": font_result.get("unsupported_chars"),
+                }
+            )
         return CommandResult(
-            reply=(
-                f"✏️ **نام گروه تغییر کرد.** ✅\n"
-                f"از «{old_title}» به «{new_title}»\n\n"
-                "⚙️ این تغییر از طریق حساب ایتای شما روی عنوان واقعی گروه/کانال اعمال می‌شود. 🙏"
-            ),
+            reply=reply,
             intent=intent,
             applied=True,
-            detail={
-                "queued": True,
-                "action": "edit_title",
-                "old_title": old_title,
-                "new_title": new_title,
-            },
+            detail=detail,
             actions=[action],
         )
 
@@ -749,130 +1728,88 @@ async def handle_text_command(
                 reply="📜 متن قوانین را بعد از «تنظیم قوانین :» بنویس. 🙏",
                 intent=intent,
             )
-        welcome = dict(config.welcome or {})
-        rules_text = parsed.text_arg.strip()
-        welcome["rules"] = rules_text
-        welcome["rules_updated_at"] = _now().isoformat()
-        config.welcome = welcome
-        await db.commit()
-        action = {"action": "edit_about", "about": rules_text[:250]}
+        if isinstance(context, dict) and "is_admin" in context and not context.get("is_admin"):
+            return CommandResult(
+                reply="⛔️ فقط مدیران گروه اجازه ذخیره یا تغییر قوانین را دارند.",
+                intent=intent,
+                applied=False,
+                detail={"error": "permission_denied"},
+            )
+        actor_id = str((actor or {}).get("user_id") or "group_command")
+        saved = await rules_service.save_rule(
+            db,
+            group,
+            parsed.text_arg,
+            actor=actor_id,
+            config=config,
+            source="group_command",
+            commit=True,
+        )
+        if not saved.get("ok"):
+            return CommandResult(
+                reply="⚠️ ذخیره قوانین ناموفق بود. دوباره تلاش کن. 🙏",
+                intent=intent,
+                detail={"error": saved.get("error")},
+            )
+        sent = await rules_service.send_rules(
+            db,
+            group,
+            actor=actor_id,
+            resend=False,
+            config=config,
+            source="group_command",
+            commit=True,
+        )
+        queued = int(sent.get("queued") or 0)
+        failed = int(sent.get("failed") or 0)
+        parts_count = len(sent.get("parts") or [])
+        if queued > 0:
+            delivery_line = (
+                f"📨 قوانین در {queued} پیام معمولیِ جداگانه در صف پل ایتا قرار گرفت "
+                f"({parts_count} بخش). تحویل فقط پس از ثبت نتیجه موفق پل تأیید می‌شود."
+            )
+        else:
+            delivery_line = (
+                "⚠️ ذخیره شد، اما قرار دادن قوانین در صف ارسال پل ناموفق بود "
+                f"(ناموفق: {failed}). از داشبورد دوباره ارسال کن."
+            )
         return CommandResult(
             reply=(
                 "📜 **قوانین گروه ذخیره شد.** ✅\n"
-                "از این به بعد با دستور «قوانین» نمایش داده می‌شود و برای توضیحات گروه در ایتا هم اعمال می‌شود."
+                f"{delivery_line}\n"
+                "توضیحات/بیوی گروه (about) تغییر نکرد و پیام سنجاق هم نشد."
             ),
             intent=intent,
             applied=True,
-            detail={"queued": True, "action": "edit_about", "rules": rules_text},
-            actions=[action],
-        )
-
-    if intent == "show_rules":
-        rules = (config.welcome or {}).get("rules") or (
-            "قوانین گروه هنوز ثبت نشده است. 📝\n"
-            "از داشبورد یا با دستور «تنظیم قوانین : …» آن را وارد کن."
-        )
-        return CommandResult(reply=f"📜 **قوانین گروه «{group.title}»**\n\n{rules}", intent=intent)
-
-    if intent == "invite_link":
-        link = (config.welcome or {}).get("invite_link")
-        if not link and group.telegram_id and (
-            "eitaa.com" in group.telegram_id or group.telegram_id.startswith("@")
-        ):
-            link = group.telegram_id
-        reply = (
-            f"🔗 **لینک دعوت گروه:**\n{link}"
-            if link
-            else "🔗 لینک دعوت ثبت نشده است. آن را در تنظیمات گروه وارد کن. 🙏"
-        )
-        return CommandResult(reply=reply, intent=intent)
-
-    if intent == "set_welcome":
-        new_text = (parsed.text_arg or "").strip()
-        if not new_text:
-            return CommandResult(
-                reply="👋 متن خوشامد را بعد از «متن خوشامد :» بنویس. 🙏",
-                intent=intent,
-            )
-        welcome = dict(config.welcome or {})
-        welcome["text"] = new_text
-        welcome["enabled"] = True
-        config.welcome = welcome
-        await db.commit()
-        preview = preview_welcome(
-            group,
-            template=new_text,
-            name="علی رضایی",
-            member_count=group.member_count,
-        )
-        reply = (
-            "👋 **متن خوشامد ذخیره و فعال شد.** ✅\n\n"
-            f"🔎 **پیش‌نمایش:**\n{preview.text}\n\n"
-            "💡 با «خوشامد روشن» / «خوشامد خاموش» آن را کنترل کن."
-        )
-        return CommandResult(
-            reply=reply,
-            intent=intent,
-            applied=True,
-            detail={"rendered": preview.text, "welcome": welcome},
-        )
-
-    if intent == "welcome_on":
-        welcome = dict(config.welcome or {})
-        welcome["enabled"] = True
-        config.welcome = welcome
-        await db.commit()
-        return CommandResult(
-            reply=(
-                "👋 **پیام خوشامد فعال شد.** ✅\n"
-                "با دستور «خوشامد علی» یا دکمهٔ «ارسال تست خوشامد» در داشبورد "
-                "پیش‌نمایش و ارسالش را ببین. ✨"
-            ),
-            intent=intent,
-            applied=True,
-        )
-
-    if intent == "welcome_off":
-        welcome = dict(config.welcome or {})
-        welcome["enabled"] = False
-        config.welcome = welcome
-        await db.commit()
-        return CommandResult(
-            reply=(
-                "🔕 **پیام خوشامد غیرفعال شد.**\n"
-                "هر وقت خواستی با «خوشامد روشن» دوباره فعالش کن. 🙂"
-            ),
-            intent=intent,
-            applied=True,
-        )
-
-    if intent == "welcome_test":
-        template = welcome_template(config)
-        preview = preview_welcome(
-            group,
-            template=template,
-            name=parsed.text_arg or "علی رضایی",
-            member_count=group.member_count,
-        )
-        state = "✅ فعال" if welcome_enabled(config) else "🔕 غیرفعال"
-        reply = (
-            f"👋 **پیش‌نمایش پیام خوشامد** (وضعیت: {state})\n\n"
-            f"{preview.text}\n\n"
-            "💡 «متن خوشامد : …» برای تغییر • «خوشامد روشن/خاموش» برای فعال‌سازی • "
-            "برای ارسال واقعی به گروه، در داشبورد دکمهٔ «ارسال تست خوشامد» را بزن."
-        )
-        return CommandResult(
-            reply=reply,
-            intent=intent,
-            applied=False,
             detail={
-                "rendered": preview.text,
-                "welcome_enabled": welcome_enabled(config),
-                "name": parsed.text_arg or "علی رضایی",
+                "version": (saved.get("rule") or {}).get("version"),
+                "queued": queued,
+                "failed": failed,
+                "parts": parts_count,
+                "delivery_verified": False,
+                "bio_modified": False,
+                "auto_pinned": False,
             },
         )
 
-    # --- Filters / auto-replies / admins / specials ----------------------
+    if intent == "show_rules":
+        snapshot = await rules_service.get_rule(db, group, config)
+        rules = snapshot.get("content") or (
+            "قوانین گروه هنوز ثبت نشده است. 📝\n"
+            "از داشبورد یا با دستور «تنظیم قوانین : …» آن را وارد کن."
+        )
+        return CommandResult(
+            reply=f"📜 **قوانین گروه «{group.title}»**\n\n{rules}",
+            intent=intent,
+            detail={
+                "version": snapshot.get("version"),
+                "status": snapshot.get("status"),
+                "source": snapshot.get("source"),
+                "message_id": snapshot.get("message_id"),
+            },
+        )
+
+    # --- Filters / admins / specials ----------------------
     if intent == "add_filter":
         pattern = (parsed.text_arg or "").strip()
         if not pattern:
@@ -978,99 +1915,6 @@ async def handle_text_command(
             intent=intent,
             applied=True,
             detail={"removed": count},
-        )
-
-    if intent == "add_autoreply":
-        trigger = (parsed.text_arg or "").strip()
-        response = (parsed.text_arg2 or "").strip()
-        if not trigger or not response:
-            return CommandResult(
-                reply="💬 نمونهٔ درست: «پاسخ سلام = سلام و علیکم عزیز! 🌹»",
-                intent=intent,
-            )
-        existing = (
-            await db.execute(
-                select(AutoReply).where(
-                    AutoReply.group_id == group.id,
-                    func.lower(AutoReply.trigger) == trigger.casefold(),
-                )
-            )
-        ).scalar_one_or_none()
-        if existing:
-            existing.response = response
-            existing.is_enabled = True
-            await db.commit()
-            return CommandResult(
-                reply=f"♻️ **پاسخ خودکار «{trigger}» به‌روزرسانی شد.** ✅\n💬 پاسخ: {response}",
-                intent=intent,
-                applied=True,
-            )
-        reply_row = AutoReply(
-            group_id=group.id,
-            trigger=trigger,
-            trigger_type="exact",
-            response=response,
-            case_insensitive=True,
-            cooldown_seconds=30,
-            min_role="REGULAR_MEMBER",
-            is_enabled=True,
-        )
-        db.add(reply_row)
-        await db.commit()
-        return CommandResult(
-            reply=f"💬 **پاسخ خودکار جدید ثبت شد.** ✅\n🔔 محرک: «{trigger}»\n🗨️ پاسخ: {response}",
-            intent=intent,
-            applied=True,
-        )
-
-    if intent == "remove_autoreply":
-        trigger = (parsed.text_arg or "").strip()
-        row = (
-            await db.execute(
-                select(AutoReply).where(
-                    AutoReply.group_id == group.id,
-                    func.lower(AutoReply.trigger) == trigger.casefold(),
-                )
-            )
-        ).scalar_one_or_none()
-        if not row:
-            return CommandResult(
-                reply=f"🤷 پاسخ خودکاری برای «{trigger}» پیدا نشد.\nبا «لیست پاسخ‌ها» همه را ببین. 📋",
-                intent=intent,
-            )
-        await db.delete(row)
-        await db.commit()
-        return CommandResult(
-            reply=f"🗑️ **پاسخ خودکار «{trigger}» حذف شد.** ✅",
-            intent=intent,
-            applied=True,
-        )
-
-    if intent == "list_autoreplies":
-        rows = (
-            await db.execute(
-                select(AutoReply)
-                .where(AutoReply.group_id == group.id)
-                .order_by(AutoReply.created_at.asc())
-            )
-        ).scalars().all()
-        if not rows:
-            return CommandResult(
-                reply=(
-                    "📋 **لیست پاسخ‌های خودکار خالی است.**\n"
-                    "با دستور «پاسخ سلام = علیکم» یکی اضافه کن. 💬"
-                ),
-                intent=intent,
-                detail={"autoreplies": []},
-            )
-        lines = ["💬 **لیست پاسخ‌های خودکار:**", ""]
-        for idx, row in enumerate(rows, start=1):
-            enabled = "✅" if row.is_enabled else "⛔️"
-            lines.append(f"{fa_digits(idx)}. {enabled} **{row.trigger}** ← {row.response}")
-        return CommandResult(
-            reply="\n".join(lines),
-            intent=intent,
-            detail={"autoreplies": [row.trigger for row in rows]},
         )
 
     # --- Admins / special users ------------------------------------------
@@ -1709,6 +2553,14 @@ async def handle_text_command(
 
     if intent == "purge_messages":
         amount = int(parsed.amount or 0)
+        if amount < 1:
+            return CommandResult(
+                reply="🧹 تعداد پیام برای حذف باید حداقل ۱ باشد؛ مثلاً «پاک‌سازی 10».",
+                intent=intent,
+                applied=False,
+                detail={"error": "invalid_amount"},
+            )
+        bridge_context = bool(isinstance(context, dict) and context.get("bridge"))
         _log_moderation(
             db,
             group,
@@ -1722,9 +2574,23 @@ async def handle_text_command(
         reply_to_mid = _context_mid(context, "reply_to_mid")
         if reply_to_mid is not None:
             action["up_to_mid"] = reply_to_mid
+        if bridge_context:
+            # Bridge executes synchronously and announces the confirmed count.
+            return CommandResult(
+                reply="",
+                intent=intent,
+                applied=True,
+                detail={
+                    "status": "bridge_action",
+                    "queued": True,
+                    "action": "purge_messages",
+                    "amount": amount,
+                },
+                actions=[action],
+            )
         return CommandResult(
             reply=(
-                f"🧹 **درخواست حذف {fa_digits(amount)} پیام ثبت شد.**\n"
+                f"🧹 **درخواست حذف دقیق {fa_digits(amount)} پیام ثبت شد.**\n"
                 f"{_BRIDGE_NOTE} 🙏"
             ),
             intent=intent,
@@ -1885,7 +2751,8 @@ async def handle_text_command(
 
     # Deterministic safety net for «قوانین گروه رو بنویس»: if the AI provider
     # is down (or did not call the tool for an explicit write request), still
-    # write, save and publish a complete Persian rules list.
+    # save a complete Persian rules list and queue it as separate normal
+    # messages.  Never edit group bio/about and never pin a message.
     tool_calls = detail.get("tool_calls") or []
     if (
         group is not None
@@ -1907,19 +2774,25 @@ async def handle_text_command(
                 group,
                 config,
                 "write_group_rules",
-                {"rules": rules, "apply_to_about": True},
+                {"rules": rules},
                 allow_management=True,
             )
             if outcome.get("ok"):
                 reply = (
-                    f"📜 **قوانین گروه نوشته و ذخیره شد.** ✅\n\n{rules}\n\n"
-                    "⚙️ متن قوانین برای توضیحات گروه در ایتا هم ارسال می‌شود و از این به بعد "
-                    "با دستور «قوانین» نمایش داده می‌شود."
+                    f"📜 **قوانین گروه ذخیره شد.** ✅\n\n{rules}\n\n"
+                    "📨 قوانین به‌صورت پیام‌های معمولیِ جداگانه در صف پل ایتا قرار گرفت؛ "
+                    "تحویل پس از تأیید نتیجه پل مشخص می‌شود. توضیحات گروه تغییر نکرد و پیام سنجاق نشد."
                 )
                 applied = True
-                actions.extend(outcome.get("actions") or [])
                 detail["fallback"] = "rules_template"
                 detail["tool_calls"] = list(tool_calls) + ["write_group_rules"]
+                outcome_detail = outcome.get("detail") or {}
+                detail["rules_delivery"] = {
+                    "queued": outcome_detail.get("queued"),
+                    "failed": outcome_detail.get("failed"),
+                    "parts": outcome_detail.get("parts"),
+                    "delivery_verified": False,
+                }
 
     return CommandResult(
         reply=reply,

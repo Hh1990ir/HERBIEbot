@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from uuid import uuid4
 
-from sqlalchemy import Boolean, ForeignKey, String
+from typing import Optional
+
+from sqlalchemy import Boolean, ForeignKey, Integer, JSON, String
 from sqlalchemy.dialects.postgresql import UUID
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -27,6 +29,8 @@ class WordFilter(Base, TimestampMixin):
     persian_normalized: Mapped[bool] = mapped_column(Boolean, default=True)
     is_enabled: Mapped[bool] = mapped_column(Boolean, default=True)
     category: Mapped[str] = mapped_column(String(30), default="other", nullable=False)
+    phrases: Mapped[list] = mapped_column(JSON, default=list, nullable=False)
+    mute_minutes: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
 
     group = relationship("Group", back_populates="word_filters")
 

@@ -1,4 +1,4 @@
-"""Herby application settings (Eitaa + Ollama AI)."""
+"""Herby application settings (Eitaa + local Ollama Gemma 4 AI)."""
 
 from functools import lru_cache
 from typing import List
@@ -33,6 +33,15 @@ class Settings(BaseSettings):
     EITAA_BRIDGE_POLL_INTERVAL: float = Field(
         2.0, description="Seconds between group history polls"
     )
+    EITAA_BRIDGE_PV_POLL_INTERVAL: float = Field(
+        1.0, description="Seconds between private-chat (PV) polls (fast pulse)"
+    )
+    EITAA_BRIDGE_PV_RELOAD_INTERVAL: float = Field(
+        1.0, description="Seconds between private-chat dialog reloads (fast reload)"
+    )
+    EITAA_BRIDGE_KEEPALIVE: bool = Field(
+        True, description="Relaunch and reconnect the bridge instead of exiting"
+    )
     EITAA_BRIDGE_HEADLESS: bool = Field(
         True, description="Run the background bridge without a visible browser"
     )
@@ -46,32 +55,23 @@ class Settings(BaseSettings):
         "https://web.eitaa.com/", description="Eitaa Web URL opened by the bridge"
     )
 
-    # Ollama (local Persian AI, final fallback)
+    # Local Ollama AI (single unified chat/tool engine, Gemma 4 by default)
     OLLAMA_BASE_URL: str = Field("http://localhost:11434", description="Ollama API base URL")
-    OLLAMA_MODEL: str = Field("herby-persian", description="Ollama model name")
-    OLLAMA_ENABLED: bool = Field(False, description="Enable Ollama AI")
+    OLLAMA_MODEL: str = Field("gemma4:e4b-it-qat", description="Ollama model name")
+    OLLAMA_ENABLED: bool = Field(True, description="Enable local Ollama AI")
     OLLAMA_NUM_CTX: int = Field(4096, description="Ollama context window")
     OLLAMA_THINK: bool = Field(
         False,
-        description="Enable thinking mode for thinking-capable models (qwen3 etc.)",
+        description=(
+            "Enable thinking mode for thinking-capable models (Gemma 4, qwen3, etc.); "
+            "off by default for fast Persian replies"
+        ),
     )
 
-    # AI provider priority (comma separated): nvidia, opencode, openai, ollama
-    AI_PROVIDER_ORDER: str = "nvidia,opencode,openai,ollama"
-
-    # NVIDIA NIM (OpenAI-compatible, primary cloud AI + tool calling)
-    NVIDIA_ENABLED: bool = Field(True, description="Enable NVIDIA NIM when API key is set")
+    # Isolated image generation (NVIDIA NIM FLUX.2 Klein) — media service only,
+    # NOT part of the chat/agent LLM provider chain.  Extra fields in the
+    # request body are rejected by the endpoint, so only ``prompt`` is sent.
     NVIDIA_API_KEY: str = ""
-    NVIDIA_BASE_URL: str = "https://integrate.api.nvidia.com/v1"
-    NVIDIA_MODEL: str = "qwen/qwen4-35b-a3b"
-    NVIDIA_FALLBACK_MODELS: str = (
-        "nvidia/nemotron-3.5-lightning-30b-a3b"
-    )
-    NVIDIA_TIMEOUT_SECONDS: float = 35.0
-
-    # Free NVIDIA NIM image generation (FLUX.2 Klein).  Image generation is
-    # available whenever NVIDIA_API_KEY is set; extra fields in the request
-    # body are rejected by the endpoint, so only ``prompt`` is sent.
     IMAGE_GENERATION_ENABLED: bool = Field(
         True, description="Enable image generation commands/tools globally"
     )
@@ -85,20 +85,11 @@ class Settings(BaseSettings):
     NVIDIA_IMAGE_TIMEOUT_SECONDS: float = 60.0
     NVIDIA_IMAGE_MAX_PROMPT_CHARS: int = 800
 
-    # OpenCode inference (OpenAI-compatible OAuth/API key gateway)
-    OPENCODE_ENABLED: bool = Field(True, description="Enable OpenCode inference when token/key is set")
-    OPENCODE_API_KEY: str = ""
-    OPENCODE_BASE_URL: str = "https://opencode.ai/inference/openai/v1"
-    OPENCODE_MODEL: str = ""
-    OPENCODE_FALLBACK_MODELS: str = ""
-    OPENCODE_TIMEOUT_SECONDS: float = 35.0
-
-    # OpenAI-compatible fallback (OpenAI, OpenRouter, local vLLM, ...)
+    # Optional OpenAI-compatible endpoint for the separate Part 09 translation
+    # service and media TTS adapters only (not used as a chat LLM provider).
     OPENAI_API_KEY: str = ""
     OPENAI_BASE_URL: str = "https://api.openai.com/v1"
     OPENAI_MODEL: str = "gpt-4o-mini"
-    OPENAI_FALLBACK_MODELS: str = ""
-    OPENAI_TIMEOUT_SECONDS: float = 35.0
 
     # Agent / memory behaviour
     AI_ENABLED: bool = True
@@ -131,6 +122,192 @@ class Settings(BaseSettings):
     # Security
     DASHBOARD_SECRET: str = "change-me"
     ENCRYPTION_KEY: str = "change-me-32-char-key!!!"
+
+    # Dashboard auth / sessions / RBAC (Phase 2)
+    DASHBOARD_LEGACY_AUTH_ENABLED: bool = Field(
+        True, description="Temporarily allow legacy shared DASHBOARD_SECRET login"
+    )
+    DASHBOARD_SESSION_TTL_HOURS: int = Field(168, ge=1, le=24 * 90)
+    DASHBOARD_SESSION_REMEMBER_TTL_HOURS: int = Field(
+        720,
+        ge=1,
+        le=24 * 180,
+        description="Session TTL in hours when 'remember me' is checked at login (default 30 days)",
+    )
+    DASHBOARD_COOKIE_SECURE: bool = Field(
+        False, description="Force Secure flag on session cookie (enable behind HTTPS)"
+    )
+    DASHBOARD_SESSION_COOKIE: str = "herby_session"
+    DASHBOARD_LOGIN_MAX_FAILURES: int = Field(5, ge=1, le=50)
+    DASHBOARD_LOGIN_LOCKOUT_MINUTES: int = Field(15, ge=1, le=1440)
+    DASHBOARD_OWNER_USERNAME: str = ""
+    DASHBOARD_OWNER_PASSWORD: str = ""
+
+    # Rate limiting
+    RATE_LIMIT_ENABLED: bool = True
+    RATE_LIMIT_LOGIN_PER_MINUTE: int = Field(20, ge=1, le=1000)
+    RATE_LIMIT_CHAT_PER_MINUTE: int = Field(30, ge=1, le=1000)
+    RATE_LIMIT_MUTATION_PER_MINUTE: int = Field(120, ge=1, le=5000)
+    RATE_LIMIT_COMMAND_PER_MINUTE: int = Field(20, ge=1, le=1000)
+
+    # Private chats (Eitaa PV) via the signed-in local Web bridge only.
+    # Disabled by default until the admin enables it in the dashboard and
+    # explicitly allowlists the user; no group commands/tools run in PV.
+    RATE_LIMIT_PRIVATE_CHAT_PER_MINUTE: int = Field(20, ge=1, le=1000)
+    PRIVATE_CHAT_MAX_CAPTION_CHARS: int = Field(1000, ge=10, le=4000)
+    PRIVATE_CHAT_MAX_MESSAGE_CHARS: int = Field(4000, ge=50, le=8000)
+
+    # PV chatbot media downloader (YouTube and any yt-dlp-supported site).
+    # Downloaded files are stored under MEDIA_DIR and are only reported as
+    # delivered when the bridge returns a real outbox result file.
+    PV_DOWNLOADER_ENABLED: bool = True
+    PV_DOWNLOAD_DIR: str = "data/media/pv_downloads"
+    # Largest single item downloaded before splitting it into Eitaa-sized parts.
+    # Raised well above the old 200 MB so long posts are still delivered (the
+    # parts are what actually go to Eitaa, each under PV_DOWNLOAD_PART_MAX_MB).
+    PV_DOWNLOAD_MAX_MB: int = Field(2048, ge=1, le=4096)
+    # Maximum posts fetched/listed and selectable per request. The user may ask
+    # for e.g. the last 30 posts or a range like "20 تا 50"; the default is well
+    # above the old cap of 10.
+    PV_DOWNLOAD_MAX_ITEMS: int = Field(50, ge=1, le=200)
+    PV_DOWNLOAD_TIMEOUT_SECONDS: int = Field(900, ge=30, le=7200)
+    PV_DOWNLOAD_MAX_HEIGHT: int = Field(1080, ge=144, le=4320)
+    # When a provider ("Too Many Requests"/429/FLOOD_WAIT) rate-limits a
+    # download or a bridge send, wait this long and retry instead of failing
+    # outright (bounded by PV_DOWNLOAD_MAX_RETRIES).
+    PV_DOWNLOAD_RATE_LIMIT_RETRY_SECONDS: int = Field(300, ge=30, le=3600)
+    PV_DOWNLOAD_MAX_RETRIES: int = Field(6, ge=1, le=50)
+    # Eitaa rejects a single file/video message above ~20 MB.  A downloaded
+    # file bigger than this is split into parts (ffmpeg) before delivery; the
+    # user is asked how they want the parts (auto / N minutes / N MB).
+    PV_DOWNLOAD_PART_MAX_MB: int = Field(20, ge=1, le=4096)
+    PV_DOWNLOAD_PART_DEFAULT_MINUTES: int = Field(10, ge=1, le=600)
+    PV_FFMPEG_PATH: str = Field("", description="Optional explicit ffmpeg path for yt-dlp merging")
+    # --- yt-dlp anti-bot / auth / network workarounds -----------------------
+    # "Sign in to confirm you're not a bot" and HTTP 403 are the most common
+    # yt-dlp failures; the recommended fix is to pass cookies, either from a
+    # Netscape cookies.txt file or from a signed-in browser.  Provide one of
+    # these (or leave both empty and the downloader still tries the fallbacks).
+    PV_DOWNLOAD_COOKIES_FILE: str = ""
+    PV_DOWNLOAD_COOKIES_FROM_BROWSER: str = ""
+    # Optional User-Agent and impersonation target.  Impersonation needs the
+    # optional ``curl_cffi`` package (``pip install curl-cffi``); it is skipped
+    # automatically when the package is missing so downloads never break.
+    PV_DOWNLOAD_USER_AGENT: str = ""
+    PV_DOWNLOAD_IMPERSONATE: str = ""
+    # Optional HTTP(S)/SOCKS proxy and a pre-fetched YouTube PO token
+    # (``CLIENT.CONTEXT+TOKEN``; see the yt-dlp PO Token Guide).
+    PV_DOWNLOAD_PROXY: str = ""
+    PV_DOWNLOAD_PO_TOKEN: str = ""
+    # YouTube player clients tried in order to work around PO-token/bot blocks.
+    # "default" first keeps yt-dlp's own (best) choice; the rest are fallbacks
+    # used only when an attempt fails with a bot-check/403/format error.
+    PV_DOWNLOAD_PLAYER_CLIENTS: str = "default,web_safari,tv,ios,android,mweb,web_embedded"
+    # Politeness / network retries.  YouTube's guest limit (~300 videos/hour) is
+    # reached easily, so the sleeps keep us well below it; a retryable error is
+    # retried inside yt-dlp before the download is given up.
+    PV_DOWNLOAD_SLEEP_REQUESTS: float = Field(1.0, ge=0, le=60)
+    PV_DOWNLOAD_SLEEP_INTERVAL: float = Field(1.0, ge=0, le=120)
+    PV_DOWNLOAD_RETRIES: int = Field(10, ge=0, le=50)
+    PV_DOWNLOAD_FRAGMENT_RETRIES: int = Field(10, ge=0, le=50)
+    # Optional extra yt-dlp remote components (e.g. "ejs:github") fetched when a
+    # JavaScript runtime/EJS build is not installed locally.  Empty by default.
+    PV_DOWNLOAD_REMOTE_COMPONENTS: str = ""
+
+    # --- Subscription plans (group management + PV/downloader) ---------------
+    # Two plan families are assignable per group (``group_configs``) and per PV
+    # user (``private_chat_contacts``).  The catalog lives in
+    # ``app/bot/services/subscriptions.py``.  Enforcement is configurable and
+    # defaults are set to the TOP plan so existing groups/users keep full
+    # behaviour until an admin explicitly downgrades someone.  Set
+    # ``SUBSCRIPTION_DEFAULT_*`` to the lowest plan and/or
+    # ``SUBSCRIPTION_ENFORCED=false`` to change that policy.
+    SUBSCRIPTION_ENFORCED: bool = True
+    SUBSCRIPTION_DEFAULT_GROUP_PLAN: str = "gold"
+    SUBSCRIPTION_DEFAULT_PV_PLAN: str = "gold"
+
+    # Background scheduler / retention (Phase 3)
+    SCHEDULER_ENABLED: bool = True
+    SCHEDULER_INTERVAL_SECONDS: float = Field(5.0, ge=0.2, le=300)
+    SCHEDULER_LEASE_SECONDS: int = Field(60, ge=5, le=3600)
+    SCHEDULER_MAX_ATTEMPTS: int = Field(3, ge=1, le=20)
+    RECONCILE_INTERVAL_SECONDS: float = Field(5.0, ge=0.2, le=300)
+    OPS_LOG_RETENTION_DAYS: int = Field(30, ge=1, le=3650)
+    ERROR_LOG_RETENTION_DAYS: int = Field(90, ge=1, le=3650)
+    AUDIT_LOG_RETENTION_DAYS: int = Field(180, ge=1, le=3650)
+    OUTBOX_RESULT_RETENTION_DAYS: int = Field(7, ge=1, le=365)
+    MEDIA_RETENTION_DAYS: int = Field(30, ge=1, le=3650)
+    PROVIDER_CACHE_TTL_SECONDS: int = Field(300, ge=0, le=86400)
+    WEATHER_CACHE_TTL_SECONDS: int = Field(600, ge=0, le=86400)
+    NEWS_CACHE_TTL_SECONDS: int = Field(900, ge=0, le=86400)
+
+    # Part 07 media: image + TTS/audio
+    MEDIA_DIR: str = "data/media"
+    IMAGE_MAX_BYTES: int = Field(8 * 1024 * 1024, ge=1024)
+    TTS_ENABLED: bool = True
+    TTS_PROVIDER: str = "auto"  # auto | openai | elevenlabs | google
+    TTS_DEFAULT_VOICE: str = "alloy"
+    TTS_MAX_CHARS: int = Field(1200, ge=10, le=4000)
+    TTS_TIMEOUT_SECONDS: float = Field(45.0, ge=1.0, le=300.0)
+    OPENAI_TTS_MODEL: str = "gpt-4o-mini-tts"
+    OPENAI_TTS_BASE_URL: str = "https://api.openai.com/v1"
+    ELEVENLABS_API_KEY: str = ""
+    ELEVENLABS_BASE_URL: str = "https://api.elevenlabs.io/v1"
+    ELEVENLABS_MODEL: str = "eleven_multilingual_v2"
+    ELEVENLABS_VOICE_ID: str = ""
+    GOOGLE_TTS_API_KEY: str = ""
+
+    # Part 08 internet services: search/research, news, weather
+    SEARCH_ENABLED: bool = True
+    SEARCH_PROVIDER: str = "auto"  # auto | duckduckgo | wikipedia | brave | tavily | serper
+    SEARCH_KEYLESS_ENABLED: bool = True
+    BRAVE_SEARCH_API_KEY: str = ""
+    BRAVE_SEARCH_BASE_URL: str = "https://api.search.brave.com/res/v1"
+    TAVILY_API_KEY: str = ""
+    TAVILY_BASE_URL: str = "https://api.tavily.com"
+    SERPER_API_KEY: str = ""
+    SERPER_BASE_URL: str = "https://google.serper.dev"
+    SEARCH_TIMEOUT_SECONDS: float = Field(20.0, ge=1.0, le=120.0)
+    SEARCH_MAX_RESULTS: int = Field(5, ge=1, le=10)
+
+    NEWS_ENABLED: bool = True
+    NEWS_PROVIDER: str = "auto"  # auto | gnews | newsapi | rss
+    GNEWS_API_KEY: str = ""
+    NEWS_API_KEY: str = ""
+    NEWSAPI_BASE_URL: str = "https://newsapi.org/v2"
+    GNEWS_BASE_URL: str = "https://gnews.io/api/v4"
+    NEWS_RSS_FEEDS: str = ""
+    NEWS_TIMEOUT_SECONDS: float = Field(20.0, ge=1.0, le=120.0)
+    NEWS_MAX_ITEMS: int = Field(8, ge=1, le=20)
+
+    WEATHER_ENABLED: bool = True
+    WEATHER_PROVIDER: str = "auto"  # auto | open-meteo | openweathermap | weatherapi
+    OPENWEATHER_API_KEY: str = ""
+    WEATHERAPI_KEY: str = ""
+    WEATHER_TIMEOUT_SECONDS: float = Field(20.0, ge=1.0, le=120.0)
+    WEATHER_FORECAST_DAYS: int = Field(5, ge=1, le=7)
+
+    # Part 09 calendar, translation, economic information
+    CALENDAR_ENABLED: bool = True
+    CALENDAR_DEFAULT_TIMEZONE: str = "Asia/Tehran"
+    TRANSLATION_ENABLED: bool = True
+    TRANSLATION_PROVIDER: str = "auto"  # auto | openai | google | deepl | libretranslate
+    GOOGLE_TRANSLATE_API_KEY: str = ""
+    DEEPL_API_KEY: str = ""
+    DEEPL_BASE_URL: str = "https://api-free.deepl.com/v2"
+    LIBRETRANSLATE_URL: str = ""
+    TRANSLATION_TIMEOUT_SECONDS: float = Field(25.0, ge=1.0, le=120.0)
+    TRANSLATION_MAX_CHARS: int = Field(1500, ge=10, le=5000)
+
+    ECONOMY_ENABLED: bool = True
+    ECONOMY_PROVIDER: str = "auto"  # auto | tgju | metals | goldapi
+    METALS_API_KEY: str = ""
+    METALS_BASE_URL: str = "https://metals-api.com/api"
+    GOLDAPI_KEY: str = ""
+    GOLDAPI_BASE_URL: str = "https://www.goldapi.io/api"
+    TGJU_BASE_URL: str = "https://call1.tgju.org/ajax.json"
+    ECONOMY_TIMEOUT_SECONDS: float = Field(20.0, ge=1.0, le=120.0)
+    ECONOMY_CACHE_TTL_SECONDS: int = Field(180, ge=0, le=86400)
 
     # Moderation defaults
     DEFAULT_WARN_THRESHOLD: int = 3

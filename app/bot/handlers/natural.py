@@ -19,6 +19,7 @@ import re
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
+from app.bot.services.fonts import FONT_ALIASES, resolve_font_style
 from app.bot.services.locks import match_lock
 
 _PERSIAN_DIGITS = str.maketrans("۰۱۲۳۴۵۶۷۸۹٠١٢٣٤٥٦٧٨٩", "01234567890123456789")
@@ -37,6 +38,7 @@ class ParsedCommand:
     amount: Optional[int] = None
     text_arg: Optional[str] = None
     text_arg2: Optional[str] = None
+    font: Optional[str] = None
     raw: str = ""
 
 
@@ -98,12 +100,28 @@ _COMMAND_TOKENS: Dict[str, str] = {
     "ghanoon": "قانون",
     "rules": "قوانین",
     "mute": "سکوت",
+    "silence": "سکوت",
     "unmute": "لغو سکوت",
     "ban": "بن",
+    "block": "مسدود",
     "unban": "رفع بن",
+    "unblock": "رفع مسدودیت",
     "kick": "اخراج",
+    "remove": "اخراج",
+    "promote": "ارتقا به مدیر",
+    "demote": "عزل مدیر",
+    "admin": "ادمین",
+    "admins": "ادمین",
+    "moderator": "مدیر",
+    "user": "کاربر",
+    "users": "کاربران",
+    "member": "عضو",
+    "members": "اعضا",
+    "message": "پیام",
+    "messages": "پیام‌ها",
     "warn": "اخطار",
     "pin": "پین",
+    "unpin": "آنپین",
     "help": "راهنما",
     "reload": "لود",
     "joke": "جوک",
@@ -411,13 +429,14 @@ def _parse_lock_command(low_cmd: str) -> Optional[Tuple[str, Optional[str]]]:
     return None
 
 
-_RENAME_TARGET = r"(?:گروه|کانال|چنل|channel|group|kanal)"
+_RENAME_TARGET = r"(?:گروه|گپ|کانال|چنل|channel|group|gap|kanal)"
 _RENAME_VERB = (
     r"(?:تغییر\s*(?:بده(?:ید|ین|د)?|بدین|بدهید)"
     r"|عوض\s*(?:کن(?:ید|ین|د)?|کنین)"
     r"|taghir\s*(?:bede(?:h|d|id|in)?|kon(?:id|in|ad)?)"
     r"|taghyir\s*(?:bede(?:h|d|id|in)?|kon(?:id|in|ad)?)"
-    r"|avaz\s*(?:kon(?:id|in|ad)?|bede(?:h|d|id|in)?))"
+    r"|avaz\s*(?:kon(?:id|in|ad)?|bede(?:h|d|id|in)?)"
+    r"|(?:بساز(?:ید|ین|د)?|بذار(?:ید|ین)?|بگذار(?:ید|ین)?))"
 )
 _RENAME_SUBJECT = (
     r"(?:اسم|نام|عنوان|esm|esme|name)\s+"
@@ -446,17 +465,65 @@ def _clean_rename_title(value: str) -> Optional[str]:
     return title
 
 
-def _parse_rename_command(text_norm: str) -> Optional[Tuple[bool, Optional[str]]]:
+def _font_alias_regex(alias: str) -> str:
+    return r"\s+".join(re.escape(part) for part in alias.split())
+
+
+_FONT_ALIAS_PATTERN = "|".join(
+    sorted((_font_alias_regex(alias) for alias in FONT_ALIASES), key=len, reverse=True)
+)
+_FONT_KNOWN_RE = re.compile(
+    r"(?:(?:با\s+)?فونتِ?\s+|(?:ba\s+)?font\s+|(?:with|using|in)\s+(?:the\s+)?font\s+)"
+    r"[\"'«]?(?P<font>" + _FONT_ALIAS_PATTERN + r")[\"'»]?(?=\s|$)",
+    re.IGNORECASE,
+)
+_FONT_GENERIC_RE = re.compile(
+    r"(?:با\s+فونتِ?|(?:ba\s+)?font|with\s+(?:the\s+)?font|using\s+font)\s+"
+    r"[\"'«]?(?P<font>[A-Za-z\u0600-\u06FF0-9_-]{2,30})[\"'»]?",
+    re.IGNORECASE,
+)
+
+
+def _extract_font_clause(text: str) -> Tuple[str, Optional[str]]:
+    """Split a font phrase such as «با فونت بولد» from a rename request."""
+
+    font: Optional[str] = None
+
+    def _replace_known(match: re.Match[str]) -> str:
+        nonlocal font
+        if font is None:
+            raw = match.group("font")
+            font = resolve_font_style(raw) or raw.strip()
+        return " "
+
+    cleaned = _FONT_KNOWN_RE.sub(_replace_known, text, count=1)
+    if font is None:
+        match = _FONT_GENERIC_RE.search(cleaned)
+        if match:
+            raw = match.group("font")
+            font = resolve_font_style(raw) or raw.strip()
+            cleaned = cleaned[: match.start()] + " " + cleaned[match.end() :]
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned, font
+
+
+def _parse_rename_command(
+    text_norm: str,
+) -> Optional[Tuple[bool, Optional[str], Optional[str]]]:
     """Parse explicit rename requests.
 
-    Returns ``None`` when the sentence is not a rename command, ``(True, None)``
-    when the user asked to rename without giving the new title (Herby should
-    ask for it), and ``(True, new_title)`` when the new title is known.
+    Returns ``None`` when the sentence is not a rename command, ``(True, None,
+    font)`` when the user asked to rename/restyle without giving a new title
+    (Herby should ask for it or restyle the current title), and ``(True,
+    new_title, font)`` when the new title is known.
     """
 
     text = _strip_bot_address(text_norm)
     if not text:
         return None
+    text, font = _extract_font_clause(text)
+    if not text:
+        return (True, None, font) if font else None
     az = r"(?:(?:از|az)\s+.+?\s+)?"
     ro = r"(?:(?:رو|را|ro|ra)\s*)?"
     prefix = rf"^(?:{_RENAME_SUBJECT})\s*{ro}"
@@ -468,7 +535,7 @@ def _parse_rename_command(text_norm: str) -> Optional[Tuple[bool, Optional[str]]
         flags=re.IGNORECASE,
     )
     if match:
-        return True, _clean_rename_title(match.group("title"))
+        return True, _clean_rename_title(match.group("title")), font
 
     # «اسم گروه رو (از X) به Y تغییر بده» / «esme group ro (az X) be Y taghir bede»
     match = re.fullmatch(
@@ -477,12 +544,23 @@ def _parse_rename_command(text_norm: str) -> Optional[Tuple[bool, Optional[str]]
         flags=re.IGNORECASE,
     )
     if match:
-        return True, _clean_rename_title(match.group("title"))
+        return True, _clean_rename_title(match.group("title")), font
 
     # «اسم گروه رو عوض کن» / «esme channel ya group ro avaz kon» (no title yet)
     match = re.fullmatch(rf"{prefix}{_RENAME_VERB}", text, flags=re.IGNORECASE)
     if match:
-        return True, None
+        return True, None, font
+
+    # «اسم گپ رو Marvel بساز» (new title + بساز without «به»)
+    match = re.fullmatch(
+        rf"{prefix}(?P<title>.+?)\s+(?:بساز(?:ید|ین|د)?|بذار(?:ید|ین)?|بگذار(?:ید|ین)?)\s*",
+        text,
+        flags=re.IGNORECASE,
+    )
+    if match:
+        title = _clean_rename_title(match.group("title"))
+        if title:
+            return True, title, font
 
     # «گروه رو به Y تغییر بده» / «channel ro be Y taghir bede» (subject omitted)
     bare = rf"^{_RENAME_TARGET}\s*{ro}{az}"
@@ -492,40 +570,24 @@ def _parse_rename_command(text_norm: str) -> Optional[Tuple[bool, Optional[str]]
         flags=re.IGNORECASE,
     )
     if match:
-        return True, _clean_rename_title(match.group("title"))
+        return True, _clean_rename_title(match.group("title")), font
     match = re.fullmatch(
         rf"{bare}(?:به|be)\s+(?P<title>.+?)\s+{_RENAME_VERB}",
         text,
         flags=re.IGNORECASE,
     )
     if match:
-        return True, _clean_rename_title(match.group("title"))
-    return None
-
-
-def _extract_welcome_name(raw: str) -> Optional[str]:
-    match = re.search(r"خوش[\s\u200c]*[آا]مد(?:گی)?\s+(?:به\s+)?(.+)$", raw.strip())
-    if not match:
-        match = re.search(r"خوشامد(?:گی)?\s+(?:به\s+)?(.+)$", raw.strip())
-    if not match:
-        return None
-    candidate = _clean_arg(match.group(1))
-    candidate = re.sub(r"\s+(?:را\s+)?(?:بگو|نشان\s*بده|بده|بفرست)$", "", candidate).strip()
-    if not candidate:
-        return None
-    lowered = candidate.casefold()
-    blocked = {
-        "گویی", "تست", "پیشنمایش", "نمایش", "را", "پیام", "متن",
-        "فعال", "روشن", "خاموش", "غیرفعال", "روشنکن", "خاموشکن", "بده",
-        "بفرست", "را نشان بده", "را بگو", "لطفا", "لطفاً",
-    }
-    if lowered in blocked or any(
-        word in lowered for word in ("پیشنمایش", "فعال", "خاموش", "غیرفعال", "نشان")
+        return True, _clean_rename_title(match.group("title")), font
+    # Font-only request such as «اسم گروه رو با فونت بولد کن/بساز»:
+    # remove-font-clause leaves a rename subject with no title, so restyle the
+    # current group title with the requested font.
+    if font is not None and (
+        re.match(rf"^{_RENAME_SUBJECT}\b", text)
+        or re.match(rf"^{_RENAME_TARGET}\b", text)
+        or re.match(r"^(?:اسم|نام|عنوان|esm|name)\b", text, flags=re.IGNORECASE)
     ):
-        return None
-    if len(candidate) > 40 or len(candidate.split()) > 3:
-        return None
-    return candidate
+        return True, None, font
+    return None
 
 
 def _intent_result(intent: str, **kwargs) -> ParsedCommand:
@@ -780,6 +842,7 @@ _IMAGE_BAD_PROMPTS = {
 def _clean_image_prompt(value: Optional[str]) -> Optional[str]:
     prompt = " ".join(str(value or "").split()).strip()
     prompt = prompt.strip("«»\"'“”`")
+    prompt = re.sub(r"^[:：\-—]+\s*", "", prompt).strip()
     prompt = re.sub(
         r"\s+(?:رو|را|لطفا|لطفاً|please)\s*$", "", prompt, flags=re.IGNORECASE
     ).strip()
@@ -896,74 +959,12 @@ def parse_natural(text: str, chat_id: Optional[str] = None) -> ParsedCommand:
     base = {"group": chat_id, "raw": raw}
 
     # ------------------------------------------------------------------
-    # 1) Commands with free-form text (filter words, rules, welcome, replies)
-    # ------------------------------------------------------------------
-    match = re.match(
-        r"^\s*(?:پاسخ\s*خودکار|جواب\s*خودکار|پاسخ|جواب)\s+(.+?)\s*(?:=|:)\s*(.+)$",
-        raw_answer,
-        re.DOTALL,
-    )
-    if match:
-        return _intent_result(
-            "add_autoreply",
-            text_arg=_clean_arg(match.group(1)),
-            text_arg2=_clean_arg(match.group(2)),
-            **base,
-        )
-
-    match = re.match(
-        r"^\s*(?:حذف|پاک\s*کردن|برداشتن)\s+(?:پاسخ|جواب)\s+(.+)$",
-        raw_answer,
-    )
-    if match:
-        return _intent_result("remove_autoreply", text_arg=_clean_arg(match.group(1)), **base)
-
-    match = re.match(
-        r"^\s*(?:متن|تنظیم|تغییر|ثبت|ویرایش)\s+(?:پیام\s+)?خوش[\s\u200c]*[آا]مد(?:گی)?"
-        r"(?:\s+را)?\s*[:=\-]?\s*(.+)$",
-        raw,
-        re.DOTALL,
-    )
-    if match and match.group(1).strip():
-        return _intent_result("set_welcome", text_arg=match.group(1).strip(), **base)
-
-    match = re.match(
-        r"^\s*(?:تنظیم|ثبت|متن|تغییر)\s+قوانین(?:\s+گروه)?\s*[:=\-]?\s*(.+)$",
-        raw,
-        re.DOTALL,
-    )
-    if match and match.group(1).strip():
-        return _intent_result("set_rules", text_arg=match.group(1).strip(), **base)
-
-    match = re.match(
-        r"^\s*(?:حذف|رفع|برداشتن|پاک\s*کردن)\s+فیلتر(?:\s+کلمه|\s+عبارت|\s+کلمه‌ی)?\s*[:=\-]?\s*(.+)$",
-        raw,
-    )
-    if match:
-        return _intent_result("remove_filter", text_arg=_clean_arg(match.group(1)), **base)
-
-    match = re.match(
-        r"^\s*(?:فیلتر\s*کردن|فیلتر\s*کن|فیلتر)\s+(.+)$",
-        raw,
-    )
-    if match:
-        arg = _clean_arg(match.group(1))
-        first = arg.split()[0] if arg.split() else ""
-        if first not in {"لیست", "حذف", "پاکسازی", "رفع", "ها", "های", "کلمه", "کلمههای"} and arg:
-            arg = re.sub(r"^(?:کلمه|عبارت)\s+", "", arg).strip()
-            return _intent_result("add_filter", text_arg=_clean_arg(arg), **base)
-
-    match = re.match(r"^\s*(.+?)\s+را\s+فیلتر\s+کن(?:ید)?\s*$", raw)
-    if match:
-        return _intent_result("add_filter", text_arg=_clean_arg(match.group(1)), **base)
-
-    # ------------------------------------------------------------------
     # 1b) Explicit group/channel rename commands
     # ------------------------------------------------------------------
     rename = _parse_rename_command(normalized)
     if rename is not None:
-        _, new_title = rename
-        return _intent_result("rename_group", text_arg=new_title, **base)
+        _, new_title, font = rename
+        return _intent_result("rename_group", text_arg=new_title, font=font, **base)
 
     # ------------------------------------------------------------------
     # 2) Short utility commands (whole-sentence matches only)
@@ -983,10 +984,6 @@ def parse_natural(text: str, chat_id: Optional[str] = None) -> ParsedCommand:
     is_weather, weather_city = _parse_weather_command(low_cmd)
     if is_weather:
         return _intent_result("fun_weather", text_arg=weather_city, **base)
-
-    is_image, image_prompt = _parse_image_command(raw)
-    if is_image:
-        return _intent_result("fun_image", text_arg=image_prompt, **base)
 
     if _is_quote_command(low_cmd):
         return _intent_result("fun_quote", **base)
@@ -1014,29 +1011,6 @@ def parse_natural(text: str, chat_id: Optional[str] = None) -> ParsedCommand:
         low_cmd,
     ):
         return _intent_result("invite_link", **base)
-
-    # Welcome commands must start with the welcome keyword and stay short.
-    if re.fullmatch(
-        r"(?:پیام\s+)?(?:تست\s+|پیش\s*نمایش\s+)?خوش[\s\u200c]*[آا]مد(?:گی)?",
-        low_cmd,
-    ):
-        return _intent_result("welcome_test", text_arg=None, **base)
-    welcome_prefix = re.match(
-        r"^(?:پیام\s+)?خوش[\s\u200c]*[آا]مد(?:گی)?(?:\s+(.*))?$", low_cmd
-    )
-    if welcome_prefix:
-        tail = (welcome_prefix.group(1) or "").strip()
-        if tail in {"روشن", "فعال", "روشن کن", "فعال کن", "را روشن کن", "را فعال کن"}:
-            return _intent_result("welcome_on", **base)
-        if tail in {"خاموش", "غیرفعال", "غیر فعال", "خاموش کن", "غیرفعال کن", "را خاموش کن"}:
-            return _intent_result("welcome_off", **base)
-        name = _extract_welcome_name(raw)
-        if name:
-            return _intent_result("welcome_test", text_arg=name, **base)
-        if not tail:
-            return _intent_result("welcome_test", text_arg=None, **base)
-        # Extra explanation after «خوشامد ...» is conversation, not a command.
-        return ParsedCommand(intent="unknown", **base)
 
     if _is_show_rules(low_cmd):
         return _intent_result("show_rules", **base)
@@ -1188,7 +1162,10 @@ def parse_natural(text: str, chat_id: Optional[str] = None) -> ParsedCommand:
     if low_cmd in {"پین", "سنجاق", "پین کن", "سنجاق کن", "پین کردن"}:
         return _intent_result("pin_message", **base)
 
-    purge = re.fullmatch(r"(?:حذف|پاکسازی|پاک\s*کردن|دیلیت)\s+(\d{1,4})(?:\s+پیام)?", low_cmd)
+    purge = re.fullmatch(
+        r"(?:حذف|پاکسازی|پاک\s*کردن|دیلیت)\s+(\d{1,7})(?:\s+(?:پیام|پیام‌ها|پیامها))?",
+        low_cmd,
+    )
     if purge:
         return _intent_result("purge_messages", amount=int(purge.group(1)), **base)
     if low_cmd in {"پاکسازی اسپم", "حذف اسپم", "پاک کردن اسپم", "پاک کردن اسپمها"}:
@@ -1232,6 +1209,18 @@ def parse_natural(text: str, chat_id: Optional[str] = None) -> ParsedCommand:
             intent, content_type=(key or ("all" if intent.endswith("_all") else None)), **base
         )
 
+    # ------------------------------------------------------------------
+    # 8) Extended feature commands (Parts 01-10)
+    # ------------------------------------------------------------------
+    try:
+        from app.bot.handlers.extended_natural import parse_extended
+
+        extended = parse_extended(raw, base)
+        if extended is not None:
+            return extended
+    except Exception:  # pragma: no cover - parser must never crash chat
+        pass
+
     return ParsedCommand(intent="unknown", **base)
 
 
@@ -1245,22 +1234,21 @@ HELP_SECTIONS: List[Dict[str, object]] = [
             "«قفل» / «قفل گروه» / «Ghofl Group» / «گروه رو قفل کن» → بستن هر ۷ مجوز اعضای عادی (۰ مجوز باز)",
             "«باز» / «باز گروه» / «Group Baz» → بازگرداندن حالت باز ایتا (۴ مجوز باز: ارسال پیام، فوروارد، رسانه، استیکر)",
             "«آمار» → جدول آمار ۲۴ ساعت اخیر + لیدربورد کاربران",
-            "«خوشامد» یا «تست خوشامد» → پیش‌نمایش پیام خوشامد",
             "«راهنما» → نمایش همین راهنما",
             "دستور فقط وقتی اجرا می‌شود که پیام مستقیماً همان دستور باشد؛ توضیح اضافه به هوش مصنوعی می‌رود.",
         ],
     },
     {
-        "title": "🔐 قفل‌ها (الهام‌گرفته از DIGI ANTI)",
+        "title": "🔐 مجوزهای گروه (۷ مجوز اصلی ایتا)",
         "commands": [
-            "«قفل لینک» / «باز کردن لینک»",
-            "«قفل عکس» / «باز کردن عکس»",
-            "«قفل رسانه» / «قفل ویدیو» / «قفل ویس» / «قفل موزیک» / «قفل فایل»",
-            "«قفل استیکر» / «قفل گیف» / «قفل فوروارد» / «قفل یوزرنیم» / «قفل هشتگ»",
-            "«قفل ربات» / «قفل ایموجی» / «قفل شماره» / «قفل لوکیشن» / «قفل نظرسنجی»",
-            "«قفل تبچی» / «قفل فحاشی» / «قفل انگلیسی» / «قفل فارسی» / «قفل منشن»",
-            "«قفل ریپلی» / «قفل پیام طولانی» / «قفل دکمه شیشه‌ای» / «قفل ویرایش»",
-            "«قفل بولد» / «قفل ایتالیک» / «قفل کد متن» / «قفل هایپرلینک» / «قفل بازی» / «قفل اسلش»",
+            "«قفل گروه» / «باز کردن گروه» → قفل/باز کردن هر ۷ مجوز اعضا",
+            "«قفل ارسال پیام» / «باز کردن ارسال پیام»",
+            "«قفل فوروارد» / «باز کردن فوروارد»",
+            "«قفل رسانه» / «باز کردن رسانه»",
+            "«قفل استیکر» / «باز کردن استیکر»",
+            "«قفل افزودن کاربر» / «باز کردن افزودن کاربر»",
+            "«قفل مشاهده اعضا» / «باز کردن مشاهده اعضا»",
+            "«قفل درج لینک» / «باز کردن درج لینک»",
         ],
     },
     {
@@ -1280,30 +1268,29 @@ HELP_SECTIONS: List[Dict[str, object]] = [
         ],
     },
     {
-        "title": "👋 خوشامد و قوانین",
+        "title": "📜 قوانین گروه",
         "commands": [
-            "«خوشامد علی» → پیش‌نمایش خوشامد با نام دلخواه",
-            "«متن خوشامد : سلام {FIRST_NAME} عزیز، به {GROUP_NAME} خوش آمدی!»",
-            "«خوشامد روشن» / «خوشامد خاموش»",
             "«قوانین» / «تنظیم قوانین : ۱. احترام...»",
             "«هربی، برای گروه قوانین بنویس» → هوش مصنوعی قوانین را می‌نویسد و ذخیره می‌کند.",
         ],
     },
     {
-        "title": "🚫 فیلتر کلمات و پاسخ‌های خودکار",
+        "title": "🗑 پاک‌سازی پیام‌ها (کلمات 델ت)",
         "commands": [
-            "«فیلتر کردن تبلیغات» / «حذف فیلتر تبلیغات» / «لیست فیلتر» / «پاکسازی فیلترها»",
-            "«پاسخ سلام = علیکم سلام» / «حذف پاسخ سلام» / «لیست پاسخ‌ها»",
+            "«پاک‌سازی کلمه» → بررسی کل تاریخچه گروه از ابتدا توسط پل ایتا، حذف همه پیام‌های حاوی کلمات زشت/مستهجن لیست داشبورد + اعلام تعداد حذف‌شده",
+            "«پاک‌سازی 100» / «حذف 100» → حذف دقیق ۱۰۰ پیام اخیر گروه از طریق پل ایتا + اعلام تعداد حذف‌شده",
+            "«پاک‌سازی تبلیغات تایید» / «پاک‌سازی اسپم تایید» / «پاک‌سازی تکراری‌ها تایید»",
+            "«پاک‌سازی گیف‌ها تایید» / «پاک‌سازی لینک‌ها تایید» / «پاک‌سازی همه پیام‌ها تایید»",
+            "کلمات 델ت را از طریق داشبورد به هربی بدهید تا در چت خودکار حذف شوند.",
         ],
     },
     {
-        "title": "🎲 سرگرمی، آب‌وهوا و محاسبه (الهام‌گرفته از DIGI ANTI)",
+        "title": "🎲 سرگرمی، آب‌وهوا و محاسبه",
         "commands": [
             "«جوک» / «یه جوک بگو» / «فکت» / «یه فکت بگو» / «فال حافظ»",
             "«عبارت روزانه» / «عرض روزانه» / «جمله روزمره» → نقل‌قول روز",
-            "«هوا تهران» / «آب و هوای استانبول» / «weather London» → وضعیت هوا و پیش‌بینی ۳ روزه هر شهر یا کشور",
+            "«هوا تهران» / «آب و هوای استانبول» / «weather London» → وضعیت هوا و پیش‌بینی ۳ روزه",
             "«۲+۲» / «حساب کن (۱۲+۳)*۴» / «جذر ۱۶» / «فاکتوریل ۵» → محاسبه دقیق و امن",
-            "«عکس از یک گربه فضانورد بساز» / «draw an image of a cat» → ساخت و ارسال تصویر با هوش مصنوعی NVIDIA NIM",
             "«ارز» / «بورس» / «اخبار»",
             "«+ @user» / «- @user» / «لیست امتیاز»",
             "«لود» → بررسی آماده‌بودن هربی",
@@ -1313,6 +1300,8 @@ HELP_SECTIONS: List[Dict[str, object]] = [
         "title": "🤖 دستیار هوشمند و مدیر گروه",
         "commands": [
             "«هربی، اسم گروه رو به Havadaran Manchester United تغییر بده» → تغییر واقعی نام گروه/کانال در ایتا",
+            "«اسم گپ رو با فونت بولد بساز» / «اسم گروه رو به Marvel با فونت مونو تغییر بده» → تغییر نام با فونت یونیکد (بولد، کج، مونو، اسکریپت، گوتیک، دوبل، دایره‌ای، پهن و...). عنوان ایتا متن ساده است؛ فونت یونیکد فقط روی حروف لاتین/اعداد اعمال می‌شود و حروف فارسی بدون تغییر می‌مانند (صادقانه اعلام می‌شود).",
+            "«هربی، فیلم‌های جدید مارول رو از اینترنت بگو» → جستجوی وب زنده با ابزار web_search و ارائهٔ منبع/لینک (نیازمند اینترنت سرور؛ موتورهای بدون کلید DuckDuckGo/ویکی‌پدیا به‌صورت پیش‌فرض فعال‌اند و Brave/Tavily/Serper با کلید محیطی پشتیبانی می‌شوند).",
             "«هربی، برای من قوانین گروه رو بنویس» → نوشتن و ذخیره قوانین گروه",
             "«هربی، گروه رو قفل کن» / «هربی، گروه رو باز کن» → اعمال مستقیم مجوزهای گروه",
             "هوش مصنوعی با حافظه پایدار گفتگو و گروه کار می‌کند و درخواست‌های مدیریتی را با ابزارها اجرا می‌کند.",
@@ -1322,7 +1311,8 @@ HELP_SECTIONS: List[Dict[str, object]] = [
     {
         "title": "🤖 چت هوش مصنوعی",
         "commands": [
-            "هر سؤال آزاد دیگر با هوش مصنوعی (NVIDIA NIM / OpenCode / Ollama) پاسخ داده می‌شود.",
+            "هر سؤال آزاد دیگر با هوش مصنوعی محلی Ollama (مدل Gemma 4) پاسخ داده می‌شود.",
+            "برای موضوعات به‌روز/نامطمئن (مثل فیلم‌های جدید مارول) عامل وب را جستجو می‌کند و منابع را ذکر می‌کند؛ اگر جستجو غیرفعال یا ناموفق باشد صادقانه اعلام می‌کند.",
             "روی پیام‌های هربی در داشبورد «↩️ پاسخ» بزنید تا چت‌بات با در نظر گرفتن همان پیام جواب بدهد.",
         ],
     },

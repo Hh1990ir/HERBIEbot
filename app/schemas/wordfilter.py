@@ -1,9 +1,9 @@
 """Word filter schemas."""
 
-from typing import Any, Dict, Optional
+from typing import Any, Dict, List, Optional
 from uuid import UUID
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 
 class WordFilterBase(BaseModel):
@@ -13,6 +13,9 @@ class WordFilterBase(BaseModel):
     case_insensitive: bool = True
     persian_normalized: bool = True
     is_enabled: bool = True
+    category: str = "other"
+    phrases: List[str] = Field(default_factory=list)
+    mute_minutes: Optional[int] = None
 
 
 class WordFilterCreate(WordFilterBase):

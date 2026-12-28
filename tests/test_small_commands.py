@@ -237,7 +237,7 @@ def test_weather_unknown_place_message(monkeypatch):
 
 def test_handle_text_command_dispatches_small_commands():
     from app.bot.services.herby_commands import handle_text_command
-    from app.bot.services.ollama_service import OllamaService
+    from app.bot.services.ai import OllamaEngine
 
     async def fake_weather(city):
         return f"هوا {city}"
@@ -245,7 +245,7 @@ def test_handle_text_command_dispatches_small_commands():
     original_weather = fun.get_weather
     fun.get_weather = fake_weather
     try:
-        ollama = OllamaService()
+        ollama = OllamaEngine()
 
         async def scenario():
             joke_res = await handle_text_command(

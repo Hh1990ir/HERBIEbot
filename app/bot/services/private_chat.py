@@ -1,0 +1,2134 @@
+"""Eitaa private chats (PV / DM) via the signed-in local Web bridge.
+
+Only users explicitly allowlisted in the dashboard get replies, and every
+message from an allowlisted user is processed (no prefix/trigger needed).
+PV supports free local-Ollama AI chat (with PV-scoped history and the same
+web-search tool as the group agent, but no group-management tools/commands)
+and a media downloader (YouTube and any yt-dlp-supported site) driven by an
+in-chat download form (kind -> count -> quality -> caption language -> tag);
+downloaded files are captioned (with emojis) and sent through the bridge.
+
+Inbound media (photo/video/file/voice) is NOT analysed: the PV video-analysis
+workflow was removed because it was abused to spam GIFs and it blocked the
+shared bridge loop.  Such media gets a short honest "not supported" reply.
+
+No Telegram path exists here.  Queued outbox items are never reported as
+delivered; a bridge result file with ``ok=true`` is required for ``sent``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import logging
+import re
+from datetime import datetime, timedelta, timezone
+from typing import Any, Dict, List, Optional, Tuple
+
+from sqlalchemy import delete, func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from app.bot.services import eitaa_bridge as bridge_service
+from app.bot.services import pv_downloader
+from app.bot.services import subscriptions
+from app.bot.services.ai import OllamaEngine, TOOL_DEFINITIONS, build_messages, execute_tool
+from app.bot.services.ai.engine import AIUnavailable
+from app.bot.services.ai.identity import IDENTITY_PROMPT, creator_guard_reply
+from app.core.config import settings
+from app.core.operations import record_operation, scrub_text
+from app.core.rate_limit import check_rate_limit
+from app.models.part10 import ProcessedEvent
+from app.models.private_chat import (
+    PrivateChatContact,
+    PrivateChatMessage,
+    PrivateChatSetting,
+    PvCannedMessage,
+    PvDownloadItem,
+    PvDownloadRequest,
+)
+
+logger = logging.getLogger("herby.private_chat")
+
+PV_SETTINGS_ID = "global"
+PV_CHAT_INTENT = "chat"
+PV_MENU_STATUSES = (
+    "awaiting_kind",
+    "awaiting_count",
+    "awaiting_selection",
+    "awaiting_quality",
+    "awaiting_parts",
+    "awaiting_language",
+    "awaiting_header",
+    "awaiting_destination",
+    "awaiting_destination_link",
+    "awaiting_tag",
+)
+
+_CANCEL_WORDS = {"لغو", "انصراف", "کنسل", "لغو کن", "cancel"}
+# Strict help triggers: an exact match (after Persian normalisation) so ordinary
+# chat is never hijacked.  "کمک"/"help" both work as the user requested.
+_HELP_WORDS = {
+    "کمک", "کمکی", "کمک کن", "راهنما", "راهنمایی", "راهنما بده",
+    "دستورات", "دستورها", "منو", "منوی راهنما", "help", "menu", "commands",
+}
+
+
+def _now() -> datetime:
+    return datetime.now(timezone.utc)
+
+
+def _iso(value: Optional[datetime]) -> Optional[str]:
+    if value is None:
+        return None
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc).isoformat()
+
+
+# ---------------------------------------------------------------------------
+# Settings + allowlist
+# ---------------------------------------------------------------------------
+
+
+async def get_settings_row(db: AsyncSession) -> PrivateChatSetting:
+    row = await db.get(PrivateChatSetting, PV_SETTINGS_ID)
+    if row is None:
+        row = PrivateChatSetting(id=PV_SETTINGS_ID, enabled=False, ai_enabled=True)
+        db.add(row)
+        await db.flush()
+    return row
+
+
+def settings_dict(row: PrivateChatSetting) -> Dict[str, Any]:
+    return {
+        "enabled": bool(row.enabled),
+        "ai_enabled": bool(row.ai_enabled),
+        "open_access": bool(getattr(row, "open_access", True)),
+        "downloader_enabled": bool(getattr(row, "downloader_enabled", True)),
+        "web_search_enabled": bool(getattr(row, "web_search_enabled", True)),
+        "canned_enabled": bool(getattr(row, "canned_enabled", True)),
+        "nontext_reply_enabled": bool(getattr(row, "nontext_reply_enabled", True)),
+        "download_gate_enabled": bool(getattr(row, "download_gate_enabled", False)),
+        "download_gate_text": getattr(row, "download_gate_text", None),
+        "updated_by": row.updated_by,
+        "updated_at": _iso(row.updated_at),
+    }
+
+
+async def update_settings(
+    db: AsyncSession,
+    *,
+    enabled: Optional[bool] = None,
+    ai_enabled: Optional[bool] = None,
+    open_access: Optional[bool] = None,
+    downloader_enabled: Optional[bool] = None,
+    web_search_enabled: Optional[bool] = None,
+    canned_enabled: Optional[bool] = None,
+    nontext_reply_enabled: Optional[bool] = None,
+    download_gate_enabled: Optional[bool] = None,
+    download_gate_text: Optional[str] = None,
+    updated_by: Optional[str] = None,
+    commit: bool = True,
+) -> Dict[str, Any]:
+    row = await get_settings_row(db)
+    if enabled is not None:
+        row.enabled = bool(enabled)
+    if ai_enabled is not None:
+        row.ai_enabled = bool(ai_enabled)
+    if open_access is not None:
+        row.open_access = bool(open_access)
+    if downloader_enabled is not None:
+        row.downloader_enabled = bool(downloader_enabled)
+    if web_search_enabled is not None:
+        row.web_search_enabled = bool(web_search_enabled)
+    if canned_enabled is not None:
+        row.canned_enabled = bool(canned_enabled)
+    if nontext_reply_enabled is not None:
+        row.nontext_reply_enabled = bool(nontext_reply_enabled)
+    if download_gate_enabled is not None:
+        row.download_gate_enabled = bool(download_gate_enabled)
+    if download_gate_text is not None:
+        cleaned = str(download_gate_text).strip()[:4000]
+        row.download_gate_text = cleaned or None
+    if updated_by:
+        row.updated_by = str(updated_by)[:100]
+    if commit:
+        await db.commit()
+        await db.refresh(row)
+        sync_bridge_pv_config_from_db(row, await _contacts_for_bridge(db))
+    else:
+        await db.flush()
+    return settings_dict(row)
+
+
+async def _contacts_for_bridge(db: AsyncSession) -> List[PrivateChatContact]:
+    rows = (
+        await db.execute(
+            select(PrivateChatContact).order_by(PrivateChatContact.created_at.asc())
+        )
+    ).scalars().all()
+    return list(rows)
+
+
+def _pv_bridge_payload(
+    row: Optional[PrivateChatSetting], contacts: List[PrivateChatContact]
+) -> Dict[str, Any]:
+    return {
+        "enabled": bool(row.enabled) if row is not None else False,
+        "open_access": bool(getattr(row, "open_access", True)) if row is not None else True,
+        "updated_at": _now().isoformat(),
+        "users": [
+            {
+                "user_id": str(contact.user_id),
+                "peer_id": str(contact.peer_id or contact.user_id),
+                "first_name": contact.first_name,
+                "last_name": contact.last_name,
+                "username": contact.username,
+                "enabled": bool(contact.enabled),
+            }
+            for contact in contacts
+            if contact.enabled
+            and not bool(getattr(contact, "blocked", False))
+            and str(contact.user_id).isdigit()
+        ],
+        "blocked": [
+            str(contact.user_id)
+            for contact in contacts
+            if bool(getattr(contact, "blocked", False)) and str(contact.user_id).isdigit()
+        ],
+    }
+
+
+def sync_bridge_pv_config_from_db(
+    row: Optional[PrivateChatSetting], contacts: List[PrivateChatContact]
+) -> bool:
+    """Write the local allowlist file the bridge reads each poll loop."""
+
+    payload = _pv_bridge_payload(row, contacts)
+    ok = bridge_service.write_json(bridge_service.bridge_pv_config_path(), payload)
+    if not ok:
+        logger.warning("Writing PV bridge config failed: %s", bridge_service.bridge_pv_config_path())
+    return ok
+
+
+async def sync_bridge_pv_config(db: AsyncSession) -> bool:
+    row = await get_settings_row(db)
+    contacts = await _contacts_for_bridge(db)
+    return sync_bridge_pv_config_from_db(row, contacts)
+
+
+def contact_dict(contact: PrivateChatContact) -> Dict[str, Any]:
+    name = " ".join(
+        part for part in (contact.first_name, contact.last_name) if part
+    ).strip()
+    return {
+        "id": contact.id,
+        "user_id": contact.user_id,
+        "peer_id": contact.peer_id,
+        "first_name": contact.first_name,
+        "last_name": contact.last_name,
+        "username": contact.username,
+        "display_name": name or (f"@{contact.username}" if contact.username else contact.user_id),
+        "note": contact.note,
+        "enabled": bool(contact.enabled),
+        "blocked": bool(getattr(contact, "blocked", False)),
+        "auto_discovered": bool(getattr(contact, "auto_discovered", False)),
+        "download_approved": bool(getattr(contact, "download_approved", False)),
+        "download_gate_status": str(getattr(contact, "download_gate_status", "none") or "none"),
+        "download_gate_note": getattr(contact, "download_gate_note", None),
+        "download_gate_requested_at": _iso(getattr(contact, "download_gate_requested_at", None)),
+        "download_gate_decided_at": _iso(getattr(contact, "download_gate_decided_at", None)),
+        "download_gate_decided_by": getattr(contact, "download_gate_decided_by", None),
+        "added_by": contact.added_by,
+        "subscription_plan": subscriptions.pv_plan_code(contact),
+        "subscription_plan_explicit": bool(getattr(contact, "subscription_plan", None)),
+        "last_message_at": _iso(contact.last_message_at),
+        "created_at": _iso(contact.created_at),
+    }
+
+
+def _clean_username(value: Any) -> Optional[str]:
+    raw = str(value or "").strip().lstrip("@")
+    return raw[:120] or None
+
+
+def _clean_name(value: Any) -> Optional[str]:
+    raw = " ".join(str(value or "").split())
+    return raw[:120] or None
+
+
+def _find_dialog(
+    db_dialogs: List[Dict[str, Any]], *, user_id: str, username: Optional[str]
+) -> Optional[Dict[str, Any]]:
+    wanted_uname = (username or "").lstrip("@").casefold()
+    for dialog in db_dialogs:
+        if not isinstance(dialog, dict):
+            continue
+        d_uid = str(dialog.get("user_id") or dialog.get("peer_id") or "").strip()
+        if user_id and d_uid == user_id:
+            return dialog
+        d_uname = str(dialog.get("username") or "").lstrip("@").casefold()
+        if wanted_uname and d_uname and d_uname == wanted_uname:
+            return dialog
+    return None
+
+
+async def add_contact(
+    db: AsyncSession,
+    *,
+    user_id: Optional[str] = None,
+    username: Optional[str] = None,
+    first_name: Optional[str] = None,
+    last_name: Optional[str] = None,
+    note: Optional[str] = None,
+    added_by: Optional[str] = None,
+    commit: bool = True,
+) -> Dict[str, Any]:
+    """Add/update an allowlisted PV user from a numeric id or @username.
+
+    Discovered private dialogs come only from the signed-in bridge session
+    (``state["pv_dialogs"]``).  An explicit numeric positive user id is also
+    accepted; non-numeric references must match a discovered private dialog,
+    so random group/channel links are never added by accident.
+    """
+
+    raw_id = str(user_id or "").strip()
+    uname = _clean_username(username)
+    if raw_id.startswith("@"):
+        uname = uname or _clean_username(raw_id)
+        raw_id = ""
+    dialogs = [
+        d
+        for d in (bridge_service.read_bridge_state().get("pv_dialogs") or [])
+        if isinstance(d, dict)
+    ]
+    dialog = _find_dialog(dialogs, user_id=raw_id if raw_id.isdigit() else "", username=uname)
+    if raw_id and not raw_id.isdigit():
+        return {"ok": False, "error": "invalid_user_id", "message": "شناسه کاربر پیوی باید عددی مثبت باشد یا از فهرست گفتگوهای کشف‌شده انتخاب شود."}
+    if raw_id.isdigit():
+        uid = raw_id
+    elif dialog is not None:
+        uid = str(dialog.get("user_id") or dialog.get("peer_id") or "").strip()
+    else:
+        return {"ok": False, "error": "user_not_found", "message": "این نام کاربری در گفتگوهای پیوی کشف‌شده از ایتا وب پیدا نشد؛ می‌توانید شناسه عددی کاربر را وارد کنید."}
+    if not uid.isdigit() or int(uid) <= 0:
+        return {"ok": False, "error": "invalid_user_id", "message": "شناسه کاربر پیوی باید عددی مثبت باشد."}
+
+    meta = dialog or {}
+    existing = (
+        await db.execute(select(PrivateChatContact).where(PrivateChatContact.user_id == uid))
+    ).scalar_one_or_none()
+    if existing is None:
+        existing = PrivateChatContact(
+            user_id=uid,
+            peer_id=uid,
+            added_by=(str(added_by)[:100] if added_by else None),
+        )
+        db.add(existing)
+    existing.peer_id = uid
+    existing.enabled = True
+    first = _clean_name(first_name) or _clean_name(meta.get("first_name") or meta.get("first_name"))
+    last = _clean_name(last_name) or _clean_name(meta.get("last_name"))
+    if not (first or last):
+        title = _clean_name(meta.get("title") or meta.get("name"))
+        if title:
+            parts = title.split(" ", 1)
+            first = parts[0][:120]
+            last = parts[1][:120] if len(parts) > 1 else None
+    if first and not existing.first_name:
+        existing.first_name = first
+    if last and not existing.last_name:
+        existing.last_name = last
+    found_uname = uname or _clean_username(meta.get("username"))
+    if found_uname and not existing.username:
+        existing.username = found_uname
+    if note is not None:
+        existing.note = str(note).strip()[:500] or None
+    await db.flush()
+    if commit:
+        await db.commit()
+        await db.refresh(existing)
+        row = await get_settings_row(db)
+        sync_bridge_pv_config_from_db(row, await _contacts_for_bridge(db))
+    return {"ok": True, "contact": contact_dict(existing)}
+
+
+async def update_contact(
+    db: AsyncSession,
+    contact_id: str,
+    *,
+    enabled: Optional[bool] = None,
+    blocked: Optional[bool] = None,
+    note: Optional[str] = None,
+    first_name: Optional[str] = None,
+    last_name: Optional[str] = None,
+    username: Optional[str] = None,
+    commit: bool = True,
+) -> Dict[str, Any]:
+    contact = await db.get(PrivateChatContact, contact_id)
+    if contact is None:
+        return {"ok": False, "error": "not_found", "message": "کاربر لیست پیوی پیدا نشد."}
+    if enabled is not None:
+        contact.enabled = bool(enabled)
+    if blocked is not None:
+        contact.blocked = bool(blocked)
+    if note is not None:
+        contact.note = str(note).strip()[:500] or None
+    if first_name is not None:
+        contact.first_name = _clean_name(first_name)
+    if last_name is not None:
+        contact.last_name = _clean_name(last_name)
+    if username is not None:
+        contact.username = _clean_username(username)
+    await db.flush()
+    if commit:
+        await db.commit()
+        await db.refresh(contact)
+        row = await get_settings_row(db)
+        sync_bridge_pv_config_from_db(row, await _contacts_for_bridge(db))
+    return {"ok": True, "contact": contact_dict(contact)}
+
+
+async def delete_contact(db: AsyncSession, contact_id: str, *, commit: bool = True) -> Dict[str, Any]:
+    contact = await db.get(PrivateChatContact, contact_id)
+    if contact is None:
+        return {"ok": False, "error": "not_found", "message": "کاربر لیست پیوی پیدا نشد."}
+    # Explicit child deletes keep SQLite (FK pragma often off) and PostgreSQL
+    # consistent with the migration's ON DELETE CASCADE.
+    await db.execute(delete(PrivateChatMessage).where(PrivateChatMessage.contact_id == contact.id))
+    await db.execute(delete(PvDownloadItem).where(PvDownloadItem.contact_id == contact.id))
+    await db.execute(delete(PvDownloadRequest).where(PvDownloadRequest.contact_id == contact.id))
+    await db.delete(contact)
+    await db.flush()
+    if commit:
+        await db.commit()
+        row = await get_settings_row(db)
+        sync_bridge_pv_config_from_db(row, await _contacts_for_bridge(db))
+    return {"ok": True, "contact_id": contact_id}
+
+
+# ---------------------------------------------------------------------------
+# Dashboard serialization
+# ---------------------------------------------------------------------------
+
+
+def download_request_dict(request: PvDownloadRequest) -> Dict[str, Any]:
+    entries = request.entries if isinstance(request.entries, dict) else {}
+    items = entries.get("entries") if isinstance(entries.get("entries"), list) else []
+    return {
+        "id": request.id,
+        "contact_id": request.contact_id,
+        "user_id": request.user_id,
+        "peer_id": request.peer_id,
+        "status": request.status,
+        "source_kind": request.source_kind,
+        "source_ref": request.source_ref,
+        "source_title": request.source_title,
+        "extractor": request.extractor,
+        "entry_count": len(items),
+        "entries": items[:50],
+        "selected": request.selected if isinstance(request.selected, list) else [],
+        "quality": request.quality,
+        "caption_lang": request.caption_lang,
+        "caption_mode": request.caption_mode,
+        "total_items": int(request.total_items or 0),
+        "done_items": int(request.done_items or 0),
+        "failed_items": int(request.failed_items or 0),
+        "error": request.error,
+        "created_at": _iso(request.created_at),
+        "updated_at": _iso(request.updated_at),
+    }
+
+
+def download_item_dict(item: PvDownloadItem) -> Dict[str, Any]:
+    return {
+        "id": item.id,
+        "request_id": item.request_id,
+        "user_id": item.user_id,
+        "peer_id": item.peer_id,
+        "position": int(item.position or 0),
+        "source_url": item.source_url,
+        "title": item.title,
+        "duration_seconds": item.duration_seconds,
+        "is_short": bool(item.is_short),
+        "quality": item.quality,
+        "caption_lang": item.caption_lang,
+        "caption": item.caption,
+        "file_name": item.file_name,
+        "mime_type": item.mime_type,
+        "size_bytes": item.size_bytes,
+        "status": item.status,
+        "outbox_item_id": item.outbox_item_id,
+        "result_detail": item.result_detail or {},
+        "sent_at": _iso(item.sent_at),
+        "error": item.error,
+        "created_at": _iso(item.created_at),
+    }
+
+
+def message_dict(msg: PrivateChatMessage) -> Dict[str, Any]:
+    return {
+        "id": msg.id,
+        "contact_id": msg.contact_id,
+        "user_id": msg.user_id,
+        "peer_id": msg.peer_id,
+        "direction": msg.direction,
+        "message_id": msg.message_id,
+        "reply_to_message_id": msg.reply_to_message_id,
+        "message_type": msg.message_type,
+        "text": msg.text,
+        "media": msg.media or {},
+        "status": msg.status,
+        "intent": msg.intent,
+        "error": msg.error,
+        "created_at": _iso(msg.created_at),
+    }
+
+
+# ---------------------------------------------------------------------------
+# Download condition / gate (admin-authored, manually approved)
+# ---------------------------------------------------------------------------
+
+
+def download_gate_required(settings_row: PrivateChatSetting) -> bool:
+    return bool(getattr(settings_row, "download_gate_enabled", False))
+
+
+def download_gate_condition(settings_row: PrivateChatSetting) -> str:
+    text = str(getattr(settings_row, "download_gate_text", "") or "").strip()
+    return text or "برای فعال شدن دانلود باید شرایطی که مدیر تعیین کرده را کامل کنی."
+
+
+def contact_download_allowed(settings_row: PrivateChatSetting, contact: PrivateChatContact) -> bool:
+    """Whether this contact may start downloads right now.
+
+    When the gate is off everyone is allowed; when it is on, only an admin
+    approval (``download_approved``) unlocks the downloader for that user.
+    """
+
+    if not download_gate_required(settings_row):
+        return True
+    return bool(getattr(contact, "download_approved", False))
+
+
+def _gate_pending_message(settings_row: PrivateChatSetting) -> str:
+    condition = download_gate_condition(settings_row)
+    return (
+        "🔒 برای استفاده از قابلیت دانلود، ابتدا باید این شرط را کامل کنی:\n\n"
+        f"«{condition}»\n\n"
+        "بعد از انجام، همینجا یک پیام بفرست تا درخواستت برای بررسی و تأیید مدیر "
+        "ثبت شود. پس از تأیید مدیر، امکان دانلود برایت فعال میشود."
+    )
+
+
+async def register_download_gate_request(
+    db: AsyncSession, contact: PrivateChatContact, note: Optional[str]
+) -> None:
+    """Put this contact in the dashboard's pending-approval queue."""
+
+    contact.download_gate_status = "pending"
+    contact.download_gate_requested_at = _now()
+    if note:
+        contact.download_gate_note = str(note).strip()[:1000] or None
+    await db.flush()
+
+
+async def decide_download_gate(
+    db: AsyncSession,
+    contact_id: str,
+    *,
+    approve: bool,
+    decided_by: Optional[str] = None,
+    note: Optional[str] = None,
+    commit: bool = True,
+) -> Dict[str, Any]:
+    """Approve/reject a user's download request (dashboard action)."""
+
+    contact = await db.get(PrivateChatContact, contact_id)
+    if contact is None:
+        return {"ok": False, "error": "not_found", "message": "کاربر پیوی پیدا نشد."}
+    contact.download_approved = bool(approve)
+    contact.download_gate_status = "approved" if approve else "rejected"
+    contact.download_gate_decided_at = _now()
+    contact.download_gate_decided_by = (str(decided_by)[:100] if decided_by else None)
+    if note is not None:
+        contact.download_gate_note = str(note).strip()[:1000] or contact.download_gate_note
+    await db.flush()
+    if commit:
+        await db.commit()
+        await db.refresh(contact)
+    # Notify the user of the outcome (queued to the bridge outbox only).
+    try:
+        if approve:
+            text = (
+                "✅ درخواست دانلود شما تأیید شد. از این پس میتوانی لینک/کانال را بفرستی "
+                "تا دانلود کنیم."
+            )
+        else:
+            text = (
+                "❌ درخواست دانلود شما تأیید نشد. اگر شرط را انجام دادهاید دوباره پیام "
+                "بفرستید تا برای بررسی ثبت شود."
+            )
+        bridge_service.enqueue_private_text(int(contact.peer_id or contact.user_id), text)
+    except Exception as exc:  # pragma: no cover - queue guard
+        logger.debug("Gate decision notify failed: %s", exc)
+    return {"ok": True, "contact": contact_dict(contact)}
+
+
+async def pending_gate_contacts(db: AsyncSession) -> List[PrivateChatContact]:
+    rows = (
+        await db.execute(
+            select(PrivateChatContact)
+            .where(PrivateChatContact.download_gate_status == "pending")
+            .order_by(PrivateChatContact.download_gate_requested_at.asc())
+        )
+    ).scalars().all()
+    return list(rows)
+
+
+# ---------------------------------------------------------------------------
+# Ready / canned messages (dashboard-authored, broadcast on an interval)
+# ---------------------------------------------------------------------------
+
+
+def canned_dict(row: PvCannedMessage) -> Dict[str, Any]:
+    return {
+        "id": row.id,
+        "title": row.title,
+        "text": row.text,
+        "interval_minutes": int(row.interval_minutes or 60),
+        "enabled": bool(row.enabled),
+        "last_sent_at": _iso(row.last_sent_at),
+        "next_run_at": _iso(row.next_run_at),
+        "sent_count": int(row.sent_count or 0),
+        "last_error": row.last_error,
+        "created_by": row.created_by,
+        "created_at": _iso(row.created_at),
+        "updated_at": _iso(row.updated_at),
+    }
+
+
+async def list_canned_messages(db: AsyncSession) -> List[PvCannedMessage]:
+    rows = (
+        await db.execute(
+            select(PvCannedMessage).order_by(PvCannedMessage.created_at.desc())
+        )
+    ).scalars().all()
+    return list(rows)
+
+
+async def save_canned_message(
+    db: AsyncSession,
+    *,
+    message_id: Optional[str] = None,
+    title: Optional[str] = None,
+    text: Optional[str] = None,
+    interval_minutes: Optional[int] = None,
+    enabled: Optional[bool] = None,
+    created_by: Optional[str] = None,
+    commit: bool = True,
+) -> Dict[str, Any]:
+    row = await db.get(PvCannedMessage, message_id) if message_id else None
+    if message_id and row is None:
+        return {"ok": False, "error": "not_found", "message": "پیام آماده پیدا نشد."}
+    if row is None:
+        row = PvCannedMessage(enabled=False, interval_minutes=60, text="")
+        db.add(row)
+    if title is not None:
+        row.title = str(title).strip()[:200] or None
+    if text is not None:
+        cleaned = str(text).strip()[:4000]
+        if not cleaned:
+            return {"ok": False, "error": "empty_text", "message": "متن پیام آماده لازم است."}
+        row.text = cleaned
+    if interval_minutes is not None:
+        row.interval_minutes = max(1, min(int(interval_minutes), 43200))
+    if enabled is not None:
+        row.enabled = bool(enabled)
+    if created_by and not row.created_by:
+        row.created_by = str(created_by)[:100]
+    # A freshly enabled message with no schedule should run at the next cycle.
+    if row.enabled and row.next_run_at is None:
+        row.next_run_at = _now()
+    if not row.enabled:
+        row.next_run_at = None
+    await db.flush()
+    if commit:
+        await db.commit()
+        await db.refresh(row)
+    return {"ok": True, "message": canned_dict(row)}
+
+
+async def delete_canned_message(
+    db: AsyncSession, message_id: str, *, commit: bool = True
+) -> Dict[str, Any]:
+    row = await db.get(PvCannedMessage, message_id)
+    if row is None:
+        return {"ok": False, "error": "not_found", "message": "پیام آماده پیدا نشد."}
+    await db.delete(row)
+    await db.flush()
+    if commit:
+        await db.commit()
+    return {"ok": True, "message_id": message_id}
+
+
+async def process_due_canned_messages(db: AsyncSession, *, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """Send every enabled ready-message that is due to all active PV users.
+
+    Delivery is queued to the bridge outbox only (never claimed as delivered);
+    the schedule advances by the message's own interval regardless of how many
+    contacts were reachable, so a slow/unavailable bridge cannot wedge it.
+    """
+
+    row = await get_settings_row(db)
+    if not row.enabled or not bool(getattr(row, "canned_enabled", True)):
+        return {"sent": 0, "skipped": "disabled"}
+    moment = now or _now()
+    due = (
+        await db.execute(
+            select(PvCannedMessage)
+            .where(
+                PvCannedMessage.enabled.is_(True),
+                PvCannedMessage.next_run_at.is_not(None),
+                PvCannedMessage.next_run_at <= moment,
+            )
+            .order_by(PvCannedMessage.next_run_at.asc())
+        )
+    ).scalars().all()
+    if not due:
+        return {"sent": 0}
+    contacts = [
+        c
+        for c in await _contacts_for_bridge(db)
+        if c.enabled
+        and not bool(getattr(c, "blocked", False))
+        and bool(subscriptions.pv_feature(c, "canned", default=False))
+    ]
+    sent_total = 0
+    for message in due:
+        text = str(message.text or "").strip()
+        delivered = 0
+        if text and contacts:
+            for contact in contacts:
+                if not str(contact.user_id).isdigit():
+                    continue
+                try:
+                    result = bridge_service.enqueue_private_text(
+                        int(contact.peer_id or contact.user_id), text
+                    )
+                    if result.get("queued"):
+                        delivered += 1
+                except Exception as exc:  # pragma: no cover - queue guard
+                    logger.debug("Canned enqueue failed for %s: %s", contact.user_id, exc)
+        message.last_sent_at = moment
+        message.sent_count = int(message.sent_count or 0) + delivered
+        message.last_error = None if delivered else "no_reachable_contacts"
+        interval = max(1, int(message.interval_minutes or 60))
+        message.next_run_at = moment + timedelta(minutes=interval)
+        sent_total += delivered
+    await db.flush()
+    return {"sent": sent_total, "messages": len(due)}
+
+
+# ---------------------------------------------------------------------------
+# PV media downloader (interactive quality/language menu)
+# ---------------------------------------------------------------------------
+
+
+async def _auto_register_contact(
+    db: AsyncSession, user_id: str, payload: Any
+) -> PrivateChatContact:
+    """Auto-register a newly discovered open-access PV sender."""
+
+    contact = PrivateChatContact(
+        user_id=user_id,
+        peer_id=user_id,
+        first_name=_clean_name(getattr(payload, "first_name", None)),
+        last_name=_clean_name(getattr(payload, "last_name", None)),
+        username=_clean_username(getattr(payload, "username", None)),
+        enabled=True,
+        auto_discovered=True,
+        added_by="pv-open-access",
+    )
+    db.add(contact)
+    await db.flush()
+    return contact
+
+
+async def _active_download_request(
+    db: AsyncSession, contact: PrivateChatContact
+) -> Optional[PvDownloadRequest]:
+    return (
+        await db.execute(
+            select(PvDownloadRequest)
+            .where(
+                PvDownloadRequest.contact_id == contact.id,
+                PvDownloadRequest.status.in_(PV_MENU_STATUSES),
+            )
+            .order_by(PvDownloadRequest.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+def _entry_line(index: int, entry: Dict[str, Any]) -> str:
+    duration = pv_downloader._fmt_duration(entry.get("duration"))
+    tag = " · شورت" if entry.get("is_short") else ""
+    head = f"«{str(entry.get('title') or 'بدون عنوان')[:80]}»"
+    tail = f" ({duration})" if duration else ""
+    return f"{index}) {head}{tail}{tag}"
+
+
+def _quality_menu_text(max_height: Optional[int] = None) -> str:
+    ceiling = int(max_height or settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
+    lines = ["🎚 کیفیت را انتخاب کن:"]
+    for i, (_, label) in enumerate(subscriptions.quality_options_for(ceiling), start=1):
+        lines.append(f"{i}) {label}")
+    lines.append("شماره یا نام گزینه را بفرست (مثال: «2» یا «720»). برای لغو «لغو».")
+    return "\n".join(lines)
+
+
+def _parts_menu_text() -> str:
+    cap = int(settings.PV_DOWNLOAD_PART_MAX_MB or 20)
+    return (
+        f"📦 محدودیت ارسال ویدیوی ایتا حدود {cap} مگابایت است. پست‌های بلندتر از این، "
+        "به‌صورت خودکار «پارت‌پارت» ارسال می‌شوند.\n"
+        "پارت‌ها را چطور تقسیم کنم؟\n"
+        "۱) خودکار (به‌اندازهٔ لازم تقسیم شود تا هر پارت زیر سقف بماند)\n"
+        "۲) بر اساس مدت زمان — مثال: «15 دقیقه»\n"
+        "۳) بر اساس حجم — مثال: «18 مگ»\n"
+        f"شماره، یا مستقیم مثل «10 دقیقه» / «18 مگ» / «خودکار» را بفرست "
+        f"(هر پارت همیشه زیر {cap} مگ نگه داشته می‌شود). برای لغو «لغو»."
+    )
+
+
+def _language_menu_text() -> str:
+    lines = ["🌐 زبان کپشن را انتخاب کن (اختیاری):"]
+    for i, (_, label) in enumerate(pv_downloader.LANGUAGE_OPTIONS, start=1):
+        lines.append(f"{i}) {label}")
+    lines.append("شماره را بفرست (مثال: «1») یا برای گذشتن/بدون کپشن «رد کردن». برای لغو «لغو».")
+    return "\n".join(lines)
+
+
+def _kind_menu_text() -> str:
+    lines = ["🎞 چه نوع محتوایی می‌خواهی؟"]
+    for i, (_, label) in enumerate(pv_downloader.KIND_OPTIONS, start=1):
+        lines.append(f"{i}) {label}")
+    lines.append("شماره را بفرست (مثال: «1»). برای لغو «لغو».")
+    return "\n".join(lines)
+
+
+def _download_intro_text() -> str:
+    """Short Persian instructions shown before the download selection starts.
+
+    Always prepended to the first menu so the user knows they can either send a
+    topic (search) or a channel/post link with its platform (YouTube/Instagram).
+    """
+
+    return (
+        "🎬 راهنمای دانلود رسانه\n"
+        "می‌توانی یکی از این دو کار را انجام دهی:\n"
+        "۱) فقط «موضوع/نام» را بفرست (مثلاً «سرودهای حماسی») تا در یوتیوب برایت جست‌وجو کنم.\n"
+        "۲) یا «لینک کانال/پست» را همراه با پلتفرم بفرست (یوتیوب یا اینستاگرام) تا پست‌هایش را بیاورم.\n"
+        "سپس نوع محتوا (شورت/بلند)، تعداد پست‌ها، کیفیت و بقیهٔ گزینه‌ها را می‌پرسم."
+    )
+
+
+def _with_intro(text: str) -> str:
+    return f"{_download_intro_text()}\n\n{text}"
+
+
+def _count_menu_text(request: PvDownloadRequest) -> str:
+    entries = _request_entries(request)
+    total = max(1, len(entries))
+    lines = [f"🔢 چند پست آخر را می‌خواهی؟ (۱ تا {total})"]
+    lines.append(
+        "مثال: «5» برای ۵ پست آخر؛ «20 تا 50» یا «1,3-5» برای شماره‌های خاص؛ «همه» برای همه."
+    )
+    # List the found posts (newest first) so the user can pick a range, but cap
+    # the preview so the message stays within the Eitaa length limit.
+    preview_limit = min(len(entries), 30)
+    for i, entry in enumerate(entries[:preview_limit], start=1):
+        lines.append(_entry_line(i, entry))
+    if len(entries) > preview_limit:
+        lines.append(f"… و {len(entries) - preview_limit} پست دیگر (برای همه «همه» را بفرست).")
+    lines.append("برای لغو «لغو» را بفرست.")
+    return "\n".join(lines)
+
+
+def _header_menu_text() -> str:
+    return (
+        "🔗 آیا پیش از فرستادن هر فایل، یک پیام شامل عنوان و لینک پست ارسال شود؟\n"
+        "۱) بله (عنوان + لینک قبل از فایل)\n"
+        "۲) نه (فقط خود فایل)\n"
+        "شماره یا «بله/نه» را بفرست. برای لغو «لغو»."
+    )
+
+
+def _destination_menu_text() -> str:
+    return (
+        "📤 آیا فایل‌ها به یک گروه/کانال مقصد ارسال شوند؟\n"
+        "۱) بله (نام/لینک گروه یا کانال مقصد را می‌پرسم)\n"
+        "۲) نه، همین پیوی خودت\n"
+        "شماره یا «بله/نه» را بفرست. برای لغو «لغو»."
+    )
+
+
+def _destination_link_text() -> str:
+    return (
+        "📌 برای ارسال به گروه/کانال مقصد، ابتدا حساب ربات (HERBIE) را داخل آن "
+        "گروه/کانال اضافه کنید (برای کانال باید به‌عنوان ادمین با اجازهٔ ارسال اضافه شوم). "
+        "سپس لینک یا آیدی (@username) یا شناسهٔ عددیِ همان گروه/کانال را همین‌جا بفرستید.\n"
+        "اگر همین حالا ربات را اضافه کردید، چند لحظه صبر کنید و دوباره لینک را بفرستید. "
+        "برای لغو «لغو»."
+    )
+
+
+def _tag_menu_text() -> str:
+    return (
+        "🏷 متنی که می‌خواهی زیر کپشن بگذارم (تگ/امضا/هشتگ‌ها) را بفرست.\n"
+        "برای بدون تگ «بدون تگ» را بفرست. برای لغو «لغو»."
+    )
+
+
+_YES_WORDS = {"1", "۱", "بله", "اره", "آره", "بلی", "yes", "y", "true", "بعد", "باشه"}
+_NO_WORDS = {"2", "۲", "نه", "خیر", "no", "n", "false", "نمیخوام", "نمی‌خواهم"}
+_SKIP_WORDS = {
+    "رد", "رد کردن", "ردکن", "skip", "پیشفرض", "پیش فرض", "بدون", "بدون کپشن",
+    "فرقی ندارد", "فرقی نداره", "هیچ", "هیچکدام", "هیچ کدام",
+}
+# Destination link/username patterns (Eitaa public links and @usernames).
+_GROUP_LINK_RE = re.compile(
+    r"(?:eitaa\.com/|eitaa\.me/|eitaa\.ir/|@)([A-Za-z0-9_]{3,})", re.IGNORECASE
+)
+
+
+def _yesno(text: str) -> Optional[bool]:
+    raw = _normalize_persian(text).casefold().strip()
+    if raw in _YES_WORDS:
+        return True
+    if raw in _NO_WORDS:
+        return False
+    return None
+
+
+def _is_skip(text: str) -> bool:
+    return _normalize_persian(text).casefold() in {
+        _normalize_persian(w).casefold() for w in _SKIP_WORDS
+    }
+
+
+_AUTO_PARTS_WORDS = {
+    "1", "۱", "خودکار", "auto", "اتومات", "اتوماتیک", "خودم", "پیشفرض",
+    "پیش فرض", "تقسیم خودکار", "هیچ", "فرقی ندارد", "فرقی نداره",
+}
+_MB_PART_MARKERS = ("مگ", "mb", "mbyte", "megabyte")
+_MIN_PART_MARKERS = ("دقیقه", "دقیقهای", "دقیقه ای", "دقیقە", "min", "minute", "دقیقه‌ای")
+
+
+def _needs_part_question(request: PvDownloadRequest) -> bool:
+    """Ask the part-size question only when the selection is (or may be) long.
+
+    Short posts are never asked: a file over the cap is still split
+    automatically.  A user who explicitly picked the «long» kind (or sent a
+    single long video link) is asked how to divide the parts.
+    """
+
+    entries = request.entries if isinstance(request.entries, dict) else {}
+    if str(entries.get("kind") or "").strip().lower() == "long":
+        return True
+    return bool(entries.get("single_long"))
+
+
+def _resolve_parts(text: str) -> Optional[Dict[str, Any]]:
+    """Parse the part-size answer into a mode dict.
+
+    Returns ``{"part_mode": "auto"}``, ``{"part_mode": "minutes",
+    "part_minutes": N}``, ``{"part_mode": "mb", "part_mb": N}`` or an ``{"ask":
+    ...}`` hint when a bare menu number is sent; ``None`` when unparsable.
+    """
+
+    raw = _normalize_persian(text).casefold().strip()
+    if not raw:
+        return None
+    if raw in _AUTO_PARTS_WORDS:
+        return {"part_mode": "auto"}
+    if raw in {"2", "۲"}:
+        return {"ask": "minutes"}
+    if raw in {"3", "۳"}:
+        return {"ask": "mb"}
+    cap = max(1, int(settings.PV_DOWNLOAD_PART_MAX_MB or 20))
+    match = re.search(r"(\d+(?:[.,]\d+)?)", raw)
+    if not match:
+        return None
+    try:
+        value = float(match.group(1).replace(",", "."))
+    except ValueError:
+        return None
+    has_mb = any(marker in raw for marker in _MB_PART_MARKERS)
+    has_min = any(marker in raw for marker in _MIN_PART_MARKERS)
+    if has_mb and not has_min:
+        return {"part_mode": "mb", "part_mb": min(max(value, 1.0), float(cap))}
+    if has_min and not has_mb:
+        return {
+            "part_mode": "minutes",
+            "part_minutes": min(max(value, 1.0), 600.0),
+        }
+    # A bare number is treated as minutes (the most intuitive reading).
+    return {"part_mode": "minutes", "part_minutes": min(max(value, 1.0), 600.0)}
+
+
+def _destination_keys(link: str) -> Dict[str, str]:
+    """Extract candidate username / numeric peer keys from a destination link."""
+
+    raw = _normalize_persian(link).strip()
+    keys = {"raw": raw, "username": "", "peer": ""}
+    username = ""
+    match = _GROUP_LINK_RE.search(str(link or ""))
+    if match:
+        username = match.group(1)
+    elif raw.startswith("@") and len(raw) > 1:
+        username = raw.lstrip("@").strip()
+    elif re.fullmatch(r"[A-Za-z0-9_]{3,}", raw):
+        username = raw
+    if username.casefold() in {"joinchat", "addstickers", "join", "invite"}:
+        # Invite/join links have no public username to match; fall back to an
+        # exact peer/title match, otherwise fail honestly.
+        username = ""
+    keys["username"] = username
+    numeric = re.sub(r"[^\d-]", "", raw)
+    if re.fullmatch(r"-?\d{4,}", numeric or ""):
+        keys["peer"] = numeric
+    return keys
+
+
+def _dest_from_dialog(dialog: Dict[str, Any]) -> Dict[str, Any]:
+    return {
+        "ok": True,
+        "peer_id": str(dialog.get("peer_id") or "").strip(),
+        "title": str(dialog.get("title") or "").strip(),
+        "type": str(dialog.get("type") or "group"),
+        "username": dialog.get("username"),
+    }
+
+
+def resolve_destination(link: str) -> Dict[str, Any]:
+    """Resolve a destination link/username/title to a bridge dialog peer id.
+
+    Uses ONLY the signed-in bridge's live dialog list (groups/channels the bot
+    is already a member of); it never invents a peer.  The caller is expected
+    to have told the user to add the bot to the target first.
+    """
+
+    state = bridge_service.read_bridge_state()
+    dialogs = [d for d in (state.get("dialogs") or []) if isinstance(d, dict)]
+    keys = _destination_keys(link)
+    uname = keys["username"].casefold()
+    if uname:
+        for dialog in dialogs:
+            if str(dialog.get("username") or "").lstrip("@").casefold() == uname:
+                return _dest_from_dialog(dialog)
+    if keys["peer"]:
+        for dialog in dialogs:
+            if str(dialog.get("peer_id") or "").strip() == keys["peer"]:
+                return _dest_from_dialog(dialog)
+    raw = keys["raw"].casefold()
+    if raw and not raw.startswith("http") and not raw.startswith("@"):
+        for dialog in dialogs:
+            if str(dialog.get("title") or "").strip().casefold() == raw:
+                return _dest_from_dialog(dialog)
+    return {
+        "ok": False,
+        "error": "destination_not_found",
+        "dialogs_available": len(dialogs),
+    }
+
+
+_KIND_SHORT_WORDS = ("shorts", "شورت", "short")
+_KIND_LONG_WORDS = ("long", "لانگ", "بلند", "ویدیو بلند")
+_KIND_ANY_WORDS = ("هر دو", "هردو", "both", "همه")
+
+
+def _kind_hint(text: str) -> Optional[str]:
+    low = _normalize_persian(text).casefold()
+    if not low:
+        return None
+    if any(word in low for word in _KIND_ANY_WORDS):
+        return "any"
+    if any(word in low for word in _KIND_SHORT_WORDS):
+        return "short"
+    if any(word in low for word in _KIND_LONG_WORDS):
+        return "long"
+    return None
+
+
+def _request_entries(request: PvDownloadRequest) -> List[Dict[str, Any]]:
+    raw = (request.entries or {}).get("entries") or []
+    return [e for e in raw if isinstance(e, dict)]
+
+
+def _resolve_count(text: str, entries: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Resolve the user's count/selection into a concrete entry list.
+
+    Accepts ``5`` (the 5 newest), ``1,3-5`` / ``همه`` (explicit indices on the
+    discovered+filtered list) — never invents entries.
+    """
+
+    if not entries:
+        return []
+    raw = _normalize_persian(text).casefold()
+    if raw in {"همه", "همش", "all", "کل", "هرهمه"}:
+        return list(entries)
+    has_range = bool(re.search(r"\d+\s*(?:-|–|—|تا|to)\s*\d+", raw))
+    if "," in raw or has_range:
+        picked = _parse_selection(text, len(entries))
+        if not picked:
+            return []
+        return [entries[i - 1] for i in picked if 1 <= i <= len(entries)]
+    match = re.search(r"\d+", raw)
+    if not match:
+        return []
+    count = int(match.group(0))
+    if count <= 0:
+        return []
+    return entries[: min(count, len(entries))]
+
+
+def _is_cancel(text: str) -> bool:
+    low = _normalize_persian(text).casefold()
+    return low in {_normalize_persian(w).casefold() for w in _CANCEL_WORDS}
+
+
+def _is_help_request(text: str) -> bool:
+    """True only for an exact ``کمک``/``HELP``-style match (never partial)."""
+
+    low = _normalize_persian(text).casefold()
+    return low in {_normalize_persian(w).casefold() for w in _HELP_WORDS}
+
+
+def _help_text(settings_row: PrivateChatSetting) -> str:
+    """Short Persian guide for the PV chatbot and media downloader."""
+
+    lines = [
+        "🧭 راهنمای هربی در پیوی",
+        "من دستیار هوشمند این حساب هستم. اینها کارهایی است که می‌توانم انجام دهم:",
+    ]
+    if bool(getattr(settings_row, "ai_enabled", True)):
+        lines.append(
+            "۱) 💬 گفتگو/چت‌بات: هر سؤال یا پیامی بفرستی با هوش مصنوعی محلی جواب می‌دهم "
+            "و در صورت نیاز موضوع‌های روز را در وب جست‌وجو می‌کنم."
+        )
+    else:
+        lines.append("۱) 💬 گفتگو/چت‌بات: در حال حاضر غیرفعال است.")
+    if bool(getattr(settings_row, "downloader_enabled", False)) and bool(settings.PV_DOWNLOADER_ENABLED):
+        lines.append(
+            "۲) 🎬 دانلود ویدیو: لینک یوتیوب/اینستاگرام (یا هر سایتی که yt-dlp پشتیبانی می‌کند) "
+            "یا نام کانال را بفرست؛ من یک «فرم دانلود» می‌پرسم: "
+            "نوع (شورت/ویدیوی بلند)، تعداد پست‌های آخر (حتی بیش از ۱۰؛ مثلاً «20 تا 50»)، "
+            "کیفیت، نحوهٔ تقسیم پارت‌ها برای ویدیوهای بلند (خودکار/بر اساس دقیقه/بر اساس مگ)، "
+            "زبان کپشن (اختیاری)، اینکه پیام لینک قبل از فایل بیاید یا نه (اختیاری)، "
+            "مقصد (همین پیوی یا یک گروه/کانال) و متن تگ. "
+            "سپس لینک‌ها را خودم برمی‌دارم، با yt-dlp دانلود می‌کنم، کپشنِ همراه ایموجی "
+            "می‌سازم، تگ را زیر آن می‌گذارم و پست را می‌فرستم."
+        )
+        lines.append(
+            "۳) ✍️ کپشن و لینک (اختیاری): در فرم می‌توانی زبان کپشن را انتخاب کنی یا «رد کنی» "
+            "(بدون کپشن)، و انتخاب کنی که پیامِ عنوان+لینک پیش از فایل ارسال شود یا نه؛ متن تگ هم زیر کپشن قرار می‌گیرد."
+        )
+        lines.append(
+            "۴) 📤 مقصد ارسال (اختیاری): می‌توانی فایل‌ها را به یک گروه/کانال بفرستی. "
+            "برای این کار اول ربات (HERBIE) را داخل آن گروه/کانال اضافه کن (برای کانال باید "
+            "ادمین با اجازهٔ ارسال باشم)، سپس لینک/آیدی آن را در فرم بفرست تا مقصد ثبت شود."
+        )
+        lines.append(
+            "۵) 📦 پارت‌پارت‌کردن: ایتا ویدیوی بزرگ‌تر از حدود ۲۰ مگابایت را نمی‌پذیرد؛ "
+            "هر پست بزرگ‌تر از این حد **به‌صورت اجباری** به چند پارت تقسیم و پشت‌سرهم ارسال "
+            "می‌شود. برای ویدیوهای بلند، در فرم می‌پرسم که پارت‌ها بر اساس چند «دقیقه» یا چند "
+            "«مگ» باشد (یا «خودکار») و هر پارت همیشه زیر سقف ۲۰ مگ نگه داشته می‌شود."
+        )
+    else:
+        lines.append("۲) 🎬 دانلود ویدیو: در حال حاضر غیرفعال است.")
+    if bool(getattr(settings_row, "download_gate_enabled", False)):
+        lines.append(
+            "🔒 شرط دانلود: برای فعال شدن دانلود باید شرطی که مدیر تعیین کرده را کامل کنی و "
+            "مدیر درخواستت را تأیید کند."
+        )
+    lines.append(
+        "مثال دانلود: «پست‌های https://www.youtube.com/@Kanal رو دانلود کن، بخش Shorts» یا "
+        "«دانلود https://youtu.be/XXXX» یا «پست‌های اینستاگرام https://instagram.com/Page». "
+        "برای لغو کار جاری «لغو» را بفرست."
+    )
+    lines.append(
+        "📎 پیام‌های غیرمتنی (عکس/ویدیو/فایل/صوت) تحلیل نمی‌شوند؛ برای ارسال فایل از "
+        "«دانلود ویدیو» استفاده کن."
+    )
+    return "\n".join(lines)
+
+
+def _parse_selection(text: str, count: int) -> Optional[List[int]]:
+    raw = _normalize_persian(text).casefold()
+    if raw in {"همه", "همش", "all", "کل", "هرهمه"}:
+        return list(range(1, count + 1))
+    tokens = re.findall(r"\d+\s*(?:-|–|—|تا|to)\s*\d+|\d+", raw)
+    picked: List[int] = []
+    for token in tokens:
+        parts = re.split(r"[-–—]|تا|to", token, maxsplit=1)
+        if len(parts) == 2:
+            try:
+                start, end = int(parts[0].strip()), int(parts[1].strip())
+            except ValueError:
+                continue
+            if start > end:
+                start, end = end, start
+            picked.extend(i for i in range(start, end + 1) if 1 <= i <= count)
+        else:
+            try:
+                value = int(parts[0].strip())
+            except ValueError:
+                continue
+            if 1 <= value <= count:
+                picked.append(value)
+    seen: List[int] = []
+    for value in picked:
+        if value not in seen:
+            seen.append(value)
+    return seen or None
+
+
+def _match_option(text: str, options: List[Tuple[str, str]]) -> Optional[str]:
+    raw = _normalize_persian(text).casefold()
+    if not raw:
+        return None
+    for i, (key, label) in enumerate(options, start=1):
+        if raw == str(i):
+            return key
+    for key, label in options:
+        kl = key.casefold()
+        if raw == kl or raw == _normalize_persian(label).casefold() or kl in raw:
+            return key
+    return None
+
+
+async def _start_download_request(
+    db: AsyncSession,
+    contact: PrivateChatContact,
+    text: str,
+    settings_row: PrivateChatSetting,
+) -> Tuple[str, str]:
+    """Resolve the link/channel the user sent and return the selection menu."""
+
+    if not settings_row.downloader_enabled or not settings.PV_DOWNLOADER_ENABLED:
+        return ("قابلیت دانلود در پیوی غیرفعال است.", "downloader_disabled")
+    status = pv_downloader.tool_status()
+    if not status.get("yt_dlp_available"):
+        return (
+            "⚠️ ابزار دانلود (yt-dlp) روی سرور نصب نیست؛ فعلاً امکان دانلود نیست.",
+            "downloader_unavailable",
+        )
+    # Optional admin download condition (gate): a user must be approved before
+    # any download starts.  The request is queued for manual dashboard review.
+    if download_gate_required(settings_row) and not contact_download_allowed(
+        settings_row, contact
+    ):
+        if contact.download_gate_status not in {"pending", "approved"}:
+            await register_download_gate_request(db, contact, text)
+        return (_gate_pending_message(settings_row), "download_gate_pending")
+    # Subscription plan for this user: caps quality, monthly post count and
+    # which download features are available.
+    plan_code = subscriptions.pv_plan_code(contact)
+    feats = subscriptions.pv_features(plan_code)
+    plan_title = subscriptions.PV_PLANS[plan_code]["title_fa"]
+    used = await subscriptions.pv_posts_used_this_month(db, contact.user_id)
+    try:
+        limit = int(subscriptions.pv_monthly_limit(contact))
+    except (TypeError, ValueError):
+        limit = 0
+    remaining = max(0, limit - used) if limit else 0
+    if limit and remaining <= 0:
+        return (
+            f"🔒 سقف ماهانهٔ دانلود پلن «{plan_title}» پر شده است ({used} از {limit} پست). "
+            "برای ادامه پلن بالاتری بگیر یا ماه بعد دوباره تلاش کن.",
+            "download_quota_exceeded",
+        )
+    try:
+        plan_max_height = int(feats.get("max_height") or settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
+    except (TypeError, ValueError):
+        plan_max_height = int(settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
+    url = pv_downloader.extract_url(text)
+    kind_hint = _kind_hint(text)
+    platform = pv_downloader.detect_platform(url or text)
+    if platform == "instagram" and not feats.get("instagram", True):
+        return (
+            f"ℹ️ پلن «{plan_title}» دانلود اینستاگرام را شامل نمی‌شود؛ برای آن پلن بالاتری لازم است.",
+            "download_instagram_locked",
+        )
+    request = PvDownloadRequest(
+        contact_id=contact.id,
+        user_id=contact.user_id,
+        peer_id=contact.peer_id or contact.user_id,
+        status="awaiting_kind",
+        source_kind="url" if url else "search",
+        source_ref=url or text[:500],
+        selected=[],
+        entries={"kind": kind_hint} if kind_hint else {},
+    )
+    if url:
+        probe = await pv_downloader.probe_kind(url, kind=kind_hint or "any")
+    elif platform == "instagram":
+        # Instagram cannot be searched by topic; a link is required.
+        return (
+            "برای اینستاگرام باید لینک پست/کانال را بفرستی (اینستاگرام جست‌وجو بر اساس "
+            "موضوع ندارد). مثال: «پست‌های https://instagram.com/Page».",
+            "download_instagram_needs_link",
+        )
+    else:
+        probe = await pv_downloader.search(text)
+    if not probe.get("ok"):
+        return (
+            "⚠️ " + str(probe.get("message") or "دریافت اطلاعات این لینک ناموفق بود."),
+            "download_probe_failed",
+        )
+    entries = [e for e in (probe.get("entries") or []) if isinstance(e, dict)]
+    if not entries:
+        return ("⚠️ هیچ پستی در این لینک پیدا نشد.", "download_no_entries")
+    request.entries = {
+        "entries": entries,
+        "plan": plan_code,
+        "max_height": plan_max_height,
+        "caption_style": str(feats.get("smart_caption") or "smart"),
+        "quota_remaining": remaining,
+    }
+    if kind_hint:
+        request.entries["kind"] = kind_hint
+    if platform:
+        request.entries["platform"] = platform
+    request.source_title = probe.get("title")
+    request.extractor = probe.get("extractor")
+    request.total_items = len(entries)
+    db.add(request)
+    await db.flush()
+    if probe.get("kind") == "video" or len(entries) == 1:
+        # A single item: kind/count are moot; jump straight to quality.
+        request.entries["chosen"] = entries
+        if not bool(entries[0].get("is_short")):
+            # A single long video (no kind menu was shown) still gets the
+            # part-size question, since it may exceed the upload cap.
+            request.entries["single_long"] = True
+        request.status = "awaiting_quality"
+        return (_with_intro(_quality_menu_text(plan_max_height)), "download_quality_menu")
+    if kind_hint:
+        request.status = "awaiting_count"
+        return (_with_intro(_count_menu_text(request)), "download_count_menu")
+    request.status = "awaiting_kind"
+    return (_with_intro(_kind_menu_text()), "download_kind_menu")
+
+
+async def _handle_download_menu(
+    db: AsyncSession,
+    contact: PrivateChatContact,
+    request: PvDownloadRequest,
+    text: str,
+) -> Tuple[str, str]:
+    if _is_cancel(text):
+        request.status = "cancelled"
+        request.error = "توسط کاربر لغو شد."
+        return ("دانلود لغو شد. ✅", "download_cancelled")
+
+    entries = _request_entries(request)
+    meta = request.entries if isinstance(request.entries, dict) else {}
+    plan_code = str(meta.get("plan") or subscriptions.pv_plan_code(contact))
+    feats = subscriptions.pv_features(plan_code)
+    caption_style = str(meta.get("caption_style") or feats.get("smart_caption") or "smart")
+    try:
+        plan_max_height = int(meta.get("max_height") or settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
+    except (TypeError, ValueError):
+        plan_max_height = int(settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
+    remaining = meta.get("quota_remaining")
+    if not isinstance(remaining, int):
+        remaining = None
+
+    # -- plan-aware step routing -------------------------------------------
+    def _commit_items() -> Tuple[str, str]:
+        request.entries = dict(request.entries or {})
+        if feats.get("header_tag", True):
+            request.entries.setdefault("header", True)
+        else:
+            request.entries["header"] = False
+        chosen = request.entries.get("chosen")
+        if not isinstance(chosen, list) or not chosen:
+            chosen = entries
+        chosen = [e for e in chosen if isinstance(e, dict)]
+        requested_count = len(chosen)
+        if remaining is not None and remaining >= 0:
+            chosen = chosen[: max(0, remaining)]
+        quality = request.quality or "best"
+        if caption_style == "none":
+            lang = "off"
+        else:
+            lang = request.caption_lang or "fa"
+        count = 0
+        for position, entry in enumerate(chosen, start=1):
+            db.add(
+                PvDownloadItem(
+                    request_id=request.id,
+                    contact_id=contact.id,
+                    user_id=contact.user_id,
+                    peer_id=contact.peer_id or contact.user_id,
+                    position=position,
+                    source_url=str(entry.get("url") or "")[:2000] or None,
+                    source_id=str(entry.get("id") or "")[:160] or None,
+                    title=str(entry.get("title") or "")[:300] or None,
+                    duration_seconds=entry.get("duration"),
+                    is_short=bool(entry.get("is_short")),
+                    quality=quality,
+                    caption_lang=lang,
+                    status="pending",
+                )
+            )
+            count += 1
+        request.status = "downloading"
+        request.total_items = count
+        destination = request.entries.get("destination")
+        if isinstance(destination, dict) and destination.get("peer_id"):
+            target_note = (
+                f"و ارسال به مقصد «{destination.get('title') or destination.get('peer_id')}»"
+            )
+        else:
+            target_note = "و ارسال به همین پیوی"
+        quota_note = ""
+        if remaining is not None and 0 <= remaining < requested_count:
+            quota_note = f" (به‌خاطر سقف ماهانهٔ پلن فقط {count} پست مجاز بود)"
+        return (
+            f"⬇️ دانلود {count} مورد با کیفیت «{quality}» آغاز شد {target_note}.{quota_note} "
+            "هر فایل پس از دانلود با کپشن (و تگ انتخابی) ارسال می‌شود "
+            "(ارسال فقط با نتیجهٔ واقعی پل تأیید می‌شود؛ در صورت خطای «Too Many Requests» "
+            "دانلود موقتاً متوقف و پس از رفع محدودیت ادامه می‌یابد).",
+            "download_started",
+        )
+
+    def _goto_tag() -> Tuple[str, str]:
+        if not feats.get("header_tag", True):
+            return _commit_items()
+        request.status = "awaiting_tag"
+        return (_tag_menu_text(), "download_tag_menu")
+
+    def _goto_destination() -> Tuple[str, str]:
+        if not feats.get("destination", True):
+            return _goto_tag()
+        request.status = "awaiting_destination"
+        return (_destination_menu_text(), "download_destination_menu")
+
+    def _goto_header() -> Tuple[str, str]:
+        if not feats.get("header_tag", True):
+            return _goto_destination()
+        request.status = "awaiting_header"
+        return (_header_menu_text(), "download_header_menu")
+
+    def _goto_language() -> Tuple[str, str]:
+        if caption_style == "none":
+            return _goto_header()
+        request.status = "awaiting_language"
+        return (_language_menu_text(), "download_language_menu")
+
+    if request.status == "awaiting_kind":
+        kind = _match_option(text, pv_downloader.KIND_OPTIONS)
+        if not kind:
+            return (
+                "گزینهٔ معتبری انتخاب نشد؛ یکی از شماره‌های منو را بفرست.",
+                "download_kind_invalid",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["kind"] = kind
+        # Re-resolve the channel's matching tab (YouTube shorts vs. videos).
+        source_ref = str(request.source_ref or "").strip()
+        if request.source_kind == "url" and source_ref:
+            resolved = await pv_downloader.probe_kind(source_ref, kind=kind)
+            if resolved.get("ok"):
+                request.entries["entries"] = [
+                    e for e in (resolved.get("entries") or []) if isinstance(e, dict)
+                ]
+                if resolved.get("title"):
+                    request.source_title = resolved.get("title")
+        entries = _request_entries(request)
+        if not entries:
+            request.status = "awaiting_kind"
+            return (
+                "⚠️ برای این گزینه پستی پیدا نشد؛ گزینهٔ دیگری را انتخاب کن.",
+                "download_kind_empty",
+            )
+        request.status = "awaiting_count"
+        return (_count_menu_text(request), "download_count_menu")
+    if request.status in {"awaiting_count", "awaiting_selection"}:
+        chosen = _resolve_count(text, entries)
+        if not chosen:
+            return (
+                "تعداد/شمارهٔ معتبری داده نشد. مثال: «5» یا «1,3-5» یا «همه». برای لغو «لغو».",
+                "download_count_invalid",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["chosen"] = chosen
+        request.selected = list(range(1, len(chosen) + 1))
+        request.status = "awaiting_quality"
+        return (_quality_menu_text(plan_max_height), "download_quality_menu")
+    if request.status == "awaiting_quality":
+        quality = _match_option(text, subscriptions.quality_options_for(plan_max_height))
+        if not quality:
+            return (
+                "کیفیت معتبری انتخاب نشد؛ یکی از شماره‌های منو را بفرست.",
+                "download_quality_invalid",
+            )
+        request.quality = quality
+        if feats.get("part_split", True) and _needs_part_question(request):
+            request.status = "awaiting_parts"
+            return (_parts_menu_text(), "download_parts_menu")
+        return _goto_language()
+    if request.status == "awaiting_parts":
+        parts = _resolve_parts(text)
+        if parts is None:
+            return (
+                "گزینهٔ تقسیم معتبر نبود. «خودکار» یا مثلاً «15 دقیقه» یا «18 مگ» را بفرست. "
+                "برای لغو «لغو».",
+                "download_parts_invalid",
+            )
+        if parts.get("ask") == "minutes":
+            return (
+                "⏱ هر پارت چند دقیقه باشد؟ مثال: «15 دقیقه» را بفرست.",
+                "download_parts_ask_minutes",
+            )
+        if parts.get("ask") == "mb":
+            cap = int(settings.PV_DOWNLOAD_PART_MAX_MB or 20)
+            return (
+                f"📦 هر پارت چند مگ باشد؟ (حداکثر {cap}) مثال: «18 مگ» را بفرست.",
+                "download_parts_ask_mb",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["part_mode"] = str(parts.get("part_mode") or "auto")
+        if parts.get("part_minutes"):
+            request.entries["part_minutes"] = parts["part_minutes"]
+        if parts.get("part_mb"):
+            request.entries["part_mb"] = parts["part_mb"]
+        request.status = "awaiting_language"
+        return (_language_menu_text(), "download_language_menu")
+    if request.status == "awaiting_language":
+        lang = _match_option(text, pv_downloader.LANGUAGE_OPTIONS)
+        if not lang and _is_skip(text):
+            lang = "off"
+        if not lang:
+            return (
+                "زبان معتبری انتخاب نشد؛ شمارهٔ منو یا «رد کردن» را بفرست.",
+                "download_language_invalid",
+            )
+        request.caption_lang = lang
+        return _goto_header()
+    if request.status == "awaiting_header":
+        choice = _yesno(text)
+        if choice is None:
+            return ("لطفاً «بله» یا «نه» را بفرست.", "download_header_invalid")
+        request.entries = dict(request.entries or {})
+        request.entries["header"] = bool(choice)
+        return _goto_destination()
+    if request.status == "awaiting_destination":
+        choice = _yesno(text)
+        if choice is None:
+            return ("لطفاً «بله» یا «نه» را بفرست.", "download_destination_invalid")
+        request.entries = dict(request.entries or {})
+        if not choice:
+            request.entries.pop("destination", None)
+            return _goto_tag()
+        request.status = "awaiting_destination_link"
+        return (_destination_link_text(), "download_destination_link_menu")
+    if request.status == "awaiting_destination_link":
+        resolved = resolve_destination(text)
+        if not resolved.get("ok"):
+            return (
+                "⚠️ این مقصد را در گفتگوهای ربات پیدا نکردم. مطمئن شوید ربات را به آن "
+                "گروه/کانال اضافه کرده‌اید و لینک/آیدی درست را فرستاده‌اید، سپس دوباره بفرستید. "
+                "برای لغو «لغو».",
+                "download_destination_not_found",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["destination"] = {
+            "peer_id": resolved["peer_id"],
+            "title": resolved.get("title"),
+            "type": resolved.get("type"),
+            "username": resolved.get("username"),
+        }
+        request.status = "awaiting_tag"
+        return (
+            f"✅ مقصد ثبت شد: «{resolved.get('title') or resolved['peer_id']}».\n"
+            + _tag_menu_text(),
+            "download_tag_menu",
+        )
+    if request.status == "awaiting_tag":
+        raw_tag = _normalize_persian(text).casefold()
+        tag = "" if raw_tag in {"بدون تگ", "بدونتگ", "no tag", "notag", "-", "هیچ"} else text.strip()[:500]
+        request.entries = dict(request.entries or {})
+        request.entries["tag"] = tag
+        return _commit_items()
+    return ("این درخواست قابل ادامه نیست؛ دوباره لینک را بفرست.", "download_menu_unknown")
+
+
+# ---------------------------------------------------------------------------
+# Inbound processing
+# ---------------------------------------------------------------------------
+
+
+def _event_key(payload: Dict[str, Any], user_id: str) -> str:
+    mid = str(payload.get("bridge_mid") or payload.get("message_id") or "").strip()
+    if not mid:
+        seed = f"{user_id}:{payload.get('text') or ''}:{payload.get('date') or ''}"
+        mid = hashlib.sha256(seed.encode("utf-8")).hexdigest()[:32]
+    return f"pv:{user_id}:{mid}"[:200]
+
+
+def _media_summary(media: Any) -> Dict[str, Any]:
+    raw = media if isinstance(media, dict) else {}
+    out: Dict[str, Any] = {}
+    for key in (
+        "kind", "mime", "mime_type", "filename", "file_name", "size", "width",
+        "height", "duration", "doc_id", "media_key",
+    ):
+        if raw.get(key) is not None:
+            value = raw.get(key)
+            if isinstance(value, str):
+                value = value[:200]
+            out[key] = value
+    return out
+
+
+def _normalize_persian(text: str) -> str:
+    value = str(text or "").replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    value = re.sub(r"[\u064B-\u065F\u0670]", "", value)
+    value = re.sub(r"\s+", " ", value).strip()
+    value = re.sub(r"[.!؟?،,؛;:]+$", "", value).strip()
+    return value
+
+
+async def _record_message(
+    db: AsyncSession,
+    contact: PrivateChatContact,
+    *,
+    direction: str,
+    text: str,
+    message_id: Optional[str] = None,
+    reply_to: Optional[str] = None,
+    message_type: str = "text",
+    media: Optional[Dict[str, Any]] = None,
+    status: str = "received",
+    intent: Optional[str] = None,
+    error: Optional[str] = None,
+) -> PrivateChatMessage:
+    msg = PrivateChatMessage(
+        contact_id=contact.id,
+        user_id=contact.user_id,
+        peer_id=contact.peer_id or contact.user_id,
+        direction=direction,
+        message_id=str(message_id)[:128] if message_id is not None else None,
+        reply_to_message_id=str(reply_to)[:128] if reply_to is not None else None,
+        message_type=message_type or "text",
+        text=str(text or "")[:4000],
+        media=dict(media or {}),
+        status=status,
+        intent=intent,
+        error=scrub_text(error, limit=300) if error else None,
+    )
+    db.add(msg)
+    await db.flush()
+    return msg
+
+
+async def _load_chat_history(
+    db: AsyncSession, contact: PrivateChatContact
+) -> List[Dict[str, str]]:
+    limit = max(2, int(settings.AI_CONTEXT_MAX_MESSAGES or 20))
+    cutoff = _now() - timedelta(hours=max(1, int(settings.AI_CONTEXT_TTL_HOURS or 24)))
+    rows = (
+        await db.execute(
+            select(PrivateChatMessage)
+            .where(
+                PrivateChatMessage.contact_id == contact.id,
+                PrivateChatMessage.intent == PV_CHAT_INTENT,
+                PrivateChatMessage.created_at >= cutoff,
+            )
+            .order_by(PrivateChatMessage.created_at.desc())
+            .limit(limit)
+        )
+    ).scalars().all()
+    history: List[Dict[str, str]] = []
+    for row in reversed(rows):
+        role = "user" if row.direction == "in" else "assistant"
+        if row.text and row.text.strip():
+            history.append({"role": role, "content": row.text[:2000]})
+    return history
+
+
+def _pv_system_prompt(contact: PrivateChatContact) -> str:
+    name = " ".join(part for part in (contact.first_name, contact.last_name) if part).strip()
+    label = name or (f"@{contact.username}" if contact.username else contact.user_id)
+    return (
+        "تو «هربی» هستی؛ دستیار هوشمند و صمیمی این حساب در ایتا. این گفتگو یک "
+        "«پیوی» (چت خصوصی) در ایتا است.\n"
+        f"کاربر مجاز این پیوی: {label}.\n"
+        "قواعد این پیوی:\n"
+        "۱) فقط به فارسی و کوتاه، دقیق و مفید پاسخ بده.\n"
+        "۲) تو در پیوی دسترسی مدیریت گروه، قفل/باز کردن، حذف پیام، تغییر عنوان، "
+        "قوانین گروه یا ارسال به گروه/کانال را نداری؛ اگر کاربر چنین چیزی خواست، "
+        "صادقانه بگو که این کارها فقط در گروه و توسط مدیران انجام می‌شود.\n"
+        "۳) برای موضوع‌های روز، اخبار جدید، اطلاعات نامطمئن یا هر چیزی که به جستجوی "
+        "وب نیاز دارد، از ابزار web_search استفاده کن و اگر نتیجه‌ای نبود صادقانه بگو.\n"
+        "۴) اگر کاربر خواست ویدیو/پست از یوتیوب، اینستاگرام یا هر سایتی دانلود شود، فقط "
+        "کافی است لینک یا نام کانال را بفرستد؛ سیستم خودش منوی انتخاب پست، کیفیت و زبان "
+        "کپشن را نشان می‌دهد. تو خودت دانلود نمی‌کنی و فقط راهنمایی کن.\n"
+        "۵) هرگز اطلاعات حساس یا حدس‌های ساختگی را به‌عنوان واقعیت ارائه نده.\n"
+        "۶) اگر کاربر «کمک» یا «HELP» فرستاد، راهنمای کارها (چت، دانلود ویدیو، "
+        "کپشن‌نویسی) برایش ارسال می‌شود؛ تو خودت کوتاه راهنمایی کن.\n"
+        + IDENTITY_PROMPT
+    )
+
+
+async def _ai_chat_reply(
+    db: AsyncSession,
+    engine: Any,
+    contact: PrivateChatContact,
+    history: List[Dict[str, str]],
+    text: str,
+    *,
+    enable_web_search: bool = True,
+) -> Tuple[str, Dict[str, Any]]:
+    if not getattr(engine, "enabled", True):
+        return (
+            "هوش مصنوعی محلی (Ollama) در حال حاضر غیرفعال است؛ بعداً دوباره تلاش کن.",
+            {"ai": False, "reason": "disabled"},
+        )
+    messages = build_messages(_pv_system_prompt(contact), history, text)
+    tools = [
+        item
+        for item in TOOL_DEFINITIONS
+        if isinstance(item, dict)
+        and isinstance(item.get("function"), dict)
+        and item["function"].get("name") == "web_search"
+    ]
+    if not enable_web_search:
+        tools = []
+    tool_trace: List[Dict[str, Any]] = []
+    reply = ""
+    can_tools = bool(tools) and callable(getattr(engine, "chat_with_tools", None))
+    try:
+        if can_tools:
+            max_rounds = max(1, min(3, int(settings.AI_AGENT_MAX_TOOL_ROUNDS or 3)))
+            resp = None
+            for round_index in range(max_rounds):
+                resp = await engine.chat_with_tools(
+                    messages,
+                    tools,
+                    temperature=0.3,
+                    max_tokens=int(settings.AI_MAX_TOKENS or 800),
+                )
+                calls = getattr(resp, "tool_calls", None) or []
+                if not calls:
+                    reply = str(getattr(resp, "text", "") or "").strip()
+                    break
+                assistant_msg: Dict[str, Any] = {
+                    "role": "assistant",
+                    "content": getattr(resp, "text", "") or "",
+                    "tool_calls": [
+                        {
+                            "id": call.get("id") or f"call_{i + 1}",
+                            "type": "function",
+                            "function": {
+                                "name": call.get("name") or "",
+                                "arguments": json.dumps(
+                                    call.get("arguments") or {}, ensure_ascii=False
+                                ),
+                            },
+                        }
+                        for i, call in enumerate(calls)
+                    ],
+                }
+                messages.append(assistant_msg)
+                for call in calls:
+                    tool_name = str(call.get("name") or "")
+                    tool_args = call.get("arguments") if isinstance(call.get("arguments"), dict) else {}
+                    if tool_name != "web_search":
+                        outcome = {
+                            "ok": False,
+                            "message": "این ابزار در پیوی در دسترس نیست.",
+                            "detail": {"error": "tool_not_allowed_in_pv"},
+                            "actions": [],
+                        }
+                    else:
+                        try:
+                            outcome = await execute_tool(
+                                db,
+                                None,  # type: ignore[arg-type] - web_search accepts no group
+                                None,
+                                tool_name,
+                                tool_args,
+                                allow_management=False,
+                            )
+                        except Exception as exc:  # pragma: no cover - defensive
+                            logger.warning("PV web_search failed: %s", exc)
+                            outcome = {
+                                "ok": False,
+                                "message": f"جستجوی وب ناموفق بود: {str(exc)[:200]}",
+                                "detail": {"error": "search_failed"},
+                                "actions": [],
+                            }
+                    tool_trace.append(
+                        {
+                            "name": tool_name,
+                            "ok": bool(outcome.get("ok")),
+                            "arguments": tool_args,
+                        }
+                    )
+                    messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id") or "",
+                            "name": tool_name,
+                            "content": json.dumps(
+                                {
+                                    "ok": bool(outcome.get("ok")),
+                                    "message": outcome.get("message") or "",
+                                    "detail": outcome.get("detail") or {},
+                                },
+                                ensure_ascii=False,
+                            ),
+                        }
+                    )
+                if round_index == max_rounds - 1:
+                    resp = None
+            if not reply and resp is not None:
+                reply = str(getattr(resp, "text", "") or "").strip()
+        else:
+            reply = await engine.chat(
+                messages,
+                temperature=0.3,
+                max_tokens=int(settings.AI_MAX_TOKENS or 800),
+            )
+    except AIUnavailable as exc:
+        return (
+            f"ارتباط با هوش مصنوعی محلی برقرار نشد: {str(exc)[:250]}",
+            {"ai": False, "tool_calls": tool_trace},
+        )
+    except Exception as exc:
+        logger.exception("PV AI chat failed")
+        return (
+            f"پاسخ‌دهی هوش مصنوعی ناموفق بود: {str(exc)[:200]}",
+            {"ai": False, "tool_calls": tool_trace},
+        )
+    reply = str(reply or "").strip()
+    if not reply:
+        reply = "متأسفانه پاسخی دریافت نشد؛ لطفاً دوباره تلاش کن."
+    return reply, {"ai": True, "tool_calls": tool_trace}
+
+
+async def process_private_event(
+    db: AsyncSession,
+    peer_ref: str,
+    payload: Any,
+    engine: Any,
+) -> Dict[str, Any]:
+    """Process one inbound PV webhook payload from the local bridge.
+
+    Always returns a JSON-serializable result for the bridge; the bridge is
+    responsible for sending ``reply`` back as a real reply in the same positive
+    peer chat.  Non-allowlisted senders are ignored with no reply.
+    """
+
+    result: Dict[str, Any] = {
+        "ok": True,
+        "private_chat": True,
+        "handled": False,
+        "ignored": False,
+        "intent": None,
+        "reply": "",
+        "actions": [],
+        "sent_to_group": False,
+        "detail": {},
+    }
+    user_id = str(getattr(payload, "peer_id", None) or peer_ref or getattr(payload, "user_id", None) or "").strip()
+    sender_id = str(getattr(payload, "user_id", None) or "").strip()
+    if not user_id.isdigit() or int(user_id) <= 0:
+        result.update({"ignored": True, "detail": {"reason": "invalid_peer"}})
+        return result
+    # A positive persistent peer id in Eitaa/Telegram is the user id; require
+    # the sender to match it so a crafted payload cannot impersonate a user.
+    if sender_id and sender_id != user_id:
+        result.update({"ignored": True, "detail": {"reason": "sender_mismatch"}})
+        return result
+    if getattr(payload, "private_chat", True) is not True:
+        result.update({"ignored": True, "detail": {"reason": "not_private_chat"}})
+        return result
+
+    settings_row = await get_settings_row(db)
+    if not settings_row.enabled:
+        result.update(
+            {"handled": False, "ignored": True, "detail": {"reason": "private_chat_disabled"}}
+        )
+        return result
+    contact = (
+        await db.execute(select(PrivateChatContact).where(PrivateChatContact.user_id == user_id))
+    ).scalar_one_or_none()
+    if contact is not None and bool(getattr(contact, "blocked", False)):
+        result.update(
+            {"handled": False, "ignored": True, "detail": {"reason": "blocked"}}
+        )
+        return result
+    open_access = bool(getattr(settings_row, "open_access", True))
+    if contact is not None and not contact.enabled and not open_access:
+        result.update(
+            {"handled": False, "ignored": True, "detail": {"reason": "not_allowlisted"}}
+        )
+        return result
+    if contact is None:
+        if not open_access:
+            result.update(
+                {"handled": False, "ignored": True, "detail": {"reason": "not_allowlisted"}}
+            )
+            return result
+        # Open access: any sender who messages the account becomes a chatbot
+        # user (auto-registered so the dashboard can still block/list them).
+        contact = await _auto_register_contact(db, user_id, payload)
+        await db.flush()
+        sync_bridge_pv_config_from_db(settings_row, await _contacts_for_bridge(db))
+    if not contact.enabled:
+        contact.enabled = True
+
+    await pv_downloader.reconcile_download_items(db, user_id=user_id, commit=True)
+
+    event_key = _event_key(payload.model_dump() if hasattr(payload, "model_dump") else {}, user_id)
+    duplicate = (
+        await db.execute(select(ProcessedEvent).where(ProcessedEvent.event_key == event_key))
+    ).scalar_one_or_none()
+    if duplicate is not None:
+        result.update({"handled": False, "ignored": True, "detail": {"reason": "duplicate"}})
+        return result
+
+    text = str(getattr(payload, "text", "") or "").strip()[: int(settings.PRIVATE_CHAT_MAX_MESSAGE_CHARS or 4000)]
+    message_type = str(getattr(payload, "message_type", "") or "text").strip().lower() or "text"
+    media_meta = _media_summary(getattr(payload, "media", None))
+    reply_to = None
+    reply_obj = getattr(payload, "reply_to", None)
+    if reply_obj is not None:
+        reply_to = getattr(reply_obj, "message_id", None)
+    source_message = await _record_message(
+        db,
+        contact,
+        direction="in",
+        text=text,
+        message_id=getattr(payload, "bridge_mid", None) or getattr(payload, "message_id", None),
+        reply_to=reply_to,
+        message_type=message_type,
+        media=media_meta,
+        status="received",
+        intent="inbound",
+    )
+    contact.last_message_at = _now()
+    await db.commit()
+
+    allowed, retry_after = await check_rate_limit(
+        f"private-chat:{user_id}",
+        int(settings.RATE_LIMIT_PRIVATE_CHAT_PER_MINUTE or 20),
+        60,
+        db=db,
+    )
+    if not allowed:
+        reply = (
+            f"تعداد پیام‌های شما زیاد است؛ لطفاً {retry_after} ثانیه دیگر دوباره تلاش کن."
+        )
+        await _record_message(
+            db, contact, direction="out", text=reply, status="returned_to_bridge",
+            intent="rate_limited", reply_to=source_message.message_id,
+        )
+        db.add(ProcessedEvent(event_key=event_key, event_type="private_message", result={"intent": "rate_limited"}))
+        await db.commit()
+        result.update({"handled": True, "intent": "rate_limited", "reply": reply})
+        return result
+
+    reply = ""
+    intent = "chat"
+    out_status = "returned_to_bridge"
+    detail: Dict[str, Any] = {"message_type": message_type}
+
+    if message_type not in {"text", ""}:
+        if bool(getattr(settings_row, "nontext_reply_enabled", True)) and bool(
+            subscriptions.pv_feature(contact, "nontext_reply", default=True)
+        ):
+            reply = (
+                "در پیوی فعلاً فقط گفتگوی متنی پشتیبانی می‌شود؛ برای عکس، ویدیو، فایل، "
+                "صوت یا استیکر پاسخی ارائه نمی‌شود. برای گرفتن فایل، از قابلیت «دانلود "
+                "ویدیو» استفاده کن (لینک یا نام کانال را بفرست)."
+            )
+            intent = "unsupported_media"
+        else:
+            reply = ""
+            intent = "nontext_locked"
+    else:
+        if not text:
+            reply = "متن پیام خالی است."
+            intent = "empty"
+        else:
+            active_download = await _active_download_request(db, contact)
+            # While a download request is pending manual approval, keep the
+            # dashboard review note fresh with the user's latest message.
+            if (
+                download_gate_required(settings_row)
+                and not contact_download_allowed(settings_row, contact)
+                and str(getattr(contact, "download_gate_status", "none")) == "pending"
+                and active_download is None
+            ):
+                contact.download_gate_note = text[:1000]
+                await db.flush()
+            _creator_defence = creator_guard_reply(text)
+            if _creator_defence is not None:
+                reply = _creator_defence
+                intent = "creator_guard"
+            elif _is_help_request(text):
+                reply = _help_text(settings_row)
+                intent = "help"
+            elif active_download is not None:
+                reply, intent = await _handle_download_menu(db, contact, active_download, text)
+                detail["download_request_id"] = active_download.id
+                detail["download_status"] = active_download.status
+            elif settings_row.downloader_enabled and pv_downloader.looks_like_download_request(text):
+                reply, intent = await _start_download_request(db, contact, text, settings_row)
+            elif not settings_row.ai_enabled:
+                reply = "چت هوش مصنوعی در پیوی در حال حاضر غیرفعال است."
+                intent = "ai_disabled"
+            else:
+                plan_title = subscriptions.PV_PLANS[subscriptions.pv_plan_code(contact)]["title_fa"]
+                chat_limit = subscriptions.pv_chat_daily_limit(contact)
+                chat_used = await subscriptions.pv_chat_used_today(db, user_id)
+                if chat_limit and chat_used >= chat_limit:
+                    reply = (
+                        f"🔒 سقف گفتگوی روزانهٔ پلن «{plan_title}» پر شده است "
+                        f"({chat_used} از {chat_limit}). فردا دوباره تلاش کن یا پلن بالاتری بگیر."
+                    )
+                    intent = "chat_quota_exceeded"
+                else:
+                    history = await _load_chat_history(db, contact)
+                    reply, ai_detail = await _ai_chat_reply(
+                        db,
+                        engine,
+                        contact,
+                        history,
+                        text,
+                        enable_web_search=bool(getattr(settings_row, "web_search_enabled", True))
+                        and bool(subscriptions.pv_feature(contact, "web_search", default=True)),
+                    )
+                    detail.update(ai_detail)
+
+    reply = str(reply or "").strip()[:4000]
+    if reply:
+        await _record_message(
+            db,
+            contact,
+            direction="out",
+            text=reply,
+            reply_to=source_message.message_id,
+            message_type="text",
+            status=out_status,
+            intent=intent,
+        )
+    db.add(
+        ProcessedEvent(
+            event_key=event_key,
+            event_type="private_message",
+            result={"intent": intent, "has_reply": bool(reply)},
+        )
+    )
+    try:
+        await record_operation(
+            db,
+            action="pv.message.processed",
+            group_id=None,
+            user_id=user_id,
+            source="bridge",
+            platform="eitaa",
+            feature="private_chat",
+            operation=intent,
+            status="success",
+            detail={
+                "message_type": message_type,
+                "intent": intent,
+                "has_reply": bool(reply),
+            },
+        )
+    except Exception as exc:  # pragma: no cover - audit must not break replies
+        logger.warning("PV operation log failed: %s", exc)
+    await db.commit()
+
+    result.update(
+        {
+            "handled": True,
+            "intent": intent,
+            "reply": reply,
+            "detail": detail,
+        }
+    )
+    return result
+
+
+# ---------------------------------------------------------------------------
+# Dashboard overview helpers
+# ---------------------------------------------------------------------------
+
+
+async def build_overview(
+    db: AsyncSession, *, message_limit: int = 50, job_limit: int = 30
+) -> Dict[str, Any]:
+    await pv_downloader.reconcile_download_items(db, commit=True)
+    row = await get_settings_row(db)
+    contacts = (
+        await db.execute(
+            select(PrivateChatContact).order_by(PrivateChatContact.created_at.desc())
+        )
+    ).scalars().all()
+    messages = (
+        await db.execute(
+            select(PrivateChatMessage)
+            .order_by(PrivateChatMessage.created_at.desc())
+            .limit(message_limit)
+        )
+    ).scalars().all()
+    downloads = (
+        await db.execute(
+            select(PvDownloadRequest)
+            .order_by(PvDownloadRequest.created_at.desc())
+            .limit(job_limit)
+        )
+    ).scalars().all()
+    download_items = (
+        await db.execute(
+            select(PvDownloadItem).order_by(PvDownloadItem.created_at.desc()).limit(job_limit)
+        )
+    ).scalars().all()
+    msg_count = (
+        await db.execute(select(func.count(PrivateChatMessage.id)))
+    ).scalar_one_or_none() or 0
+    canned = await list_canned_messages(db)
+    pending_gate = await pending_gate_contacts(db)
+    await db.commit()
+    return {
+        "settings": settings_dict(row),
+        "contacts": [contact_dict(c) for c in contacts],
+        "enabled_contacts": sum(1 for c in contacts if c.enabled and not c.blocked),
+        "blocked_contacts": sum(1 for c in contacts if getattr(c, "blocked", False)),
+        "download_requests": [download_request_dict(r) for r in downloads],
+        "download_items": [download_item_dict(i) for i in download_items],
+        "downloader": pv_downloader.tool_status(),
+        "canned_messages": [canned_dict(c) for c in canned],
+        "canned_count": len(canned),
+        "gate_pending_contacts": [contact_dict(c) for c in pending_gate],
+        "gate_pending_count": len(pending_gate),
+        "messages": [message_dict(m) for m in messages],
+        "message_count": int(msg_count),
+        "bridge": bridge_service.bridge_status_for_private_chat(),
+        "limits": {
+            "rate_per_minute": int(settings.RATE_LIMIT_PRIVATE_CHAT_PER_MINUTE or 20),
+            "download_max_mb": int(settings.PV_DOWNLOAD_MAX_MB or 2048),
+            "download_max_items": int(settings.PV_DOWNLOAD_MAX_ITEMS or 10),
+            "part_max_mb": int(settings.PV_DOWNLOAD_PART_MAX_MB or 20),
+        },
+    }

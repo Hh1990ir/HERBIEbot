@@ -10,9 +10,10 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_asyn
 
 import app.models  # noqa: F401 - register all mappers
 from app.bot.handlers.natural import parse_natural
-from app.bot.services.ai_provider import CompletionResult
+from app.bot.services.ai import CompletionResult
 from app.bot.services.herby_agent import load_history, run_agent, save_history
 from app.bot.services.herby_commands import handle_text_command
+from app.bot.services import eitaa_bridge as bridge_service
 from app.bot.services.locks import (
     GROUP_MEMBER_RIGHTS,
     GROUP_OPEN_BANNED_RIGHTS,
@@ -25,6 +26,8 @@ from app.bot.services.locks import (
 )
 from app.models.base import Base
 from app.models.group import Group, GroupConfig
+from app.models.rules import GroupRule
+from sqlalchemy import select
 
 
 # ---------------------------------------------------------------------------
@@ -106,7 +109,7 @@ class PlainGateway:
 
     async def chat(self, messages, **kwargs):
         self.messages = messages
-        return "هوش مصنوعی فعال نیست. کلید NVIDIA NIM یا OpenCode را در فایل .env قرار بده یا Ollama را روشن کن."
+        return "هوش مصنوعی محلی Ollama فعال نیست. OLLAMA_ENABLED و OLLAMA_MODEL را در .env بررسی کن."
 
 
 # ---------------------------------------------------------------------------
@@ -275,12 +278,24 @@ def test_rules_template_fallback_when_ai_unavailable(db_factory):
             )
             assert result.intent == "chat"
             assert result.applied is True
-            assert result.actions and result.actions[0]["action"] == "edit_about"
+            assert all(a.get("action") != "edit_about" for a in result.actions)
+            assert all(a.get("action") != "pin_message" for a in result.actions)
             assert "قوانین" in result.reply
             await db.refresh(config)
             rules = (config.welcome or {}).get("rules") or ""
             assert "احترام" in rules
-            assert result.actions[0]["about"] == rules[:250]
+            saved_rule = (
+                await db.execute(select(GroupRule).where(GroupRule.group_id == group.id))
+            ).scalar_one()
+            assert saved_rule.content == rules
+            queued = [
+                item
+                for item in bridge_service.read_outbox_items()
+                if item.get("group_id") == str(group.id) and item.get("kind") == "send"
+            ]
+            assert queued and queued[0]["text"] == rules
+            for item in queued:
+                bridge_service.remove_outbox_item(item)
 
             # Non-admins must not get the template fallback.
             group2, config2 = await _make_group(db, title="Second Group")
@@ -295,6 +310,10 @@ def test_rules_template_fallback_when_ai_unavailable(db_factory):
             assert denied.actions == []
             await db.refresh(config2)
             assert not (config2.welcome or {}).get("rules")
+            denied_rule = (
+                await db.execute(select(GroupRule).where(GroupRule.group_id == group2.id))
+            ).scalar_one_or_none()
+            assert denied_rule is None
 
     asyncio.run(_run())
 
@@ -381,9 +400,23 @@ def test_agent_executes_rename_and_rules_tools_with_memory(db_factory):
                 context={"is_admin": True},
             )
             assert rules_result.applied is True
-            assert rules_result.actions and rules_result.actions[0]["action"] == "edit_about"
+            assert all(a.get("action") != "edit_about" for a in rules_result.actions)
+            assert all(a.get("action") != "pin_message" for a in rules_result.actions)
             await db.refresh(config)
             assert (config.welcome or {}).get("rules") == rules_text
+            saved_rule = (
+                await db.execute(select(GroupRule).where(GroupRule.group_id == group.id))
+            ).scalar_one()
+            assert saved_rule.content == rules_text
+            assert saved_rule.status == "pending"
+            queued_rules = [
+                item
+                for item in bridge_service.read_outbox_items()
+                if item.get("group_id") == str(group.id) and item.get("kind") == "send"
+            ]
+            assert queued_rules and queued_rules[0]["text"] == rules_text
+            for item in queued_rules:
+                bridge_service.remove_outbox_item(item)
 
             # Persistent memory round-trip.
             await save_history(db, group.id, "u1", "سلام هربی", "سلام! چطور کمکت کنم؟")

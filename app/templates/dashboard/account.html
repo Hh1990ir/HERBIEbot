@@ -1,0 +1,181 @@
+{% extends "base.html" %}
+
+{% block title %}حساب من — داشبورد هربی{% endblock %}
+
+{% block content %}
+
+<div class="page-hero">
+  <div>
+    <h2>👤 حساب من</h2>
+    <p class="muted">مدیریت رمز عبور، مشاهده نشست‌های فعال و خروج امن از دستگاه‌های دیگر.</p>
+  </div>
+  <a class="btn btn-outline" href="/dashboard">⬅️ بازگشت به داشبورد</a>
+</div>
+
+<div class="card">
+  <h2>🪪 اطلاعات حساب</h2>
+  <div class="account-grid">
+    <div>
+      <div class="kv"><span class="k">نام کاربری</span><span class="v" dir="ltr">{{ principal.username }}</span></div>
+      <div class="kv"><span class="k">نقش</span><span class="v"><span class="badge info">{{ role_labels.get(principal.role, principal.role) }}</span></span></div>
+      <div class="kv">
+        <span class="k">دامنه دسترسی</span>
+        <span class="v">
+          {% if principal.group_ids is none %}همه گروه‌ها{% else %}{{ principal.group_ids|length }} گروه محدود{% endif %}
+        </span>
+      </div>
+    </div>
+    <div>
+      <div class="kv"><span class="k">روش ورود</span><span class="v">{{ "رمز مشترک قدیمی (گذار)" if principal.legacy else "نام کاربری و رمز عبور" }}</span></div>
+      <div class="kv"><span class="k">آخرین ورود</span><span class="v">{{ last_login_fa or "—" }}</span></div>
+      <div class="kv"><span class="k">ایمیل</span><span class="v" dir="ltr">{{ user.email or "—" }}</span></div>
+    </div>
+  </div>
+</div>
+
+<div class="card">
+  <h2>🔑 تغییر رمز عبور</h2>
+  {% if principal.legacy %}
+  <p class="muted">
+    شما با «رمز مشترک قدیمی» وارد شده‌اید؛ این روش حساب کاربری مستقل ندارد و تغییر رمز
+    برای آن ممکن نیست. برای امنیت بیشتر یک کاربر مالک بسازید و سپس
+    <code>DASHBOARD_LEGACY_AUTH_ENABLED</code> را خاموش کنید.
+  </p>
+  {% else %}
+  <p class="muted">پس از تغییر رمز، همه نشست‌های فعال روی دستگاه‌های دیگر (به‌جز همین نشست) باطل می‌شوند.</p>
+  <form id="changePwForm">
+    <div class="row">
+      <div class="field" style="min-width:200px;">
+        <label for="currentPassword">رمز عبور فعلی</label>
+        <div class="pw-wrap">
+          <input type="password" id="currentPassword" autocomplete="current-password" required>
+          <button type="button" id="curPwToggle" class="pw-toggle" aria-label="نمایش رمز">👁️</button>
+        </div>
+      </div>
+      <div class="field" style="min-width:200px;">
+        <label for="newPassword">رمز عبور جدید (حداقل ۸ کاراکتر)</label>
+        <div class="pw-wrap">
+          <input type="password" id="newPassword" autocomplete="new-password" minlength="8" required>
+          <button type="button" id="newPwToggle" class="pw-toggle" aria-label="نمایش رمز">👁️</button>
+        </div>
+        <div class="strength">
+          <div class="strength-bar"><div id="strengthFill" class="strength-fill"></div></div>
+          <div id="strengthLabel" class="strength-label"></div>
+        </div>
+      </div>
+      <div class="field" style="min-width:200px;">
+        <label for="confirmPassword">تکرار رمز جدید</label>
+        <input type="password" id="confirmPassword" autocomplete="new-password" required>
+      </div>
+    </div>
+    <div class="actions" style="margin-top:12px;">
+      <button type="submit" class="btn">💾 ذخیره رمز جدید</button>
+    </div>
+  </form>
+  <div id="pwAlert" class="alert"></div>
+  {% endif %}
+</div>
+
+<div class="card">
+  <h2>💻 نشست‌های فعال</h2>
+  {% if principal.legacy %}
+  <p class="muted">ورود با رمز مشترک قدیمی نشست دیتابیسی ندارد؛ برای مدیریت نشست‌ها با نام کاربری وارد شوید.</p>
+  {% else %}
+  <p class="muted">هر نشست یک ورود جداگانه به داشبورد است. «خروج از سایر دستگاه‌ها» همه نشست‌ها به‌جز همین دستگاه را باطل می‌کند.</p>
+  <div id="sessionsList" class="table-wrap">در حال بارگذاری…</div>
+  <div class="actions" style="margin-top:12px;">
+    <button class="btn btn-danger" onclick="revokeOtherSessions(this)">🚪 خروج از سایر دستگاه‌ها</button>
+    <button class="btn btn-outline" onclick="loadSessions(this)">🔄 بروزرسانی</button>
+  </div>
+  <div id="sessionsAlert" class="alert"></div>
+  {% endif %}
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+  var helpers = window.herbieHelpers || {};
+  if (helpers.bindPasswordToggle) {
+    helpers.bindPasswordToggle("currentPassword", "curPwToggle");
+    helpers.bindPasswordToggle("newPassword", "newPwToggle");
+  }
+  if (helpers.bindStrength) helpers.bindStrength("newPassword", "strengthFill", "strengthLabel");
+
+  function fmtDate(value) {
+    if (!value) return "—";
+    try {
+      var d = new Date(value);
+      if (isNaN(d.getTime())) return "—";
+      return d.toLocaleString("fa-IR", { year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit" });
+    } catch (e) { return "—"; }
+  }
+
+  function sessionTable(sessions) {
+    if (!sessions || !sessions.length) return "<p class='muted'>نشست فعالی جزو همین نشست وجود ندارد.</p>";
+    var html = "<table><thead><tr><th>ایجاد</th><th>انقضا</th><th>وضعیت</th></tr></thead><tbody>";
+    sessions.forEach(function (s) {
+      html += "<tr><td>" + escapeHtml(fmtDate(s.created_at)) + "</td>" +
+        "<td>" + escapeHtml(fmtDate(s.expires_at)) + "</td>" +
+        "<td>" + (s.is_current ? "<span class='badge on'>✅ همین دستگاه</span>" : "<span class='badge info'>دستگاه دیگر</span>") + "</td></tr>";
+    });
+    return html + "</tbody></table>";
+  }
+
+  async function loadSessions(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch("/api/auth/sessions"));
+      document.getElementById("sessionsList").innerHTML = sessionTable(data.sessions || []);
+    } catch (err) {
+      showAlert("sessionsAlert", "❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function revokeOtherSessions(btn) {
+    if (!window.confirm("همه نشست‌های فعال روی دستگاه‌های دیگر باطل شود؟")) return;
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch("/api/auth/sessions/revoke-all", { method: "POST" }));
+      showAlert("sessionsAlert", "✅ " + (data.message || "انجام شد."), "ok");
+      await loadSessions();
+    } catch (err) {
+      showAlert("sessionsAlert", "❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  var changeForm = document.getElementById("changePwForm");
+  if (changeForm) {
+    changeForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var currentPw = document.getElementById("currentPassword").value;
+      var newPw = document.getElementById("newPassword").value;
+      var confirmPw = document.getElementById("confirmPassword").value;
+      if (!currentPw || !newPw) { showAlert("pwAlert", "همه فیلدها ضروری هستند.", "err"); return; }
+      if (newPw.length < 8) { showAlert("pwAlert", "رمز جدید باید حداقل ۸ کاراکتر باشد.", "err"); return; }
+      if (newPw !== confirmPw) { showAlert("pwAlert", "تکرار رمز جدید مطابقت ندارد.", "err"); return; }
+      var btn = changeForm.querySelector("button[type='submit']");
+      if (btn) btn.disabled = true;
+      try {
+        var data = await readJson(await apiFetch("/api/auth/change-password", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ current_password: currentPw, new_password: newPw })
+        }));
+        showAlert("pwAlert", "✅ " + (data.message || "رمز عبور تغییر کرد.") + " (نشست‌های دیگر باطل شد)", "ok");
+        changeForm.reset();
+        var fill = document.getElementById("strengthFill");
+        if (fill) fill.style.width = "0%";
+        var lbl = document.getElementById("strengthLabel");
+        if (lbl) lbl.textContent = "";
+      } catch (err) {
+        showAlert("pwAlert", "❌ " + err.message, "err");
+      } finally { if (btn) btn.disabled = false; }
+    });
+  }
+
+  {% if not principal.legacy %}
+  loadSessions();
+  {% endif %}
+</script>
+{% endblock %}

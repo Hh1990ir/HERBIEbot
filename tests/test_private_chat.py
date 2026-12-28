@@ -1,0 +1,1854 @@
+"""Offline tests for the Eitaa private-chat (PV / DM) feature.
+
+No browser, bridge process, live Eitaa or live Ollama call is made: bridge
+state/map/pv/outbox files are pointed at ``tmp_path`` and either written
+directly or driven through a fake in-process bridge runner.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import importlib.util
+import json
+import os
+import subprocess
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import pytest
+from fastapi.testclient import TestClient
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker, create_async_engine
+
+import app.models  # noqa: F401 - register all mappers
+from app.main import app
+from app.models.base import Base
+
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+
+def _login(client: TestClient) -> None:
+    resp = client.post(
+        "/dashboard/login", data={"secret": "test-secret"}, follow_redirects=False
+    )
+    assert resp.status_code == 303
+
+
+_WEBHOOK_HEADERS = {"X-Herby-Secret": "test-secret"}
+
+
+def _isolate_bridge(monkeypatch, tmp_path: Path) -> None:
+    monkeypatch.setenv("EITAA_BRIDGE_STATE_FILE", str(tmp_path / "state.json"))
+    monkeypatch.setenv("EITAA_BRIDGE_MAP_FILE", str(tmp_path / "map.json"))
+    monkeypatch.setenv("EITAA_BRIDGE_CURSORS_FILE", str(tmp_path / "cursors.json"))
+    monkeypatch.setenv("EITAA_BRIDGE_OUTBOX_DIR", str(tmp_path / "outbox"))
+    monkeypatch.setenv("EITAA_BRIDGE_OUTBOX_RESULTS_DIR", str(tmp_path / "outbox_results"))
+    monkeypatch.setenv("EITAA_BRIDGE_PV_FILE", str(tmp_path / "pv_config.json"))
+    monkeypatch.setenv("HERBY_SENT_LOG", str(tmp_path / "sent.jsonl"))
+    monkeypatch.setenv("EITAA_BRIDGE_LOG_FILE", str(tmp_path / "bridge.log"))
+
+
+def _write_pv_state(
+    tmp_path: Path, *, logged_in: bool = True, pv_dialogs=None, dialogs=None
+) -> None:
+    (tmp_path / "state.json").write_text(
+        json.dumps(
+            {
+                "pid": os.getpid(),
+                "status": "running",
+                "mode": "headless",
+                "self": (
+                    {"id": "9001", "name": "مدیر آزمایشی", "username": "tester"}
+                    if logged_in
+                    else None
+                ),
+                "pv_enabled": True,
+                "pv_dialogs": pv_dialogs or [],
+                "dialogs": dialogs or [],
+                "groups": {},
+                "recent": [],
+                "errors": [],
+            },
+            ensure_ascii=False,
+        ),
+        encoding="utf-8",
+    )
+
+
+def _load_bridge_module(tag: str):
+    script_path = Path(__file__).resolve().parents[1] / "scripts" / "eitaa_bridge.py"
+    spec = importlib.util.spec_from_file_location(f"herby_bridge_{tag}", script_path)
+    mod = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(mod)
+    return mod
+
+
+@pytest.fixture
+def db_factory(tmp_path):
+    engine = create_async_engine(f"sqlite+aiosqlite:///{tmp_path / 'pv_test.db'}")
+
+    async def _setup() -> None:
+        async with engine.begin() as conn:
+            await conn.run_sync(Base.metadata.create_all)
+
+    asyncio.run(_setup())
+    maker = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+    try:
+        yield maker
+    finally:
+        asyncio.run(engine.dispose())
+
+
+# ---------------------------------------------------------------------------
+# Inbound webhook routing + allowlist
+# ---------------------------------------------------------------------------
+
+
+def test_pv_webhook_info_and_group_route_rejects_private(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    with TestClient(app) as client:
+        _login(client)
+        info = client.get("/api/v1/webhook/eitaa")
+        assert info.status_code == 200
+        body = info.json()
+        assert "private_inbound" in body
+        assert "private_bridge" in body
+
+        # A private payload sent to the group endpoint is rejected honestly.
+        created = client.post(
+            "/api/groups",
+            json={"chat_id": f"@pvgrp_{uuid.uuid4().hex[:8]}", "title": "گروه پیوی"},
+        )
+        assert created.status_code == 200
+        group_id = created.json()["id"]
+        try:
+            bad = client.post(
+                f"/api/v1/webhook/eitaa/{group_id}",
+                json={
+                    "event": "message",
+                    "private_chat": True,
+                    "peer_id": "777",
+                    "text": "سلام",
+                },
+                headers=_WEBHOOK_HEADERS,
+            )
+            assert bad.status_code == 400
+            assert "private" in bad.json()["detail"].lower()
+        finally:
+            client.delete(f"/api/groups/{group_id}")
+
+
+def test_pv_webhook_disabled_then_open_access_replies(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    peer = "777001"
+    payload = {
+        "event": "message",
+        "private_chat": True,
+        "peer_id": peer,
+        "user_id": peer,
+        "bridge_mid": "5001",
+        "text": "سلام هربی",
+        "message_type": "text",
+    }
+
+    with TestClient(app) as client:
+        _login(client)
+
+        # PV is disabled -> ignored, no reply.
+        first = client.post(
+            f"/api/v1/webhook/eitaa/pv/{peer}", json=payload, headers=_WEBHOOK_HEADERS
+        )
+        assert first.status_code == 200, first.text
+        first_data = first.json()
+        assert first_data["ignored"] is True
+        assert first_data["reply"] == ""
+        assert first_data["detail"]["reason"] == "private_chat_disabled"
+
+        # Enable PV (open access default) -> any sender is auto-registered.
+        assert (
+            client.patch("/api/private/settings", json={"enabled": True}).status_code
+            == 200
+        )
+
+        cfg = json.loads((tmp_path / "pv_config.json").read_text(encoding="utf-8"))
+        assert cfg["enabled"] is True
+        assert cfg.get("open_access") is True
+
+        # The open-access message is handled; AI is disabled offline -> honest fallback.
+        second = client.post(
+            f"/api/v1/webhook/eitaa/pv/{peer}", json=payload, headers=_WEBHOOK_HEADERS
+        )
+        assert second.status_code == 200, second.text
+        data = second.json()
+        assert data["handled"] is True
+        assert data["intent"] == "chat"
+        assert data["detail"]["ai"] is False
+        assert "Ollama" in data["reply"]
+
+        # The sender was auto-registered and is now polled by the bridge.
+        contacts = client.get("/api/private/contacts").json()["contacts"]
+        mine = [c for c in contacts if c["user_id"] == peer]
+        assert mine and mine[0]["auto_discovered"] is True
+        assert peer in [
+            u["user_id"]
+            for u in json.loads((tmp_path / "pv_config.json").read_text(encoding="utf-8"))["users"]
+        ]
+
+        # A payload where the sender does not match the peer is ignored.
+        forged = client.post(
+            f"/api/v1/webhook/eitaa/pv/{peer}",
+            json={**payload, "user_id": "999999", "bridge_mid": "5002"},
+            headers=_WEBHOOK_HEADERS,
+        )
+        assert forged.status_code == 200
+        assert forged.json()["detail"]["reason"] == "sender_mismatch"
+
+
+def test_pv_help_command_returns_guide(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    peer = "777900"
+    base = {
+        "event": "message",
+        "private_chat": True,
+        "peer_id": peer,
+        "user_id": peer,
+        "message_type": "text",
+    }
+    with TestClient(app) as client:
+        _login(client)
+        client.patch(
+            "/api/private/settings", json={"enabled": True, "downloader_enabled": True}
+        )
+        # «کمک»
+        fa = client.post(
+            "/api/v1/webhook/eitaa/pv/" + peer,
+            json={**base, "bridge_mid": "8001", "text": "کمک"},
+            headers=_WEBHOOK_HEADERS,
+        )
+        assert fa.status_code == 200, fa.text
+        fa_data = fa.json()
+        assert fa_data["intent"] == "help"
+        assert "دانلود" in fa_data["reply"]
+        assert "راهنمای هربی" in fa_data["reply"]
+        # HELP (English)
+        en = client.post(
+            "/api/v1/webhook/eitaa/pv/" + peer,
+            json={**base, "bridge_mid": "8002", "text": "HELP"},
+            headers=_WEBHOOK_HEADERS,
+        )
+        assert en.json()["intent"] == "help"
+        # A non-exact phrase is normal chat, not help.
+        chat = client.post(
+            "/api/v1/webhook/eitaa/pv/" + peer,
+            json={**base, "bridge_mid": "8003", "text": "کمکم کن یک متن بنویس"},
+            headers=_WEBHOOK_HEADERS,
+        )
+        assert chat.json()["intent"] != "help"
+
+
+def test_pv_allowlist_mode_rejects_stranger_and_block_works(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    stranger = f"55{uuid.uuid4().int % 100000:05d}"
+    payload = {
+        "event": "message",
+        "private_chat": True,
+        "peer_id": stranger,
+        "user_id": stranger,
+        "bridge_mid": "7001",
+        "text": "سلام",
+        "message_type": "text",
+    }
+    with TestClient(app) as client:
+        _login(client)
+        client.patch(
+            "/api/private/settings", json={"enabled": True, "open_access": False}
+        )
+        # Allowlist mode: unknown sender is ignored.
+        ignored = client.post(
+            f"/api/v1/webhook/eitaa/pv/{stranger}", json=payload, headers=_WEBHOOK_HEADERS
+        )
+        assert ignored.json()["detail"]["reason"] == "not_allowlisted"
+
+        # Switch to open access and add the contact, then block it.
+        client.patch("/api/private/settings", json={"open_access": True})
+        added = client.post("/api/private/contacts", json={"user_id": stranger})
+        assert added.status_code == 200, added.text
+        contact_id = added.json()["contact"]["id"]
+        blocked = client.patch(
+            f"/api/private/contacts/{contact_id}", json={"blocked": True}
+        )
+        assert blocked.status_code == 200
+        assert blocked.json()["contact"]["blocked"] is True
+
+        # Blocked senders are ignored even in open access.
+        blocked_msg = client.post(
+            f"/api/v1/webhook/eitaa/pv/{stranger}",
+            json={**payload, "bridge_mid": "7002"},
+            headers=_WEBHOOK_HEADERS,
+        )
+        assert blocked_msg.json()["detail"]["reason"] == "blocked"
+
+
+def test_pv_webhook_requires_private_flag(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    with TestClient(app) as client:
+        _login(client)
+        resp = client.post(
+            "/api/v1/webhook/eitaa/pv/777",
+            json={"event": "message", "peer_id": "777", "user_id": "777", "text": "hi"},
+            headers=_WEBHOOK_HEADERS,
+        )
+        assert resp.status_code == 400
+
+
+# ---------------------------------------------------------------------------
+# Settings + allowlist API
+# ---------------------------------------------------------------------------
+
+
+def test_pv_settings_contacts_crud_syncs_bridge_config(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    peer = f"888{uuid.uuid4().int % 100000:05d}"
+    with TestClient(app) as client:
+        _login(client)
+
+        overview = client.get("/api/private")
+        assert overview.status_code == 200, overview.text
+        data = overview.json()
+        assert "settings" in data
+        assert "limits" in data and "bridge" in data
+
+        # Update settings.
+        patched = client.patch(
+            "/api/private/settings",
+            json={"enabled": True, "ai_enabled": True, "downloader_enabled": True},
+        )
+        assert patched.status_code == 200, patched.text
+        pdata = patched.json()
+        assert pdata["enabled"] is True
+        assert pdata["ai_enabled"] is True
+
+        # Add an allowlisted contact.
+        added = client.post(
+            "/api/private/contacts",
+            json={"user_id": peer, "first_name": "مینا", "note": "تست"},
+        )
+        assert added.status_code == 200, added.text
+        contact = added.json()["contact"]
+        assert contact["user_id"] == peer
+        contact_id = contact["id"]
+
+        def _polled_ids():
+            cfg = json.loads((tmp_path / "pv_config.json").read_text(encoding="utf-8"))
+            return [u["user_id"] for u in cfg["users"]]
+
+        assert peer in _polled_ids()
+
+        # Disable it -> bridge config must drop it from the polled users.
+        disabled = client.patch(
+            f"/api/private/contacts/{contact_id}", json={"enabled": False}
+        )
+        assert disabled.status_code == 200
+        assert peer not in _polled_ids()
+
+        # Re-enable and confirm it comes back.
+        enabled = client.patch(
+            f"/api/private/contacts/{contact_id}", json={"enabled": True}
+        )
+        assert enabled.status_code == 200
+        assert peer in _polled_ids()
+
+        # Invalid id (non-numeric, not a discovered dialog) is rejected.
+        bad = client.post("/api/private/contacts", json={"username": "nobody_xyz"})
+        assert bad.status_code == 400
+
+        # Delete removes it.
+        removed = client.delete(f"/api/private/contacts/{contact_id}")
+        assert removed.status_code == 200
+        remaining = client.get("/api/private/contacts").json()["contacts"]
+        assert all(c["user_id"] != peer for c in remaining)
+
+
+def test_pv_dialogs_come_from_bridge_state(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(
+        tmp_path,
+        pv_dialogs=[
+            {"user_id": "501", "title": "سارا", "username": "sara"},
+            {"peer_id": "502", "title": "رضا", "username": "reza"},
+        ],
+    )
+    with TestClient(app) as client:
+        _login(client)
+        resp = client.get("/api/private/dialogs")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert data["running"] is True
+        assert data["logged_in"] is True
+        ids = [d.get("user_id") or d.get("peer_id") for d in data["pv_dialogs"]]
+        assert ids == ["501", "502"]
+
+
+def test_pv_page_renders(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    with TestClient(app) as client:
+        _login(client)
+        page = client.get("/dashboard/private")
+        assert page.status_code == 200, page.text
+        html = page.text
+        assert 'id="pvSettingsForm"' in html
+        assert 'id="pvContactsWrap"' in html
+        assert "INITIAL =" in html
+        assert "/api/private/contacts" in html
+        assert "{{" not in html
+
+
+def test_pv_endpoints_require_admin(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    username = f"viewer_{uuid.uuid4().hex[:8]}"
+    with TestClient(app) as admin:
+        _login(admin)
+        created = admin.post(
+            "/api/users",
+            json={
+                "username": username,
+                "password": "StrongPass123!",
+                "role": "viewer",
+                "group_ids": [],
+            },
+        )
+        assert created.status_code == 200, created.text
+
+    with TestClient(app) as viewer:
+        login = viewer.post(
+            "/dashboard/login",
+            data={"username": username, "password": "StrongPass123!"},
+            follow_redirects=False,
+        )
+        assert login.status_code == 303
+        assert viewer.get("/api/private").status_code == 403
+        assert viewer.get("/api/private/contacts").status_code == 403
+        assert (
+            viewer.post("/api/private/contacts", json={"user_id": "1"}).status_code
+            == 403
+        )
+        assert (
+            viewer.patch("/api/private/settings", json={"enabled": True}).status_code
+            == 403
+        )
+        page = viewer.get("/dashboard/private", follow_redirects=False)
+        assert page.status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Bridge outbox: PV target + video kind
+# ---------------------------------------------------------------------------
+
+
+def test_bridge_resolves_pv_outbox_target(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    mod = _load_bridge_module("pv_target")
+    runner = mod.BridgeRunner(login_mode=False, headed=False)
+    runner.group_map = {}
+
+    group_id, binding, peer_id = runner._resolve_outbox_target(
+        {"pv_user_id": "501", "peer_id": "501"}
+    )
+    assert group_id == "pv:501"
+    assert binding is None
+    assert peer_id == 501
+
+
+# ---------------------------------------------------------------------------
+# Bridge polling: private forwarding
+# ---------------------------------------------------------------------------
+
+
+def test_bridge_poll_private_forwards_and_replies(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    mod = _load_bridge_module("pv_poll")
+    runner = mod.BridgeRunner(login_mode=False, headed=False)
+    runner.self_id = "229009"
+    runner.pv_config = {
+        "enabled": True,
+        "users": [{"user_id": "501", "enabled": True, "first_name": "سارا"}],
+    }
+    ask_mid = 4000
+    runner.cursors = {"pv:501": str(ask_mid - 100)}
+    message = {
+        "mid": str(ask_mid),
+        "id": 101,
+        "date": 1766200000,
+        "from_id": "501",
+        "outgoing": False,
+        "text": "سلام هربی",
+        "media": None,
+        "reply": None,
+        "action": None,
+    }
+
+    async def fake_js(expr, arg=None):
+        if expr == mod.JS_POLL:
+            return {"mids": [str(ask_mid)], "messages": [message], "users": {"501": {"first_name": "سارا"}}}
+        return None
+
+    posted = []
+
+    async def fake_post(peer_id, payload):
+        posted.append({"peer_id": peer_id, "payload": payload})
+        return 200, {"intent": "chat", "reply": "سلام! چطور کمکت کنم؟"}, None
+
+    sent = []
+
+    async def fake_send(peer_id, text, *, reply_to_mid=None, timeout_ms=15000):
+        sent.append({"peer_id": peer_id, "text": text, "reply_to_mid": reply_to_mid})
+        return {"ok": True, "mid": "4100", "id": 111}
+
+    runner.js = fake_js
+    runner.post_private_webhook = fake_post
+    runner._send_text = fake_send
+
+    asyncio.run(runner.poll_private())
+
+    assert len(posted) == 1
+    assert posted[0]["peer_id"] == 501
+    assert posted[0]["payload"]["private_chat"] is True
+    assert posted[0]["payload"]["peer_id"] == "501"
+    assert posted[0]["payload"]["text"] == "سلام هربی"
+    assert sent == [
+        {"peer_id": 501, "text": "سلام! چطور کمکت کنم؟", "reply_to_mid": 101}
+    ]
+    assert runner.cursors["pv:501"] == str(ask_mid)
+    assert runner.state["pv"]["501"]["forwarded"] == 1
+    assert runner.state["recent"][0]["group_id"] == "pv:501"
+
+
+def test_bridge_poll_private_first_sight_skips_backlog(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    mod = _load_bridge_module("pv_poll_first")
+    runner = mod.BridgeRunner(login_mode=False, headed=False)
+    runner.self_id = "229009"
+    runner.pv_config = {
+        "enabled": True,
+        "users": [{"user_id": "502", "enabled": True, "first_name": "رضا"}],
+    }
+    runner.cursors = {}
+    message = {
+        "mid": "9000",
+        "id": 1,
+        "date": 1766200000,
+        "from_id": "502",
+        "outgoing": False,
+        "text": "پیام قدیمی",
+        "media": None,
+        "reply": None,
+        "action": None,
+    }
+
+    async def fake_js(expr, arg=None):
+        if expr == mod.JS_POLL:
+            return {"mids": ["9000"], "messages": [message], "users": {}}
+        return None
+
+    posted = []
+
+    async def fake_post(peer_id, payload):  # pragma: no cover - must not run
+        posted.append(payload)
+        return 200, {"reply": ""}, None
+
+    runner.js = fake_js
+    runner.post_private_webhook = fake_post
+
+    asyncio.run(runner.poll_private())
+
+    # First sight binds the cursor to the newest message and does not replay it.
+    assert posted == []
+    assert runner.cursors["pv:502"] == "9000"
+    assert runner.state["pv"]["502"]["forwarded"] == 0
+
+
+
+# ---------------------------------------------------------------------------
+# Bridge outbox: local-file (downloader) kind
+# ---------------------------------------------------------------------------
+
+
+def test_bridge_outbox_processes_pv_file_item(tmp_path, monkeypatch):
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.core.config import settings
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    mod = _load_bridge_module("pv_file_outbox")
+    runner = mod.BridgeRunner(login_mode=False, headed=False)
+    runner.group_map = {}
+
+    media_root = Path(settings.PV_DOWNLOAD_DIR)
+    media_root.mkdir(parents=True, exist_ok=True)
+    media_file = media_root / "clip.mp4"
+    media_file.write_bytes(b"\x00\x00\x00\x18ftypmp42 fake mp4 bytes")
+
+    calls = []
+
+    async def fake_file(peer_id, data, **kwargs):
+        calls.append({"peer_id": peer_id, "size": len(data), **kwargs})
+        return {"ok": True, "mid": "6500", "id": 8801, "kind": "file"}
+
+    runner._send_file = fake_file
+
+    item = bridge_service.enqueue_private_file(
+        "501",
+        "501",
+        media_path=str(media_file),
+        caption="کپشن فایل",
+        filename="clip.mp4",
+        mime="video/mp4",
+        download_item_id="dl-1",
+    )
+    assert item["queued"] is True and item["kind"] == "file"
+
+    asyncio.run(runner.process_outbox())
+
+    assert bridge_service.read_outbox_items() == []
+    result = bridge_service.read_outbox_result(item["id"])
+    assert result["ok"] is True
+    assert result["kind"] == "file"
+    assert result["message_id"] == 8801
+    assert calls and calls[0]["peer_id"] == 501
+    assert calls[0]["filename"] == "clip.mp4"
+
+
+def test_bridge_outbox_refuses_media_outside_media_dirs(tmp_path, monkeypatch):
+    from app.bot.services import eitaa_bridge as bridge_service
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    mod = _load_bridge_module("pv_file_refuse")
+    runner = mod.BridgeRunner(login_mode=False, headed=False)
+    runner.group_map = {}
+
+    outside = tmp_path / "evil.mp4"
+    outside.write_bytes(b"nope")
+    called = []
+
+    async def fake_file(peer_id, data, **kwargs):  # pragma: no cover - must not run
+        called.append(True)
+        return {"ok": True}
+
+    runner._send_file = fake_file
+    item = bridge_service.enqueue_private_file(
+        "501", "501", media_path=str(outside), filename="evil.mp4", mime="video/mp4"
+    )
+    asyncio.run(runner.process_outbox())
+    result = bridge_service.read_outbox_result(item["id"])
+    assert result["ok"] is False
+    assert called == []
+
+
+def test_bridge_outbox_processes_target_file_item(tmp_path, monkeypatch):
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.core.config import settings
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    mod = _load_bridge_module("target_file_outbox")
+    runner = mod.BridgeRunner(login_mode=False, headed=False)
+    runner.group_map = {}
+
+    media_root = Path(settings.PV_DOWNLOAD_DIR)
+    media_root.mkdir(parents=True, exist_ok=True)
+    media_file = media_root / "dest.mp4"
+    media_file.write_bytes(b"\x00\x00\x00\x18ftypmp42 dest bytes")
+
+    calls = []
+
+    async def fake_file(peer_id, data, **kwargs):
+        calls.append({"peer_id": peer_id, "size": len(data), **kwargs})
+        return {"ok": True, "mid": "6600", "id": 9901, "kind": "file"}
+
+    runner._send_file = fake_file
+    item = bridge_service.enqueue_target_file(
+        target_peer_id=-100500,
+        media_path=str(media_file),
+        caption="کپشن مقصد",
+        filename="dest.mp4",
+        mime="video/mp4",
+        download_item_id="dl-2",
+    )
+    assert item["queued"] is True and item["kind"] == "file"
+
+    asyncio.run(runner.process_outbox())
+    result = bridge_service.read_outbox_result(item["id"])
+    assert result["ok"] is True
+    assert result["group_id"] == "dest:-100500"
+    assert calls and calls[0]["peer_id"] == -100500
+    assert calls[0]["filename"] == "dest.mp4"
+
+
+# ---------------------------------------------------------------------------
+# PV downloader: intent detection, menu flow, queue, reconciliation
+# ---------------------------------------------------------------------------
+
+
+def test_download_intent_detection():
+    from app.bot.services import pv_downloader
+
+    assert pv_downloader.extract_url("ببین https://youtu.be/xyz") == "https://youtu.be/xyz"
+    assert pv_downloader.extract_url("www.youtube.com/watch?v=abc") == "https://www.youtube.com/watch?v=abc"
+    assert pv_downloader.looks_like_download_request("https://youtu.be/xyz") is True
+    assert pv_downloader.looks_like_download_request("لطفاً این کانال یوتیوب را دانلود کن") is True
+    # A plain chat message must not be treated as a download request.
+    assert pv_downloader.looks_like_download_request("سلام حالت چطوره؟") is False
+    assert pv_downloader.looks_like_download_request("ویدیو چیه؟") is False
+
+
+def test_download_kind_count_and_tag_helpers():
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    # Content-kind hints are read from the first message.
+    assert pv._kind_hint("بخش Shorts هاش رو برام بیار") == "short"
+    assert pv._kind_hint("ویدیوهای بلند کانال را بده") == "long"
+    assert pv._kind_hint("هر دو رو می‌خوام") == "any"
+    assert pv._kind_hint("سلام خوبی؟") is None
+
+    # YouTube channel tabs resolve shorts vs. long correctly.
+    assert pv_downloader.channel_tab_url("https://www.youtube.com/@SinshinTV", "short").endswith(
+        "/@SinshinTV/shorts"
+    )
+    assert (
+        pv_downloader.channel_tab_url("https://www.youtube.com/@SinshinTV/shorts", "long")
+        == "https://www.youtube.com/@SinshinTV/videos"
+    )
+    # A single video link is never rewritten.
+    assert pv_downloader.channel_tab_url("https://youtu.be/abc", "short") == "https://youtu.be/abc"
+
+    # Count resolution: last-N and explicit selections.
+    entries = [{"title": f"p{i}"} for i in range(1, 8)]
+    assert [e["title"] for e in pv._resolve_count("5", entries)] == ["p1", "p2", "p3", "p4", "p5"]
+    assert [e["title"] for e in pv._resolve_count("1,3-4", entries)] == ["p1", "p3", "p4"]
+    assert len(pv._resolve_count("همه", entries)) == 7
+    assert pv._resolve_count("بدون عدد", entries) == []
+
+    # Kind filtering.
+    mixed = [{"is_short": True}, {"is_short": False}, {"is_short": True}]
+    assert len(pv_downloader.filter_entries_by_kind(mixed, "short")) == 2
+    assert len(pv_downloader.filter_entries_by_kind(mixed, "long")) == 1
+    assert len(pv_downloader.filter_entries_by_kind(mixed, "any")) == 3
+
+    # Caption + tag composition (tag goes under the caption).
+    assert pv_downloader.compose_caption("کپشن", "🔸 @Kanal #tag") == "کپشن\n\n🔸 @Kanal #tag"
+    assert pv_downloader.compose_caption("", "🔸 @Kanal") == "🔸 @Kanal"
+    assert pv_downloader.compose_caption("کپشن", "") == "کپشن"
+
+
+def _probe_stub(url):
+    async def _probe(_url):
+        return {
+            "ok": True,
+            "kind": "playlist",
+            "title": "کانال تست",
+            "extractor": "Youtube",
+            "entries": [
+                {"index": 1, "id": "aaa", "url": "https://youtu.be/aaa", "title": "پست یک", "duration": 120, "is_short": False},
+                {"index": 2, "id": "bbb", "url": "https://youtu.be/bbb", "title": "پست دو", "duration": 60, "is_short": True},
+            ],
+        }
+
+    return _probe
+
+
+def test_pv_downloader_menu_flow_and_queue(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
+
+    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None):
+        root = Path(pv_downloader.download_root()) / request_id
+        root.mkdir(parents=True, exist_ok=True)
+        out = root / ((entry.get("id") or "x") + ".mp4")
+        out.write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+        return {
+            "ok": True,
+            "path": str(out),
+            "file_name": out.name,
+            "mime": "video/mp4",
+            "size": out.stat().st_size,
+            "title": entry.get("title"),
+            "duration": entry.get("duration"),
+            "is_short": bool(entry.get("is_short")),
+            "subtitle_text": "",
+        }
+
+    async def fake_caption(engine, **kwargs):
+        return "کپشن تست"
+
+    monkeypatch.setattr(pv_downloader, "download_item", fake_download)
+    monkeypatch.setattr(pv_downloader, "generate_caption", fake_caption)
+
+    user = f"66{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})())
+            await db.commit()
+
+            # 1) URL -> content-kind menu (short/long/any)
+            reply, intent = await pv._start_download_request(db, contact, "https://youtu.be/chan", await pv.get_settings_row(db))
+            await db.commit()
+            assert intent == "download_kind_menu"
+            req = await pv._active_download_request(db, contact)
+            assert req is not None and req.status == "awaiting_kind"
+
+            # 2) choose "any" -> count menu
+            reply, intent = await pv._handle_download_menu(db, contact, req, "3")
+            await db.commit()
+            assert intent == "download_count_menu" and req.status == "awaiting_count"
+
+            # 3) last 2 posts -> quality menu
+            reply, intent = await pv._handle_download_menu(db, contact, req, "2")
+            await db.commit()
+            assert intent == "download_quality_menu" and req.status == "awaiting_quality"
+            assert len((req.entries or {}).get("chosen") or []) == 2
+
+            # 4) quality
+            reply, intent = await pv._handle_download_menu(db, contact, req, "3")
+            await db.commit()
+            assert intent == "download_language_menu" and req.quality == "720"
+
+            # 5) caption language (optional step) -> header menu
+            reply, intent = await pv._handle_download_menu(db, contact, req, "1")
+            await db.commit()
+            assert intent == "download_header_menu" and req.status == "awaiting_header"
+
+            # 5b) include the link header -> destination menu
+            reply, intent = await pv._handle_download_menu(db, contact, req, "بله")
+            await db.commit()
+            assert intent == "download_destination_menu" and req.status == "awaiting_destination"
+            assert (req.entries or {}).get("header") is True
+
+            # 5c) deliver to this PV (no external destination) -> tag menu
+            reply, intent = await pv._handle_download_menu(db, contact, req, "نه")
+            await db.commit()
+            assert intent == "download_tag_menu" and req.status == "awaiting_tag"
+
+            # 6) no tag -> downloads start
+            reply, intent = await pv._handle_download_menu(db, contact, req, "بدون تگ")
+            await db.commit()
+            assert intent == "download_started"
+            assert req.status == "downloading" and req.caption_lang == "fa"
+
+            from sqlalchemy import select as _select
+            from app.models.private_chat import PvDownloadItem
+
+            items = (await db.execute(_select(PvDownloadItem).where(PvDownloadItem.request_id == req.id))).scalars().all()
+            assert len(items) == 2
+
+            # 7) process the queue -> items queued to the bridge outbox
+            stats = await pv_downloader.process_download_queue(db, engine=None)
+            await db.commit()
+            await db.refresh(req)
+            assert stats["queued"] == 2
+            assert req.status == "queued"
+            for it in items:
+                await db.refresh(it)
+                assert it.status == "queued"
+                assert it.file_path and Path(it.file_path).exists()
+                assert it.caption == "کپشن تست"
+                assert it.outbox_item_id
+            queued_outbox = bridge_service.read_outbox_items()
+            file_items = [o for o in queued_outbox if o.get("kind") == "file"]
+            assert len(file_items) == 2
+            assert all(o.get("media_path") for o in file_items)
+
+            # 6) reconcile: a real bridge result file marks the item sent.
+            first = items[0]
+            bridge_service.write_outbox_result(
+                {"id": first.outbox_item_id, "ok": True, "mid": "7000", "message_id": 1, "kind": "file"}
+            )
+            changed = await pv_downloader.reconcile_download_items(db, commit=True)
+            assert changed == 1
+            await db.refresh(first)
+            assert first.status == "sent" and first.sent_at is not None
+
+    asyncio.run(scenario())
+
+
+def test_pv_download_count_range_and_rate_limit_helpers():
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    entries = [
+        {
+            "index": i,
+            "id": f"id{i}",
+            "url": f"https://youtu.be/id{i}",
+            "title": f"پست {i}",
+            "duration": 60,
+            "is_short": False,
+        }
+        for i in range(1, 51)
+    ]
+    # A single number selects the newest N (well above the old cap of 10).
+    assert len(pv._resolve_count("30", entries)) == 30
+    # "20 تا 50" selects the explicit index range 20..50 (31 posts).
+    picked = pv._resolve_count("20 تا 50", entries)
+    assert len(picked) == 31
+    assert picked[0]["index"] == 20 and picked[-1]["index"] == 50
+    assert pv._resolve_count("همه", entries) == entries
+
+    # Rate-limit detection + retry delay.
+    assert pv_downloader.is_rate_limit_error("HTTP Error 429: Too Many Requests") is True
+    assert pv_downloader.is_rate_limit_error("FLOOD_WAIT_312") is True
+    assert pv_downloader.is_rate_limit_error("video unavailable") is False
+    assert pv_downloader.retry_delay_seconds("FLOOD_WAIT_360") == 360
+
+    # Destination link parsing: public username vs. invite link.
+    assert pv._destination_keys("https://eitaa.com/destchan")["username"] == "destchan"
+    assert pv._destination_keys("https://eitaa.com/joinchat/abc123")["username"] == ""
+
+    # A skipped/off caption must not produce any caption text.
+    assert asyncio.run(
+        pv_downloader.generate_caption(object(), title="x", language="off")
+    ) == ""
+
+
+def test_pv_downloader_rate_limit_retry(tmp_path, monkeypatch, db_factory):
+    from sqlalchemy import select as _select
+
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from app.models.private_chat import PvDownloadItem
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
+
+    calls = {"n": 0}
+
+    async def flaky_download(entry, *, quality, caption_lang=None, request_id="", max_height=None):
+        calls["n"] += 1
+        root = Path(pv_downloader.download_root()) / request_id
+        root.mkdir(parents=True, exist_ok=True)
+        if calls["n"] == 1:
+            return {
+                "ok": False,
+                "error": "download_failed",
+                "message": "HTTP Error 429: Too Many Requests",
+            }
+        out = root / ((entry.get("id") or "x") + ".mp4")
+        out.write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+        return {
+            "ok": True,
+            "path": str(out),
+            "file_name": out.name,
+            "mime": "video/mp4",
+            "size": out.stat().st_size,
+            "title": entry.get("title"),
+            "duration": entry.get("duration"),
+            "is_short": bool(entry.get("is_short")),
+            "subtitle_text": "",
+        }
+
+    async def fake_caption(engine, **kwargs):
+        return "کپشن"
+
+    monkeypatch.setattr(pv_downloader, "download_item", flaky_download)
+    monkeypatch.setattr(pv_downloader, "generate_caption", fake_caption)
+
+    user = f"67{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            req = pv.PvDownloadRequest(
+                contact_id=contact.id,
+                user_id=contact.user_id,
+                peer_id=contact.peer_id,
+                status="downloading",
+                quality="best",
+                caption_lang="fa",
+                entries={"header": True, "tag": ""},
+            )
+            db.add(req)
+            await db.flush()
+            db.add(
+                pv.PvDownloadItem(
+                    request_id=req.id,
+                    contact_id=contact.id,
+                    user_id=contact.user_id,
+                    peer_id=contact.peer_id,
+                    position=1,
+                    source_url="https://youtu.be/aaa",
+                    source_id="aaa",
+                    title="پست یک",
+                    status="pending",
+                )
+            )
+            await db.commit()
+
+            # First pass: the provider rate-limits -> retry scheduled, not failed.
+            stats = await pv_downloader.process_download_queue(db, engine=None)
+            assert stats["retrying"] == 1 and stats["failed"] == 0
+            item = (
+                await db.execute(_select(PvDownloadItem).where(PvDownloadItem.request_id == req.id))
+            ).scalar_one()
+            await db.refresh(item)
+            assert item.status == "retrying"
+            assert item.result_detail.get("retry_count") == 1
+            assert [o for o in bridge_service.read_outbox_items() if o.get("kind") == "file"] == []
+
+            # Force the retry window to be due -> the download is retried and queued.
+            item.result_detail = {
+                **item.result_detail,
+                "retry_after": (datetime.now(timezone.utc) - timedelta(seconds=1)).isoformat(),
+            }
+            await db.commit()
+            stats = await pv_downloader.process_download_queue(db, engine=None)
+            assert stats["queued"] == 1
+            await db.refresh(item)
+            assert item.status == "queued"
+            await db.refresh(req)
+            assert req.status == "queued"
+            file_items = [o for o in bridge_service.read_outbox_items() if o.get("kind") == "file"]
+            assert len(file_items) == 1
+
+    asyncio.run(scenario())
+
+
+def test_pv_download_destination_flow(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(
+        tmp_path,
+        dialogs=[
+            {
+                "peer_id": "-100500",
+                "title": "کانال مقصد",
+                "username": "destchan",
+                "type": "channel",
+                "member_count": 10,
+            }
+        ],
+    )
+    monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
+
+    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None):
+        root = Path(pv_downloader.download_root()) / request_id
+        root.mkdir(parents=True, exist_ok=True)
+        out = root / ((entry.get("id") or "x") + ".mp4")
+        out.write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+        return {
+            "ok": True,
+            "path": str(out),
+            "file_name": out.name,
+            "mime": "video/mp4",
+            "size": out.stat().st_size,
+            "title": entry.get("title"),
+            "duration": entry.get("duration"),
+            "is_short": bool(entry.get("is_short")),
+            "subtitle_text": "",
+        }
+
+    async def fake_caption(engine, **kwargs):
+        return "کپشن"
+
+    monkeypatch.setattr(pv_downloader, "download_item", fake_download)
+    monkeypatch.setattr(pv_downloader, "generate_caption", fake_caption)
+
+    # Destination resolution uses only the live bridge dialog list.
+    resolved = pv.resolve_destination("https://eitaa.com/destchan")
+    assert resolved["ok"] is True and resolved["peer_id"] == "-100500"
+    assert pv.resolve_destination("https://eitaa.com/does-not-exist")["ok"] is False
+
+    user = f"68{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            await pv._start_download_request(
+                db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
+            )
+            await db.commit()
+            req = await pv._active_download_request(db, contact)
+            assert req is not None and req.status == "awaiting_kind"
+
+            await pv._handle_download_menu(db, contact, req, "3")  # any kind
+            await pv._handle_download_menu(db, contact, req, "1")  # last 1 post
+            await pv._handle_download_menu(db, contact, req, "1")  # best quality
+            _, intent = await pv._handle_download_menu(db, contact, req, "رد کردن")
+            assert intent == "download_header_menu" and req.caption_lang == "off"
+            _, intent = await pv._handle_download_menu(db, contact, req, "نه")
+            assert intent == "download_destination_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "بله")
+            assert intent == "download_destination_link_menu"
+            _, intent = await pv._handle_download_menu(
+                db, contact, req, "https://eitaa.com/destchan"
+            )
+            assert intent == "download_tag_menu"
+            assert (req.entries or {}).get("destination", {}).get("peer_id") == "-100500"
+            _, intent = await pv._handle_download_menu(db, contact, req, "بدون تگ")
+            assert intent == "download_started"
+            await db.commit()
+
+            stats = await pv_downloader.process_download_queue(db, engine=None)
+            assert stats["queued"] == 1
+            outbox = bridge_service.read_outbox_items()
+            file_items = [o for o in outbox if o.get("kind") == "file"]
+            assert len(file_items) == 1
+            assert file_items[0].get("target_peer_id") == "-100500"
+            # Header was declined -> nothing is sent to the destination as text.
+            assert all(
+                not o.get("target_peer_id")
+                for o in outbox
+                if o.get("kind") == "send"
+            )
+
+    asyncio.run(scenario())
+
+
+def test_pv_downloads_api_requires_admin(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    with TestClient(app) as client:
+        _login(client)
+        resp = client.get("/api/private/downloads")
+        assert resp.status_code == 200, resp.text
+        data = resp.json()
+        assert "downloader" in data and "requests" in data and "items" in data
+
+    viewer = f"viewer_{uuid.uuid4().hex[:8]}"
+    with TestClient(app) as admin:
+        _login(admin)
+        created = admin.post(
+            "/api/users",
+            json={"username": viewer, "password": "StrongPass123!", "role": "viewer", "group_ids": []},
+        )
+        assert created.status_code == 200
+    with TestClient(app) as guest:
+        guest.post(
+            "/dashboard/login",
+            data={"username": viewer, "password": "StrongPass123!"},
+            follow_redirects=False,
+        )
+        assert guest.get("/api/private/downloads").status_code == 403
+
+
+# ---------------------------------------------------------------------------
+# Fast PV pulse/reload + keepalive
+# ---------------------------------------------------------------------------
+
+
+def test_bridge_pv_pulse_skips_idle_dialogs(tmp_path, monkeypatch):
+    """The 1s pulse skips PV dialogs with no new activity (cheap top_message check)."""
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    mod = _load_bridge_module("pv_pulse_skip")
+    runner = mod.BridgeRunner(login_mode=False, headed=False)
+    runner.self_id = "229009"
+    runner.pv_config = {
+        "enabled": True,
+        "users": [
+            {"user_id": "601", "enabled": True, "first_name": "خاموش"},
+            {"user_id": "602", "enabled": True, "first_name": "فعال"},
+        ],
+    }
+    # The fast dialog reload tells us the newest message of each PV.
+    runner.state["pv_dialogs"] = [
+        {"user_id": "601", "top_message": "9000"},
+        {"user_id": "602", "top_message": "9600"},
+    ]
+    runner.cursors = {"pv:601": "9000", "pv:602": "9500"}
+
+    poll_calls: list = []
+
+    async def fake_js(expr, arg=None):
+        if expr == mod.JS_POLL:
+            poll_calls.append(arg.get("peerId"))
+            return {
+                "mids": ["9600"],
+                "messages": [
+                    {
+                        "mid": "9600", "id": 1, "date": 1766200000, "from_id": "602",
+                        "outgoing": False, "text": "سلام", "media": None,
+                        "reply": None, "action": None,
+                    }
+                ],
+                "users": {},
+            }
+        return None
+
+    posted = []
+
+    async def fake_post(peer_id, payload):
+        posted.append(peer_id)
+        return 200, {"intent": "chat", "reply": "سلام!"}, None
+
+    async def fake_send(peer_id, text, *, reply_to_mid=None, timeout_ms=15000):
+        return {"ok": True, "mid": "9700", "id": 2}
+
+    runner.js = fake_js
+    runner.post_private_webhook = fake_post
+    runner._send_text = fake_send
+
+    asyncio.run(runner.poll_private())
+
+    # Idle dialog 601 was skipped with no history fetch; only 602 was polled.
+    assert poll_calls == [602]
+    assert posted == [602]
+    assert runner.cursors["pv:602"] == "9600"
+    assert runner.cursors["pv:601"] == "9000"
+
+
+def test_bridge_refresh_pv_dialogs_stores_top_message(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    mod = _load_bridge_module("pv_reload_store")
+    runner = mod.BridgeRunner(login_mode=False, headed=False)
+    runner.pv_config = {"enabled": True, "users": []}
+
+    async def fake_js(expr, arg=None):
+        if expr == mod.JS_PV_DIALOGS:
+            return [
+                {"user_id": "701", "title": "کاربر", "top_message": 12345, "unread_count": 2},
+                {"user_id": "0", "title": "بی‌اعتبار"},
+                {"peer_id": "702", "title": "دوم", "topMessage": "54321"},
+            ]
+        return None
+
+    runner.js = fake_js
+    asyncio.run(runner.refresh_pv_dialogs(force=True))
+
+    stored = runner.state["pv_dialogs"]
+    assert [str(d.get("user_id") or d.get("peer_id")) for d in stored] == ["701", "702"]
+    assert runner.state["pv_dialogs_updated_at"]
+    assert mod.PV_RELOAD_INTERVAL <= 5.0
+
+
+def test_bridge_fast_pulse_and_keepalive_defaults(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    mod = _load_bridge_module("pv_pulse_defaults")
+    # The user asked for a 1-second pulse and reload.
+    assert mod.PV_POLL_INTERVAL == 1.0
+    assert mod.PV_RELOAD_INTERVAL == 1.0
+    assert mod.TICK_INTERVAL <= 0.5
+    # Keepalive on by default, and the session body is separately named so the
+    # supervisor can relaunch/reconnect it.
+    assert mod.KEEPALIVE is True
+    assert hasattr(mod.BridgeRunner, "_run_session")
+    assert hasattr(mod.BridgeRunner, "refresh_pv_dialogs")
+
+
+# ---------------------------------------------------------------------------
+# Download condition (gate): manual dashboard approval
+# ---------------------------------------------------------------------------
+
+
+def _probe_kind_stub(entries=None):
+    async def _probe(_url, *, kind="any", limit=None):
+        return {
+            "ok": True,
+            "kind": "playlist",
+            "title": "کانال تست",
+            "extractor": "Youtube",
+            "entries": entries
+            or [
+                {"index": 1, "id": "aaa", "url": "https://youtu.be/aaa", "title": "پست یک", "duration": 120, "is_short": False},
+                {"index": 2, "id": "bbb", "url": "https://youtu.be/bbb", "title": "پست دو", "duration": 60, "is_short": True},
+            ],
+        }
+
+    return _probe
+
+
+def test_pv_download_gate_flow(tmp_path, monkeypatch):
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    monkeypatch.setattr(pv_downloader, "probe_kind", _probe_kind_stub())
+    peer = f"70{uuid.uuid4().int % 100000:05d}"
+    base = {
+        "event": "message",
+        "private_chat": True,
+        "peer_id": peer,
+        "user_id": peer,
+        "message_type": "text",
+    }
+    with TestClient(app) as client:
+        _login(client)
+        client.patch(
+            "/api/private/settings",
+            json={
+                "enabled": True,
+                "download_gate_enabled": True,
+                "download_gate_text": "عضویت در کانال @example",
+            },
+        )
+        # A download attempt before approval shows the condition and is queued.
+        first = client.post(
+            "/api/v1/webhook/eitaa/pv/" + peer,
+            json={**base, "bridge_mid": "9101", "text": "دانلود https://youtu.be/xyz"},
+            headers=_WEBHOOK_HEADERS,
+        )
+        data = first.json()
+        assert data["intent"] == "download_gate_pending"
+        assert "کانال @example" in data["reply"]
+
+        pending = client.get("/api/private").json()["gate_pending_contacts"]
+        mine = [c for c in pending if c["user_id"] == peer]
+        assert mine, pending
+        assert mine[0]["download_gate_note"]
+        cid = mine[0]["id"]
+
+        # Approve from the dashboard -> the downloader unlocks for this user.
+        approved = client.post(
+            f"/api/private/contacts/{cid}/gate", json={"approve": True}
+        )
+        assert approved.status_code == 200, approved.text
+        assert approved.json()["contact"]["download_approved"] is True
+        assert approved.json()["contact"]["download_gate_status"] == "approved"
+
+        # Now the same user can start the download form normally.
+        second = client.post(
+            "/api/v1/webhook/eitaa/pv/" + peer,
+            json={**base, "bridge_mid": "9102", "text": "دانلود https://youtu.be/xyz"},
+            headers=_WEBHOOK_HEADERS,
+        )
+        assert second.json()["intent"] in {
+            "download_kind_menu",
+            "download_count_menu",
+            "download_quality_menu",
+        }
+
+        # A rejected decision relocks the downloader.
+        rejected = client.post(
+            f"/api/private/contacts/{cid}/gate", json={"approve": False}
+        )
+        assert rejected.status_code == 200
+        assert rejected.json()["contact"]["download_approved"] is False
+
+
+# ---------------------------------------------------------------------------
+# Ready / canned messages
+# ---------------------------------------------------------------------------
+
+
+def test_pv_canned_messages_crud_and_send(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    user = f"71{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, canned_enabled=True, commit=True)
+            await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+
+            saved = await pv.save_canned_message(
+                db, title="پیام تست", text="سلام از هربی", interval_minutes=30, enabled=True, commit=True
+            )
+            assert saved["ok"] is True
+            message_id = saved["message"]["id"]
+            assert saved["message"]["next_run_at"] is not None
+
+            # Due -> sent to every active PV contact via the bridge outbox.
+            result = await pv.process_due_canned_messages(db)
+            await db.commit()
+            assert result["sent"] == 1
+            queued = [
+                o
+                for o in bridge_service.read_outbox_items()
+                if o.get("kind") == "send" and o.get("pv_user_id") == user
+            ]
+            assert queued and "سلام از هربی" in queued[0]["text"]
+
+            rows = await pv.list_canned_messages(db)
+            assert rows[0].sent_count == 1
+            assert rows[0].next_run_at > rows[0].last_sent_at
+
+            # Not yet due -> nothing sent.
+            assert (await pv.process_due_canned_messages(db))["sent"] == 0
+
+            # Disable -> deleted.
+            deleted = await pv.delete_canned_message(db, message_id, commit=True)
+            assert deleted["ok"] is True
+            assert await pv.list_canned_messages(db) == []
+
+    asyncio.run(scenario())
+
+
+def test_pv_canned_messages_api_roundtrip(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    with TestClient(app) as client:
+        _login(client)
+        created = client.post(
+            "/api/private/canned",
+            json={"title": "ساعتی", "text": "یادآوری", "interval_minutes": 60, "enabled": False},
+        )
+        assert created.status_code == 200, created.text
+        mid = created.json()["message"]["id"]
+        listed = client.get("/api/private/canned").json()
+        assert listed["count"] == 1
+        patched = client.patch(
+            f"/api/private/canned/{mid}", json={"enabled": True, "interval_minutes": 45}
+        )
+        assert patched.status_code == 200
+        assert patched.json()["message"]["enabled"] is True
+        assert patched.json()["message"]["interval_minutes"] == 45
+        removed = client.delete(f"/api/private/canned/{mid}")
+        assert removed.status_code == 200
+        assert client.get("/api/private/canned").json()["count"] == 0
+
+
+# ---------------------------------------------------------------------------
+# Feature locks + Instagram + download intro
+# ---------------------------------------------------------------------------
+
+
+def test_pv_nontext_reply_lock(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    peer = f"72{uuid.uuid4().int % 100000:05d}"
+    base = {
+        "event": "message",
+        "private_chat": True,
+        "peer_id": peer,
+        "user_id": peer,
+        "message_type": "photo",
+        "media": {"kind": "photo"},
+    }
+    with TestClient(app) as client:
+        _login(client)
+        client.patch(
+            "/api/private/settings",
+            json={"enabled": True, "nontext_reply_enabled": False},
+        )
+        locked = client.post(
+            "/api/v1/webhook/eitaa/pv/" + peer,
+            json={**base, "bridge_mid": "9201"},
+            headers=_WEBHOOK_HEADERS,
+        )
+        data = locked.json()
+        assert data["intent"] == "nontext_locked"
+        assert data["reply"] == ""
+
+        # Re-enable -> honest unsupported reply returns.
+        client.patch("/api/private/settings", json={"nontext_reply_enabled": True})
+        reopened = client.post(
+            "/api/v1/webhook/eitaa/pv/" + peer,
+            json={**base, "bridge_mid": "9202"},
+            headers=_WEBHOOK_HEADERS,
+        )
+        assert reopened.json()["intent"] == "unsupported_media"
+        assert reopened.json()["reply"]
+
+
+def test_download_platform_and_intro_and_instagram(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    # Platform detection (YouTube vs. Instagram vs. other vs. text hints).
+    assert pv_downloader.detect_platform("https://instagram.com/p/abc") == "instagram"
+    assert pv_downloader.detect_platform("https://www.youtube.com/@c") == "youtube"
+    assert pv_downloader.detect_platform("https://example.com/x") == "other"
+    assert pv_downloader.detect_platform("موضوع اینستاگرام") == "instagram"
+    assert pv_downloader.is_instagram_url("https://instagram.com/reel/1") is True
+
+    monkeypatch.setattr(pv_downloader, "probe_kind", _probe_kind_stub())
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, "72001", type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            settings_row = await pv.get_settings_row(db)
+
+            # Instagram link -> works like YouTube and shows the intro first.
+            reply, intent = await pv._start_download_request(
+                db, contact, "پست‌های https://instagram.com/Page", settings_row
+            )
+            assert intent in {"download_kind_menu", "download_count_menu", "download_quality_menu"}
+            assert "راهنمای دانلود" in reply
+            await db.commit()
+
+            # Instagram topic-only -> honest "link required".
+            contact.download_gate_status = "none"
+            reply2, intent2 = await pv._start_download_request(
+                db, contact, "دانلود ویدیوهای اینستاگرام", settings_row
+            )
+            assert intent2 == "download_instagram_needs_link"
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Part splitting (Eitaa ~20 MB single-file upload limit)
+# ---------------------------------------------------------------------------
+
+
+def test_pv_part_helpers():
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    # Part-size menu parsing (auto / minutes / MB, clamping, bare menu numbers).
+    assert pv._resolve_parts("خودکار") == {"part_mode": "auto"}
+    assert pv._resolve_parts("1") == {"part_mode": "auto"}
+    assert pv._resolve_parts("auto") == {"part_mode": "auto"}
+    assert pv._resolve_parts("18 مگ") == {"part_mode": "mb", "part_mb": 18.0}
+    assert pv._resolve_parts("15 دقیقه") == {"part_mode": "minutes", "part_minutes": 15.0}
+    assert pv._resolve_parts("10") == {"part_mode": "minutes", "part_minutes": 10.0}
+    assert pv._resolve_parts("2") == {"ask": "minutes"}
+    assert pv._resolve_parts("3") == {"ask": "mb"}
+    assert pv._resolve_parts("چیزی نامعتبر") is None
+    # An MB request above the cap is clamped to the cap.
+    assert pv._resolve_parts("50 مگ") == {"part_mode": "mb", "part_mb": 20.0}
+
+    # Byte cap + needs-split threshold.
+    assert pv_downloader.part_cap_bytes(max_mb=20) == 20 * 1024 * 1024
+    assert pv_downloader.needs_split(21 * 1024 * 1024, max_mb=20) is True
+    assert pv_downloader.needs_split(19 * 1024 * 1024, max_mb=20) is False
+
+    # Segment length: the cap is always enforced for auto/minutes.
+    seg_auto = pv_downloader.compute_segment_seconds(
+        100.0, 100 * 1024 * 1024, part_mode="auto", max_mb=20
+    )
+    assert seg_auto and seg_auto == pytest.approx(100.0 / 6, rel=0.05)
+    seg_minutes = pv_downloader.compute_segment_seconds(
+        100.0, 100 * 1024 * 1024, part_mode="minutes", part_minutes=5, max_mb=20
+    )
+    assert seg_minutes == seg_auto  # a 5-min part would exceed the cap -> cap wins
+    seg_mb = pv_downloader.compute_segment_seconds(
+        100.0, 100 * 1024 * 1024, part_mode="mb", part_mb=10, max_mb=20
+    )
+    assert seg_mb == pytest.approx(10.0)
+    assert pv_downloader.compute_segment_seconds(None, 100 * 1024 * 1024, max_mb=20) is None
+
+    # Only long content (or a single long video) triggers the question.
+    from app.models.private_chat import PvDownloadRequest
+
+    req_long = PvDownloadRequest(entries={"kind": "long"})
+    req_any = PvDownloadRequest(entries={"kind": "any"})
+    req_single = PvDownloadRequest(entries={"kind": "any", "single_long": True})
+    assert pv._needs_part_question(req_long) is True
+    assert pv._needs_part_question(req_single) is True
+    assert pv._needs_part_question(req_any) is False
+
+    # Part captions carry an index note only when there is more than one part.
+    assert pv_downloader._part_caption("کپشن", 1, 1) == "کپشن"
+    assert pv_downloader._part_caption("کپشن", 2, 3) == "کپشن\n\n📦 پارت 2 از 3"
+
+
+def test_pv_download_long_parts_flow_and_reconcile(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
+
+    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None):
+        root = Path(pv_downloader.download_root()) / request_id
+        root.mkdir(parents=True, exist_ok=True)
+        out = root / ((entry.get("id") or "x") + ".mp4")
+        out.write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+        return {
+            "ok": True,
+            "path": str(out),
+            "file_name": out.name,
+            "mime": "video/mp4",
+            "size": 25 * 1024 * 1024,  # over the 20 MB cap -> must split
+            "title": entry.get("title"),
+            "duration": entry.get("duration"),
+            "is_short": bool(entry.get("is_short")),
+            "subtitle_text": "",
+        }
+
+    async def fake_caption(engine, **kwargs):
+        return "کپشن تست"
+
+    split_calls = []
+
+    async def fake_split(path, *, duration=None, part_mode="auto", part_minutes=None, part_mb=None, max_mb=None):
+        split_calls.append({"mode": part_mode, "mb": part_mb, "minutes": part_minutes})
+        src = Path(path)
+        folder = src.parent / f"{src.stem}_parts"
+        folder.mkdir(parents=True, exist_ok=True)
+        parts = []
+        for i in (1, 2):
+            part = folder / f"part_{i:03d}.mp4"
+            part.write_bytes(b"p" * 32)
+            parts.append(str(part))
+        return {"ok": True, "parts": parts, "split": True, "mode": part_mode}
+
+    monkeypatch.setattr(pv_downloader, "download_item", fake_download)
+    monkeypatch.setattr(pv_downloader, "generate_caption", fake_caption)
+    monkeypatch.setattr(pv_downloader, "split_media", fake_split)
+
+    user = f"69{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+
+            await pv._start_download_request(
+                db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
+            )
+            await db.commit()
+            req = await pv._active_download_request(db, contact)
+            assert req is not None and req.status == "awaiting_kind"
+
+            # Long kind -> count menu.
+            _, intent = await pv._handle_download_menu(db, contact, req, "2")
+            await db.commit()
+            assert intent == "download_count_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "1")  # last 1
+            await db.commit()
+            assert intent == "download_quality_menu"
+
+            # Quality -> the part-size question (long content).
+            _, intent = await pv._handle_download_menu(db, contact, req, "1")  # best
+            await db.commit()
+            assert intent == "download_parts_menu" and req.status == "awaiting_parts"
+
+            # Choose MB sizing -> caption language.
+            _, intent = await pv._handle_download_menu(db, contact, req, "18 مگ")
+            await db.commit()
+            assert intent == "download_language_menu"
+            assert (req.entries or {}).get("part_mode") == "mb"
+            assert (req.entries or {}).get("part_mb") == 18.0
+
+            await pv._handle_download_menu(db, contact, req, "رد کردن")  # skip caption
+            _, intent = await pv._handle_download_menu(db, contact, req, "نه")  # no header
+            assert intent == "download_destination_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "نه")  # this PV
+            assert intent == "download_tag_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "بدون تگ")
+            assert intent == "download_started"
+            await db.commit()
+
+            # Worker splits the oversized file and queues one file per part.
+            stats = await pv_downloader.process_download_queue(db, engine=None)
+            await db.commit()
+            assert stats["queued"] == 1
+            assert split_calls and split_calls[0]["mode"] == "mb"
+            assert split_calls[0]["mb"] == 18.0
+
+            from sqlalchemy import select as _select
+            from app.models.private_chat import PvDownloadItem
+
+            item = (
+                await db.execute(
+                    _select(PvDownloadItem).where(PvDownloadItem.request_id == req.id)
+                )
+            ).scalars().one()
+            await db.refresh(item)
+            assert item.status == "queued"
+            parts = (item.result_detail or {}).get("parts")
+            assert isinstance(parts, list) and len(parts) == 2
+            assert all(p.get("outbox_id") for p in parts)
+            file_items = [o for o in bridge_service.read_outbox_items() if o.get("kind") == "file"]
+            assert len(file_items) == 2
+            assert all(o.get("media_path") for o in file_items)
+
+            # A single confirmed part is NOT enough: the item stays queued.
+            bridge_service.write_outbox_result(
+                {"id": parts[0]["outbox_id"], "ok": True, "mid": "1", "kind": "file"}
+            )
+            changed = await pv_downloader.reconcile_download_items(db, commit=True)
+            await db.refresh(item)
+            assert changed == 0 and item.status == "queued"
+
+            # Only after every part has a real ok result is it marked sent.
+            bridge_service.write_outbox_result(
+                {"id": parts[1]["outbox_id"], "ok": True, "mid": "2", "kind": "file"}
+            )
+            changed = await pv_downloader.reconcile_download_items(db, commit=True)
+            await db.refresh(item)
+            assert changed == 1 and item.status == "sent" and item.sent_at is not None
+
+    asyncio.run(scenario())
+
+
+def test_pv_split_media_real_ffmpeg(tmp_path):
+    """Split a real (tiny) ffmpeg-generated clip; parts never exceed the cap."""
+
+    from app.bot.services import pv_downloader
+
+    if not pv_downloader.ffmpeg_available():
+        pytest.skip("ffmpeg not available")
+
+    out = tmp_path / "clip.mp4"
+    subprocess.run(
+        [
+            pv_downloader.ffmpeg_path(),
+            "-hide_banner", "-y",
+            "-f", "lavfi", "-i", "testsrc=size=160x120:rate=10",
+            "-t", "2", "-g", "5", "-keyint_min", "5",
+            "-pix_fmt", "yuv420p", "-c:v", "libx264", "-b:v", "1500k",
+            str(out),
+        ],
+        check=True,
+        capture_output=True,
+        timeout=120,
+    )
+    size = out.stat().st_size
+    assert size > 0
+
+    # A cap well above the file -> returned unchanged (no split).
+    res_small = asyncio.run(
+        pv_downloader.split_media(str(out), duration=2.0, max_mb=(size * 2) / (1024 * 1024))
+    )
+    assert res_small["ok"] is True and res_small["split"] is False
+    assert res_small["parts"] == [str(out)]
+
+    # A cap about half the file -> split into parts, each at/under the cap.
+    cap_mb = (size * 0.5) / (1024 * 1024)
+    res = asyncio.run(
+        pv_downloader.split_media(
+            str(out), duration=2.0, part_mode="mb", part_mb=cap_mb, max_mb=cap_mb
+        )
+    )
+    assert res["ok"] is True and res["split"] is True
+    cap_bytes = pv_downloader.part_cap_bytes(max_mb=cap_mb)
+    assert res["parts"]
+    for part in res["parts"]:
+        assert Path(part).stat().st_size <= cap_bytes
+
+
+def test_pv_ytdlp_error_classification_and_common_args(tmp_path, monkeypatch):
+    """Common yt-dlp errors are classified and turned into honest Persian hints."""
+
+    from app.bot.services import pv_downloader
+
+    # Classification of the documented common errors.
+    assert pv_downloader.is_bot_check_error("Sign in to confirm you're not a bot") is True
+    assert pv_downloader.is_bot_check_error("Use --cookies-from-browser for auth") is True
+    assert pv_downloader.is_forbidden_error("HTTP Error 403: Forbidden") is True
+    assert pv_downloader.is_forbidden_error("missing a po token") is True
+    assert pv_downloader.is_format_error("Requested format is not available") is True
+    assert pv_downloader.is_retryable_download_error("Sign in to confirm you're not a bot") is True
+    assert pv_downloader.is_retryable_download_error("Video unavailable") is False
+    assert pv_downloader.classify_ytdlp_error("This video is unavailable") == "unavailable"
+    assert pv_downloader.classify_ytdlp_error("not available in your country") == "geo_restricted"
+    assert pv_downloader.classify_ytdlp_error("Sign in to confirm your age") == "age_restricted"
+
+    bot_msg = pv_downloader.explain_download_error("Sign in to confirm you're not a bot")
+    assert "ربات" in bot_msg and "کوکی" in bot_msg
+    assert "boom" in pv_downloader.explain_download_error("boom")  # falls back to raw tail
+
+    # YouTube gets player-client fallbacks (+ a progressive-format fallback);
+    # other platforms do not.
+    yt = pv_downloader._download_attempts("https://youtu.be/abc", "o.%(ext)s", quality="best")
+    assert len(yt) >= 3
+    assert any("--extractor-args" in a for argv in yt for a in argv)
+    ig = pv_downloader._download_attempts("https://instagram.com/reel/x", "o.%(ext)s", quality="best")
+    assert len(ig) == 1
+
+    # A player client becomes a youtube extractor-arg.
+    cmd = pv_downloader.download_command("https://youtu.be/abc", "o.%(ext)s", quality="720", player_client="ios")
+    assert "youtube:player_client=ios" in cmd
+
+    # Cookies: a cookies.txt file wins over a browser, else the browser is used.
+    cookie_file = tmp_path / "cookies.txt"
+    cookie_file.write_text("# Netscape HTTP Cookie File\n", encoding="utf-8")
+    monkeypatch.setattr(pv_downloader.settings, "PV_DOWNLOAD_COOKIES_FILE", str(cookie_file))
+    monkeypatch.setattr(pv_downloader.settings, "PV_DOWNLOAD_COOKIES_FROM_BROWSER", "chrome")
+    assert pv_downloader._cookies_args() == ["--cookies", str(cookie_file)]
+    monkeypatch.setattr(pv_downloader.settings, "PV_DOWNLOAD_COOKIES_FILE", "")
+    assert pv_downloader._cookies_args() == ["--cookies-from-browser", "chrome"]
+
+    # Common args always carry the network retries (and a JS runtime when present).
+    common = pv_downloader._common_args()
+    assert "--retries" in common and "--socket-timeout" in common
+    if pv_downloader.js_runtime_path():
+        assert "--js-runtimes" in common
+
+
+def test_pv_download_item_player_client_fallback(tmp_path, monkeypatch):
+    """A bot-check on the first attempt is retried with another player client."""
+
+    from app.bot.services import pv_downloader
+
+    monkeypatch.setattr(pv_downloader.settings, "PV_DOWNLOAD_DIR", str(tmp_path / "dl"))
+    calls = {"n": 0}
+    folder = tmp_path / "dl" / "req1"
+
+    async def fake_run(args, *, timeout, sleep=False):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return 1, "", "ERROR: [youtube] Sign in to confirm you're not a bot. Use --cookies"
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "abc.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+        return 0, "", ""
+
+    monkeypatch.setattr(pv_downloader, "_run", fake_run)
+    res = asyncio.run(
+        pv_downloader.download_item(
+            {"url": "https://youtu.be/abc", "id": "abc", "title": "t"},
+            quality="best",
+            caption_lang="fa",
+            request_id="req1",
+        )
+    )
+    assert res["ok"] is True and calls["n"] >= 2
+    assert Path(res["path"]).exists()
+
+    # When every attempt fails with a bot-check, an honest message is returned
+    # and the raw text is preserved for the rate-limit scheduler.
+    async def always_fail(args, *, timeout, sleep=False):
+        return 1, "", "ERROR: Sign in to confirm you're not a bot."
+
+    monkeypatch.setattr(pv_downloader, "_run", always_fail)
+    failed = asyncio.run(
+        pv_downloader.download_item(
+            {"url": "https://youtu.be/x", "id": "x"},
+            quality="best",
+            request_id="req2",
+        )
+    )
+    assert failed["ok"] is False and failed["error"] == "bot_check"
+    assert "کوکی" in failed["message"] and "bot" in failed["raw_error"].casefold()
+
+
+

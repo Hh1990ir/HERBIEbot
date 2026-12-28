@@ -1,0 +1,27 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# H.E.R.B.I.E Landing + Admin — docker compose
+# Isolated from the HERBY dashboard (port 8000). This stack listens on 4321.
+#
+#   cp .env.example .env      # then edit ADMIN_PASSWORD / SESSION_SECRET
+#   docker compose up -d --build
+#   -> http://localhost:4321        (landing)
+#   -> http://localhost:4321/admin  (admin panel)
+# ─────────────────────────────────────────────────────────────────────────────
+services:
+  landing:
+    build: .
+    image: herby-landing:latest
+    container_name: herby-landing
+    ports:
+      - "4321:4321"
+    env_file:
+      - .env
+    environment:
+      # override DB path to the mounted volume
+      DB_PATH: /app/data/landing.db
+    volumes:
+      - landing-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  landing-data:

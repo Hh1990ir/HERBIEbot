@@ -1,0 +1,533 @@
+"""Subscription plans for HERBIE (group management + PV/downloader families).
+
+Two independent plan families are defined here:
+
+* **Group management** — assigned *per group/channel* (``GROUP_PLAN_CODES``),
+  stored in ``group_configs.subscription_plan``.
+* **Downloader & chatbot** — assigned *per PV user* (``PV_PLAN_CODES``),
+  stored in ``private_chat_contacts.subscription_plan``.
+
+This module is the single source of truth for the plan catalog and the
+feature/limit lookups used across the app.  It contains no DB access of its
+own (except quota counters) so it can be imported anywhere without side
+effects.
+
+Honesty notes
+-------------
+* Lock gating: the implemented lock engine exposes the seven Eitaa permission
+  locks (``locks.LOCK_KEYS``); every paid group plan includes them.  The
+  richer "36 content locks" wording in the price list is shown in the catalog
+  as descriptive metadata, but the *enforced* capability is the seven real
+  locks.
+* A group/PV subject with no assigned plan resolves to the configured default
+  (``SUBSCRIPTION_DEFAULT_GROUP_PLAN`` / ``SUBSCRIPTION_DEFAULT_PV_PLAN``).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+from app.core.config import settings
+from app.bot.services.locks import LOCK_KEYS
+
+# ---------------------------------------------------------------------------
+# Catalog
+# ---------------------------------------------------------------------------
+
+GROUP_PLAN_CODES: List[str] = ["bronze", "silver", "gold"]
+PV_PLAN_CODES: List[str] = ["free", "bronze", "silver", "gold"]
+
+# The real, enforced lock keys (all group plans include the base lock engine).
+_ALL_LOCKS: List[str] = list(LOCK_KEYS)
+
+GROUP_PLANS: Dict[str, Dict[str, Any]] = {
+    "bronze": {
+        "code": "bronze",
+        "emoji": "🥉",
+        "name_fa": "برنزی",
+        "title_fa": "نگهبان",
+        "tagline": "امنیت و نظم اولیه برای گروه/کانال تازه‌کار.",
+        "summary": "قفل‌های پایه + مدیریت فحاشی + پاک‌سازی، بدون ابزارهای پیشرفته.",
+        "features": {
+            "locks": True,
+            "curse_management": True,
+            "cleanup": True,
+            "cleanup_max": 100,
+            "ai_assistant": False,
+            "scheduled_locks": False,
+            "rules_history": False,
+            "reports": False,
+            "multi_group": False,
+            "dashboard_roles": False,
+            "login_security": False,
+            "connection_verification": False,
+            "archive": False,
+        },
+        "catalog": [
+            "قفل‌های محتوایی پایه: لینک، عکس، رسانه، ویدیو، ویس، فایل، استیکر، گیف، فوروارد، یوزرنیم و هشتگ",
+            "مدیریت فحاشی: فهرست کلمات ممنوعه + حذف خودکار",
+            "پاک‌سازی ساده: «پاک‌سازی n» و «پاک‌سازی کلمه»",
+        ],
+    },
+    "silver": {
+        "code": "silver",
+        "emoji": "🥈",
+        "name_fa": "نقره‌ای",
+        "title_fa": "مدیر",
+        "tagline": "کنترل کامل گروه + دستیار هوشمند + گزارش‌گیری.",
+        "summary": "همهٔ برنزی + قفل کامل، زمان‌بندی، دستیار هوشمند، قوانین نسخه‌دار و گزارش‌ها.",
+        "features": {
+            "locks": True,
+            "curse_management": True,
+            "cleanup": True,
+            "cleanup_max": 0,  # 0 = unlimited
+            "ai_assistant": True,
+            "scheduled_locks": True,
+            "rules_history": True,
+            "reports": True,
+            "multi_group": False,
+            "dashboard_roles": False,
+            "login_security": False,
+            "connection_verification": False,
+            "archive": False,
+        },
+        "catalog": [
+            "همهٔ امکانات پلن برنزی",
+            "هفت مجوز گروه (قفل/بازکردن یکپارچه و ماندگار)",
+            "۳۶ قفل محتوایی کامل (متن، انگلیسی، فارسی، منشن/همگانی، ریپلای، پیام طولانی، تبچی، پیام سیستمی، ویرایش، ویدیومسیج، دکمهٔ شیشه‌ای، بولد، ایتالیک، کد متن، هایپرلینک، بازی، ایموجی، شماره، لوکیشن، نظرسنجی، اپلیکیشن، اسلش و ...)",
+            "قفل و بازکردن زمان‌بندی‌شده",
+            "دستیار هوشمند گروه (Gemma 4) با حالت‌ها و کنترل ادمین",
+            "تاریخچه و نسخه‌بندی قوانین + ارسال دوباره",
+            "گزارش‌ها و آمار گروه + گزارش تخلفات و اقدامات",
+        ],
+    },
+    "gold": {
+        "code": "gold",
+        "emoji": "🥇",
+        "name_fa": "طلایی",
+        "title_fa": "مدیر ارشد",
+        "tagline": "برای مجموعه‌های بزرگ و چندگروهی با چند سطح دسترسی.",
+        "summary": "همهٔ نقر‌ه‌ای + چندگروهی، نقش‌ها و سطوح دسترسی، امنیت ورود و آرشیو.",
+        "features": {
+            "locks": True,
+            "curse_management": True,
+            "cleanup": True,
+            "cleanup_max": 0,
+            "ai_assistant": True,
+            "scheduled_locks": True,
+            "rules_history": True,
+            "reports": True,
+            "multi_group": True,
+            "dashboard_roles": True,
+            "login_security": True,
+            "connection_verification": True,
+            "archive": True,
+        },
+        "catalog": [
+            "همهٔ امکانات پلن نقره‌ای",
+            "مدیریت چندگروهی از یک داشبورد (هر گروه با تنظیمات مستقل)",
+            "کاربران داشبورد با نقش و سطح دسترسی (مالک/مدیر کل/محدود به گروه)",
+            "امنیت ورود (نشست امن، تغییر رمز، فهرست/خروج نشست‌ها)",
+            "بررسی و تأیید اتصال واقعی گروه",
+            "آرشیو و نگهداری محدود گزارش‌ها/لاگ‌های امن",
+            "مقیاس‌پذیری برای گروه‌های پرجمعیت",
+        ],
+    },
+}
+
+PV_PLANS: Dict[str, Dict[str, Any]] = {
+    "free": {
+        "code": "free",
+        "emoji": "❤️‍🩹",
+        "name_fa": "رایگان",
+        "title_fa": "آشنایی",
+        "tagline": "فقط برای آشنایی؛ دانلود تستی و محدود.",
+        "summary": "چت محدود، دانلود تستی ۵ پست ۲۴۰p، بدون جست‌وجوی وب/مقصد/پارت/کپشن.",
+        "features": {
+            "real_download": True,
+            "max_height": 240,
+            "monthly_posts": 5,
+            "web_search": False,
+            "part_split": False,
+            "destination": False,
+            "posting_ranges": False,
+            "header_tag": False,
+            "smart_caption": "none",
+            "rate_retry": False,
+            "canned": False,
+            "feature_locks": False,
+            "download_gate": False,
+            "instagram": True,
+            "ai_chat": True,
+            "chat_quota_daily": 10,
+            "web_quota_daily": 0,
+            "nontext_reply": True,
+        },
+        "catalog": [
+            "چت پیوی محدود: پاسخ کوتاه هوش مصنوعی با سقف روزانه کم",
+            "بدون جست‌وجوی وب",
+            "دانلودر: ۵ پست تستی با کیفیت ۲۴۰p",
+            "بدون ارسال به گروه/کانال مقصد",
+            "بدون تقسیم پارت و بدون کپشن",
+            "بدون پیام آماده",
+            "پاسخ به پیام غیرمتنی: «پشتیبانی نمی‌شود»",
+        ],
+    },
+    "bronze": {
+        "code": "bronze",
+        "emoji": "🥉",
+        "name_fa": "برنزی",
+        "title_fa": "کاربر",
+        "tagline": "کاربر عادی که هرازگاهی از پیوی دانلود می‌کند.",
+        "summary": "چت + جست‌وجوی وب با سقف، دانلود تا ۳۶۰p و ۵۰ پست در ماه.",
+        "features": {
+            "real_download": True,
+            "max_height": 360,
+            "monthly_posts": 50,
+            "web_search": True,
+            "part_split": False,
+            "destination": False,
+            "posting_ranges": False,
+            "header_tag": False,
+            "smart_caption": "simple",
+            "rate_retry": False,
+            "canned": False,
+            "feature_locks": False,
+            "download_gate": False,
+            "instagram": True,
+            "ai_chat": True,
+            "chat_quota_daily": 50,
+            "web_quota_daily": 20,
+            "nontext_reply": True,
+        },
+        "catalog": [
+            "چت پیوی با هوش مصنوعی محلی (Gemma 4) با سقف روزانه متعارف",
+            "دانلود تا کیفیت ۳۶۰p",
+            "محدودیت ۵۰ پست در ماه",
+            "جست‌وجوی وب در چت پیوی (با سقف)",
+            "دانلودر واقعی: لینک → فهرست → تعداد کم → کیفیت → کپشن ساده",
+            "پشتیبانی یوتیوب و اینستاگرام (با لینک)",
+            "ارسال فایل واقعی در همان پیوی",
+            "بدون تقسیم پارت (فایل >۲۰ مگ ارسال نمی‌شود)",
+            "بدون ارسال به گروه/کانال مقصد",
+        ],
+    },
+    "silver": {
+        "code": "silver",
+        "emoji": "🥈",
+        "name_fa": "نقره‌ای",
+        "title_fa": "سازنده محتوا",
+        "tagline": "برای کسی که مرتب محتوا جمع و در کانال خود بازنشر می‌کند.",
+        "summary": "دانلود ۴۸۰p و ۱۵۰ پست/ماه + مقصد + پارت + کپشن هوشمند + بازه.",
+        "features": {
+            "real_download": True,
+            "max_height": 480,
+            "monthly_posts": 150,
+            "web_search": True,
+            "part_split": True,
+            "destination": True,
+            "posting_ranges": True,
+            "header_tag": True,
+            "smart_caption": "smart",
+            "rate_retry": True,
+            "canned": False,
+            "feature_locks": False,
+            "download_gate": False,
+            "instagram": True,
+            "ai_chat": True,
+            "chat_quota_daily": 150,
+            "web_quota_daily": 60,
+            "nontext_reply": True,
+        },
+        "catalog": [
+            "همهٔ امکانات پلن برنزی",
+            "دانلود تا کیفیت ۴۸۰p",
+            "محدودیت ۱۵۰ پست در ماه",
+            "تعداد بیشتر + انتخاب بازه («۲۰ تا ۵۰») و «همه»",
+            "فرم کامل: نوع → تعداد → کیفیت → کپشن → پیام هدر → تگ",
+            "ارسال به گروه/کانال مقصد",
+            "انتخاب اندازهٔ پارت برای محتوای بلند (خودکار/دقیقه/مگ)",
+            "کپشن هوشمند با ایموجی + تگ (ارسال بولد)",
+            "تحمل «Too Many Requests» (صبر و تلاش دوباره)",
+            "آرشیو دانلودها",
+        ],
+    },
+    "gold": {
+        "code": "gold",
+        "emoji": "🥇",
+        "name_fa": "طلایی",
+        "title_fa": "مدیر کانال",
+        "tagline": "برای ادمین‌های بزرگ با کنترل کامل روی دسترسی و دانلود.",
+        "summary": "دانلود ۱۰۸۰p و ۳۰۰ پست/ماه + پیام آماده + ۵ قفل + دروازهٔ دانلود.",
+        "features": {
+            "real_download": True,
+            "max_height": 1080,
+            "monthly_posts": 300,
+            "web_search": True,
+            "part_split": True,
+            "destination": True,
+            "posting_ranges": True,
+            "header_tag": True,
+            "smart_caption": "smart",
+            "rate_retry": True,
+            "canned": True,
+            "feature_locks": True,
+            "download_gate": True,
+            "instagram": True,
+            "ai_chat": True,
+            "chat_quota_daily": 500,
+            "web_quota_daily": 200,
+            "nontext_reply": True,
+        },
+        "catalog": [
+            "همهٔ امکانات پلن نقره‌ای",
+            "دانلود تا کیفیت ۱۰۸۰p/best",
+            "محدودیت ۳۰۰ پست در ماه",
+            "پیام‌های آمادهٔ زمان‌بندی‌شده (هر پیام بازهٔ خودش)",
+            "پنج قفل مستقل قابلیت (AI/وب/دانلودر/آماده/غیرمتنی)",
+            "سقف‌های بالاتر و پشتیبانی از حجم بالا",
+            "داشبورد اختصاصی پیوی + آرشیو کامل",
+            "کنترل دروازهٔ دانلود (شرط + تأیید دستی)",
+        ],
+    },
+}
+
+
+# ---------------------------------------------------------------------------
+# Resolution helpers
+# ---------------------------------------------------------------------------
+
+
+def _clean(value: Any) -> Optional[str]:
+    raw = str(value or "").strip().lower()
+    return raw or None
+
+
+def default_group_plan() -> str:
+    code = _clean(getattr(settings, "SUBSCRIPTION_DEFAULT_GROUP_PLAN", ""))
+    return code if code in GROUP_PLANS else "gold"
+
+
+def default_pv_plan() -> str:
+    code = _clean(getattr(settings, "SUBSCRIPTION_DEFAULT_PV_PLAN", ""))
+    return code if code in PV_PLANS else "gold"
+
+
+def normalize_group_plan(value: Any) -> str:
+    code = _clean(value)
+    return code if code in GROUP_PLANS else default_group_plan()
+
+
+def normalize_pv_plan(value: Any) -> str:
+    code = _clean(value)
+    return code if code in PV_PLANS else default_pv_plan()
+
+
+def group_plan_code(config: Any) -> str:
+    """Resolve the effective group plan code from a ``GroupConfig`` (or dict)."""
+
+    value = None
+    if config is not None:
+        if isinstance(config, dict):
+            value = config.get("subscription_plan")
+        else:
+            value = getattr(config, "subscription_plan", None)
+    return normalize_group_plan(value)
+
+
+def pv_plan_code(contact: Any) -> str:
+    """Resolve the effective PV plan code from a ``PrivateChatContact``."""
+
+    value = None
+    if contact is not None:
+        if isinstance(contact, dict):
+            value = contact.get("subscription_plan")
+        else:
+            value = getattr(contact, "subscription_plan", None)
+    return normalize_pv_plan(value)
+
+
+def group_features(plan: Any) -> Dict[str, Any]:
+    code = normalize_group_plan(plan)
+    return GROUP_PLANS[code]["features"]
+
+
+def pv_features(plan: Any) -> Dict[str, Any]:
+    code = normalize_pv_plan(plan)
+    return PV_PLANS[code]["features"]
+
+
+def group_plan(config: Any) -> Dict[str, Any]:
+    return GROUP_PLANS[group_plan_code(config)]
+
+
+def pv_plan(contact: Any) -> Dict[str, Any]:
+    return PV_PLANS[pv_plan_code(contact)]
+
+
+def enforcement_on() -> bool:
+    return bool(getattr(settings, "SUBSCRIPTION_ENFORCED", True))
+
+
+def group_feature(config: Any, name: str, *, default: bool = False) -> bool:
+    """Feature flag for a group plan (honours ``SUBSCRIPTION_ENFORCED``)."""
+
+    if not enforcement_on():
+        return True
+    return bool(group_features(group_plan_code(config)).get(name, default))
+
+
+def pv_feature(contact: Any, name: str, *, default: bool = False) -> Any:
+    if not enforcement_on():
+        # When enforcement is off, behave as the top plan.
+        return PV_PLANS["gold"]["features"].get(name, default)
+    return pv_features(pv_plan_code(contact)).get(name, default)
+
+
+# ---------------------------------------------------------------------------
+# Quality menu helpers (PV downloader)
+# ---------------------------------------------------------------------------
+
+
+def pv_max_height(contact: Any) -> int:
+    if not enforcement_on():
+        return int(settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
+    try:
+        value = int(pv_features(pv_plan_code(contact)).get("max_height") or 1080)
+    except (TypeError, ValueError):
+        value = 1080
+    ceiling = int(settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
+    return min(value, ceiling)
+
+
+def quality_options_for(max_height: int):
+    """Filter ``pv_downloader.QUALITY_OPTIONS`` by a plan height ceiling.
+
+    Imported lazily to avoid a circular import (``pv_downloader`` imports this
+    module).  ``best`` and ``audio`` are always kept; numeric options above the
+    ceiling are dropped.
+    """
+
+    from app.bot.services import pv_downloader
+
+    height_map = {"1080": 1080, "720": 720, "480": 480, "360": 360}
+    out = []
+    for key, label in pv_downloader.QUALITY_OPTIONS:
+        if key == "audio":
+            out.append((key, label))
+            continue
+        if key == "best":
+            out.append((key, f"بهترین کیفیت موجود (حداکثر {int(max_height)}p)"))
+            continue
+        h = height_map.get(key, 0)
+        if h <= int(max_height or 1080):
+            out.append((key, label))
+    return out or [("best", f"بهترین کیفیت موجود (حداکثر {int(max_height)}p)")]
+
+
+# ---------------------------------------------------------------------------
+# PV monthly post quota
+# ---------------------------------------------------------------------------
+
+
+def month_start(now: Optional[datetime] = None) -> datetime:
+    now = now or datetime.now(timezone.utc)
+    return now.replace(day=1, hour=0, minute=0, second=0, microsecond=0)
+
+
+def pv_monthly_limit(contact: Any) -> int:
+    if not enforcement_on():
+        return 1_000_000
+    try:
+        return int(pv_features(pv_plan_code(contact)).get("monthly_posts") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+def pv_chat_daily_limit(contact: Any) -> int:
+    if not enforcement_on():
+        return 1_000_000
+    try:
+        return int(pv_features(pv_plan_code(contact)).get("chat_quota_daily") or 0)
+    except (TypeError, ValueError):
+        return 0
+
+
+PV_CHAT_INTENT = "chat"
+
+
+async def pv_chat_used_today(db: Any, user_id: str) -> int:
+    """Count AI chat replies Herby sent to ``user_id`` today (UTC)."""
+
+    from datetime import datetime, time, timezone
+
+    from sqlalchemy import func, select
+
+    from app.models.private_chat import PrivateChatMessage
+
+    try:
+        now = datetime.now(timezone.utc)
+        start = datetime.combine(now.date(), time.min, tzinfo=timezone.utc)
+        stmt = select(func.count(PrivateChatMessage.id)).where(
+            PrivateChatMessage.user_id == str(user_id),
+            PrivateChatMessage.direction == "out",
+            PrivateChatMessage.intent == PV_CHAT_INTENT,
+            PrivateChatMessage.created_at >= start,
+        )
+        value = (await db.execute(stmt)).scalar_one_or_none()
+        return int(value or 0)
+    except Exception:  # pragma: no cover - defensive
+        return 0
+
+
+async def pv_posts_used_this_month(db: Any, user_id: str) -> int:
+    """Count downloaded posts created for ``user_id`` in the current month.
+
+    Only real download items count; cancelled items are excluded.  A missing
+    ``pv_download_items`` table (older DB) yields 0 rather than an error.
+    """
+
+    from sqlalchemy import func, select
+
+    from app.models.private_chat import PvDownloadItem
+
+    try:
+        start = month_start()
+        stmt = select(func.count(PvDownloadItem.id)).where(
+            PvDownloadItem.user_id == str(user_id),
+            PvDownloadItem.created_at >= start,
+            PvDownloadItem.status != "cancelled",
+        )
+        value = (await db.execute(stmt)).scalar_one_or_none()
+        return int(value or 0)
+    except Exception:  # pragma: no cover - defensive (schema not migrated)
+        return 0
+
+
+# ---------------------------------------------------------------------------
+# Catalog serialization for the dashboard/API
+# ---------------------------------------------------------------------------
+
+
+def group_plan_catalog() -> List[Dict[str, Any]]:
+    return [GROUP_PLANS[code] for code in GROUP_PLAN_CODES]
+
+
+def pv_plan_catalog() -> List[Dict[str, Any]]:
+    return [PV_PLANS[code] for code in PV_PLAN_CODES]
+
+
+def catalog_payload() -> Dict[str, Any]:
+    return {
+        "group_plans": group_plan_catalog(),
+        "pv_plans": pv_plan_catalog(),
+        "default_group_plan": default_group_plan(),
+        "default_pv_plan": default_pv_plan(),
+        "enforced": enforcement_on(),
+        "note": (
+            "پلن هر گروه/کاربر به‌صورت مستقل قابل انتخاب است؛ نبود پلن یعنی پلن "
+            "پیش‌فرض سامانه. قفل‌ها در همهٔ پلن‌های گروهی فعال‌اند (موتور قفل "
+            "واقعی هفت مجوز ایتا را پوشش می‌دهد)."
+        ),
+    }

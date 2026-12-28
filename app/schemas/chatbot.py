@@ -9,7 +9,7 @@ the same signed-in account.
 from __future__ import annotations
 
 from datetime import datetime
-from typing import Literal, Optional
+from typing import Any, Dict, List, Literal, Optional
 
 from pydantic import BaseModel, Field
 
@@ -94,6 +94,74 @@ class ChatbotEventRequest(BaseModel):
     # prevents an accidental reply loop.
     is_bot: bool = False
 
+    # ---- Private chats (Eitaa PV / DM) via the signed-in Web bridge --------
+    # Only the local bridge posts payloads with ``private_chat=true``.  PV
+    # events are routed to the private-chat service, never to group
+    # commands/management.
+    private_chat: bool = False
+    peer_id: Optional[str] = Field(default=None, max_length=100)
+    bridge_mid: Optional[str] = Field(default=None, max_length=128)
+    media: Optional[Dict[str, Any]] = None
+
+
+class PrivateChatSettingsUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    ai_enabled: Optional[bool] = None
+    open_access: Optional[bool] = None
+    downloader_enabled: Optional[bool] = None
+    web_search_enabled: Optional[bool] = None
+    canned_enabled: Optional[bool] = None
+    nontext_reply_enabled: Optional[bool] = None
+    download_gate_enabled: Optional[bool] = None
+    download_gate_text: Optional[str] = Field(default=None, max_length=4000)
+
+
+class PvCannedMessageCreate(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=200)
+    text: str = Field(..., min_length=1, max_length=4000)
+    interval_minutes: int = Field(default=60, ge=1, le=43200)
+    enabled: bool = True
+
+
+class PvCannedMessageUpdate(BaseModel):
+    title: Optional[str] = Field(default=None, max_length=200)
+    text: Optional[str] = Field(default=None, max_length=4000)
+    interval_minutes: Optional[int] = Field(default=None, ge=1, le=43200)
+    enabled: Optional[bool] = None
+
+
+class PrivateChatGateDecision(BaseModel):
+    approve: bool
+    note: Optional[str] = Field(default=None, max_length=1000)
+
+
+class PrivateChatContactCreate(BaseModel):
+    user_id: Optional[str] = Field(default=None, max_length=100)
+    username: Optional[str] = Field(default=None, max_length=120)
+    first_name: Optional[str] = Field(default=None, max_length=120)
+    last_name: Optional[str] = Field(default=None, max_length=120)
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class PrivateChatContactUpdate(BaseModel):
+    enabled: Optional[bool] = None
+    blocked: Optional[bool] = None
+    note: Optional[str] = Field(default=None, max_length=500)
+    first_name: Optional[str] = Field(default=None, max_length=120)
+    last_name: Optional[str] = Field(default=None, max_length=120)
+    username: Optional[str] = Field(default=None, max_length=120)
+
+
+class SubscriptionAssign(BaseModel):
+    """Assign a subscription plan to groups (per group) or PV users (per user).
+
+    ``ids`` empty means "all subjects" (select-all).  ``plan`` must be a valid
+    code of the matching family; the endpoint validates it.
+    """
+
+    plan: str = Field(..., min_length=1, max_length=20)
+    ids: List[str] = Field(default_factory=list)
+
 
 class ChatbotSimulateRequest(BaseModel):
     """A fake group message typed in the dashboard simulator."""
@@ -114,6 +182,17 @@ class BridgeStartRequest(BaseModel):
 
     login: bool = False
     headed: bool = False
+    # When true, stop a running bridge first and create a fresh one. Used by
+    # the "open Eitaa Web login window" action so an existing headless bridge
+    # does not silently answer "already running".
+    restart: bool = False
+
+
+class BridgeRestartRequest(BaseModel):
+    """Recreate the shared Eitaa Web bridge (defaults to the login window)."""
+
+    login: bool = True
+    headed: bool = True
 
 
 class BridgeBindRequest(BaseModel):

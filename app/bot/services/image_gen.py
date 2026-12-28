@@ -1,4 +1,10 @@
-"""Image-generation command helper (NVIDIA NIM FLUX.2 Klein).
+"""Isolated image-generation service + command helper (NVIDIA NIM FLUX.2 Klein).
+
+Image generation is deliberately separate from Herby's single local chat AI
+engine (Ollama + Gemma 4): Ollama does not generate images, so the existing
+NVIDIA NIM image endpoint is kept as an isolated *media* service with its own
+``NVIDIA_IMAGE_*`` settings.  Nothing in the chat/agent AI stack calls cloud
+LLMs; only the explicit image command/tool reaches this service.
 
 The assistant can create an image from a text prompt and hand the group engine
 a ``send_photo`` action.  The Eitaa Web bridge uploads the image through the
@@ -8,15 +14,44 @@ the same via its ``photo`` item kind.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+import binascii
+import json
 import logging
 import struct
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
 
-from app.bot.services.ai_provider import AIGateway, ImageGenerationError, ImageResult
+import httpx
+
+from app.core.config import settings
 
 logger = logging.getLogger("herby.image")
+
+
+class ImageGenerationError(RuntimeError):
+    """Raised when image generation fails with a user-presentable message."""
+
+
+@dataclass
+class ImageResult:
+    image_bytes: bytes
+    mime_type: str
+    provider: str
+    model: str
+    prompt: str
+    extension: str = "jpg"
+
+
+def _detect_image_format(data: bytes) -> Tuple[str, str]:
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg", "jpg"
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png", "png"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp", "webp"
+    return "image/jpeg", "jpg"
 
 
 def image_dimensions(data: bytes) -> Tuple[int, int]:
@@ -62,6 +97,7 @@ def image_dimensions(data: bytes) -> Tuple[int, int]:
         pass
     return 1024, 1024
 
+
 IMAGE_USAGE = (
     "🎨 **چه تصویری برایت بسازم؟**\n\n"
     "توضیح تصویر را بعد از دستور بنویس؛ مثلاً:\n"
@@ -96,6 +132,233 @@ class ImageCommandResult:
     detail: Dict[str, Any] = field(default_factory=dict)
 
 
+class ImageGenerator:
+    """Isolated NVIDIA NIM FLUX.2 Klein image client (media service only)."""
+
+    provider = "nvidia"
+
+    def __init__(self) -> None:
+        self._client: Optional[httpx.AsyncClient] = None
+
+    async def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None:
+            self._client = httpx.AsyncClient()
+        return self._client
+
+    async def close(self) -> None:
+        if self._client is not None:
+            await self._client.aclose()
+            self._client = None
+
+    @property
+    def image_enabled(self) -> bool:
+        return bool(
+            settings.IMAGE_GENERATION_ENABLED
+            and settings.NVIDIA_IMAGE_ENABLED
+            and str(settings.NVIDIA_API_KEY or "").strip()
+            and str(settings.NVIDIA_IMAGE_URL or "").strip()
+        )
+
+    async def generate_image(self, prompt: str) -> ImageResult:
+        """Generate one image with NVIDIA NIM's FLUX.2 Klein endpoint.
+
+        The endpoint accepts only ``{"prompt": "..."}``; extra fields (like
+        ``model`` or ``response_format``) are rejected with HTTP 422.  The
+        response contains a base64 JPEG/PNG under ``artifacts[0].base64``.
+        """
+
+        clean = " ".join(str(prompt or "").split()).strip()
+        if not clean:
+            raise ImageGenerationError("برای ساخت تصویر، توضیح تصویر را بنویس. 🎨")
+        max_chars = max(80, int(settings.NVIDIA_IMAGE_MAX_PROMPT_CHARS or 800))
+        if len(clean) > max_chars:
+            clean = clean[:max_chars].rstrip()
+        if not self.image_enabled:
+            raise ImageGenerationError(
+                "ساخت تصویر در حال حاضر فعال نیست. برای فعال شدن، کلید NVIDIA_API_KEY را "
+                "در تنظیمات (فایل .env) قرار بده و سرور را دوباره اجرا کن. 🎨"
+            )
+
+        client = await self._get_client()
+        url = str(settings.NVIDIA_IMAGE_URL).strip()
+        headers = {
+            "Content-Type": "application/json; charset=utf-8",
+            "Accept": "application/json",
+            "Authorization": f"Bearer {settings.NVIDIA_API_KEY.strip()}",
+            "User-Agent": "herby/1.0",
+        }
+        body = json.dumps({"prompt": clean}, ensure_ascii=False).encode("utf-8")
+        timeout = float(settings.NVIDIA_IMAGE_TIMEOUT_SECONDS or 75.0)
+
+        data: Any = None
+        for attempt in range(2):
+            try:
+                resp = await client.post(url, content=body, headers=headers, timeout=timeout)
+            except httpx.TimeoutException:
+                if attempt == 0:
+                    await asyncio.sleep(0.4)
+                    continue
+                raise ImageGenerationError(
+                    "ساخت تصویر بیش از حد طول کشید. لطفاً کمی بعد دوباره تلاش کن. ⏳"
+                )
+            except httpx.HTTPError as exc:
+                logger.warning("Image generation transport error: %s", exc)
+                if attempt == 0:
+                    await asyncio.sleep(0.4)
+                    continue
+                raise ImageGenerationError(
+                    "ارتباط با سرویس تصویر NVIDIA برقرار نشد. اتصال اینترنت را بررسی کن و "
+                    "دوباره تلاش کن. 🌐"
+                )
+            status = int(getattr(resp, "status_code", 0) or 0)
+            if status in (429, 500, 502, 503, 504) and attempt == 0:
+                await asyncio.sleep(0.6)
+                continue
+            if status in (401, 403):
+                raise ImageGenerationError(
+                    "کلید NVIDIA NIM نامعتبر است یا دسترسی ساخت تصویر ندارد. 🔑"
+                )
+            if status >= 400:
+                detail = ""
+                try:
+                    payload = resp.json()
+                    if isinstance(payload, dict):
+                        detail = str(
+                            payload.get("detail")
+                            or payload.get("error")
+                            or payload.get("message")
+                            or payload.get("status")
+                            or ""
+                        )
+                except Exception:
+                    detail = str(getattr(resp, "text", "") or "")
+                detail = detail.strip()
+                lowered = detail.casefold()
+                if any(
+                    token in lowered
+                    for token in (
+                        "content_filter",
+                        "content filtered",
+                        "nsfw",
+                        "safety",
+                        "policy",
+                        "blocked",
+                        "filtered",
+                    )
+                ):
+                    raise ImageGenerationError(
+                        "🚫 پرامپت توسط فیلتر محتوای NVIDIA رد شد. موضوع یا عبارت دیگری را امتحان کن."
+                    )
+                if status in (400, 422):
+                    raise ImageGenerationError(
+                        "درخواست ساخت تصویر نامعتبر بود"
+                        + (f" ({detail[:160]})" if detail else f" (HTTP {status})")
+                        + "."
+                    )
+                if status == 429:
+                    raise ImageGenerationError(
+                        "سرویس تصویر NVIDIA شلوغ است. کمی بعد دوباره تلاش کن. ⏳"
+                    )
+                if status >= 500:
+                    raise ImageGenerationError(
+                        "سرویس تصویر NVIDIA در حال حاضر پاسخ نداد. کمی بعد دوباره تلاش کن. ⚠️"
+                    )
+                raise ImageGenerationError(
+                    "ساخت تصویر ناموفق بود"
+                    + (f": {detail[:160]}" if detail else f" (HTTP {status}).")
+                )
+            try:
+                data = resp.json()
+            except Exception as exc:
+                logger.warning("Image generation invalid JSON: %s", exc)
+                raise ImageGenerationError(
+                    "پاسخ سرویس تصویر نامعتبر بود. کمی بعد دوباره تلاش کن. ⚠️"
+                )
+            break
+
+        if data is None:
+            raise ImageGenerationError(
+                "سرویس تصویر NVIDIA پاسخی نداد. کمی بعد دوباره تلاش کن. ⚠️"
+            )
+        return self._parse_image_response(data, prompt=clean)
+
+    def _parse_image_response(self, data: Any, *, prompt: str) -> ImageResult:
+        artifacts: list[Any] = []
+        if isinstance(data, dict):
+            raw_artifacts = data.get("artifacts")
+            if isinstance(raw_artifacts, list):
+                artifacts = raw_artifacts
+            if not artifacts:
+                raw_data = data.get("data")
+                if isinstance(raw_data, list):
+                    artifacts = raw_data
+
+        status_text = ""
+        if isinstance(data, dict):
+            status_text = " ".join(
+                str(data.get(key) or "")
+                for key in ("finishReason", "finish_reason", "status", "error", "detail")
+            )
+
+        filter_tokens = (
+            "content_filtered",
+            "content filtered",
+            "filtered",
+            "nsfw",
+            "safety",
+            "blocked",
+        )
+        for artifact in artifacts:
+            if not isinstance(artifact, dict):
+                continue
+            finish = " ".join(
+                str(artifact.get(key) or "")
+                for key in ("finishReason", "finish_reason", "status")
+            )
+            combined = f"{status_text} {finish}".casefold()
+            b64 = (
+                artifact.get("base64")
+                or artifact.get("b64_json")
+                or artifact.get("image")
+                or artifact.get("image_base64")
+            )
+            if isinstance(b64, str) and b64.strip():
+                text = b64.strip()
+                if text.startswith("data:") and "," in text:
+                    text = text.split(",", 1)[1]
+                try:
+                    raw = base64.b64decode(text, validate=False)
+                except (ValueError, binascii.Error):
+                    raise ImageGenerationError(
+                        "داده تصویر دریافتی نامعتبر بود. دوباره تلاش کن. ⚠️"
+                    )
+                if len(raw) < 64:
+                    raise ImageGenerationError(
+                        "تصویر دریافتی خیلی کوچک یا ناقص بود. دوباره تلاش کن. ⚠️"
+                    )
+                mime, ext = _detect_image_format(raw)
+                return ImageResult(
+                    image_bytes=raw,
+                    mime_type=mime,
+                    provider="nvidia",
+                    model=str(settings.NVIDIA_IMAGE_MODEL or "flux.2-klein-4b"),
+                    prompt=prompt,
+                    extension=ext,
+                )
+            if any(token in combined for token in filter_tokens):
+                raise ImageGenerationError(
+                    "🚫 پرامپت توسط فیلتر محتوای NVIDIA رد شد. موضوع یا عبارت دیگری را امتحان کن."
+                )
+
+        if any(token in status_text.casefold() for token in filter_tokens):
+            raise ImageGenerationError(
+                "🚫 پرامپت توسط فیلتر محتوای NVIDIA رد شد. موضوع یا عبارت دیگری را امتحان کن."
+            )
+        raise ImageGenerationError(
+            "سرویس تصویر NVIDIA خروجی معتبری برنگرداند. کمی بعد دوباره تلاش کن. ⚠️"
+        )
+
+
 async def generate_image_for_command(
     prompt: str,
     *,
@@ -105,8 +368,8 @@ async def generate_image_for_command(
 ) -> ImageCommandResult:
     """Generate an image and build the bridge action carrying it.
 
-    ``gateway`` may be the caller's :class:`AIGateway`; when it is missing or
-    does not support image generation a fresh gateway is created.  Errors are
+    ``gateway`` may be an :class:`ImageGenerator`; when it is missing or does
+    not support image generation a fresh generator is created.  Errors are
     converted into a friendly Persian message instead of being raised.
     """
 
@@ -118,7 +381,7 @@ async def generate_image_for_command(
     gw = gateway if callable(getattr(gateway, "generate_image", None)) else None
     owns_gateway = gw is None
     if gw is None:
-        gw = AIGateway()
+        gw = ImageGenerator()
     try:
         result: ImageResult = await gw.generate_image(clean)
     except ImageGenerationError as exc:
