@@ -338,6 +338,11 @@ _SPECS: List[Dict[str, str]] = [
         "label": "ورود به یوتیوب و برداشت کوکی",
         "description": "با Playwright یک مرورگر باز می‌کند تا یک‌بار وارد یوتیوب شوی و cookies.txt ساخته شود.",
     },
+    {
+        "key": "channel_browser",
+        "label": "خواندن صفحهٔ کانال با مرورگر",
+        "description": "صفحهٔ واقعی کانال یوتیوب را باز می‌کند، تعداد پست را از هدر می‌خواند و برای بازهٔ انتخابی اسکرول می‌کند (fallback به yt-dlp).",
+    },
 ]
 
 
@@ -386,6 +391,24 @@ def _plugin_entry(spec: Dict[str, str]) -> Dict[str, Any]:
             available=playwright_available(),
             kind="auth",
             detail="آماده" if playwright_available() else "Playwright نصب نیست",
+        )
+    elif key == "channel_browser":
+        enabled = bool(getattr(settings, "PV_DOWNLOAD_CHANNEL_BROWSER", True))
+        ready = enabled and playwright_available()
+        entry.update(
+            available=playwright_available(),
+            configured=enabled,
+            kind="reader",
+            detail=(
+                "فعال (صفحهٔ واقعی کانال خوانده می‌شود)"
+                if ready
+                else (
+                    "خاموش؛ فقط yt-dlp"
+                    if not enabled
+                    else "Playwright نصب نیست"
+                )
+            ),
+            ready=ready,
         )
     return entry
 

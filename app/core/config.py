@@ -263,6 +263,21 @@ class Settings(BaseSettings):
     PV_DOWNLOAD_POT_SERVER_DIR: str = ""
     PV_DOWNLOAD_POT_PORT: int = Field(4416, ge=1, le=65535)
     PV_DOWNLOAD_POT_AUTOSTART: bool = True
+    # --- Browser channel reader (opens the real YouTube channel page) --------
+    # When true the downloader opens the *actual* channel page in a hidden,
+    # signed-in Chromium (reusing the saved YouTube cookies, the same session as
+    # the cookie harvester), reads the post count shown next to the channel name
+    # and, when a range is requested, scrolls the page to list the posts of that
+    # range.  If YouTube refuses the page ("sign in to confirm you're not a
+    # bot", consent wall, not signed in) the whole thing falls back to yt-dlp
+    # automatically.  Nothing is ever faked — a failed read reports honestly.
+    PV_DOWNLOAD_CHANNEL_BROWSER: bool = True
+    PV_DOWNLOAD_CHANNEL_HEADLESS: bool = True
+    PV_DOWNLOAD_CHANNEL_TIMEOUT_SECONDS: int = Field(60, ge=10, le=300)
+    # Only scroll the live page when the requested window is at most this large
+    # (scrolling thousands of tiles is slow); longer/full enumerations use
+    # yt-dlp while the header count still comes from the page.
+    PV_DOWNLOAD_CHANNEL_SCROLL_MAX: int = Field(600, ge=20, le=5000)
 
     # --- Subscription plans (group management + PV/downloader) ---------------
     # Two plan families are assignable per group (``group_configs``) and per PV

@@ -323,6 +323,10 @@ def tool_status() -> Dict[str, Any]:
         "cookies_source": cookies_source(),
         "cookies_file": str(managed_cookies_path()),
         "custom_extractor": bool(getattr(settings, "PV_DOWNLOAD_CUSTOM_EXTRACTOR", True)),
+        "channel_browser": channel_browser_enabled(),
+        "channel_browser_available": _channel_browser_available(),
+        "channel_headless": bool(getattr(settings, "PV_DOWNLOAD_CHANNEL_HEADLESS", True)),
+        "channel_scroll_max": int(getattr(settings, "PV_DOWNLOAD_CHANNEL_SCROLL_MAX", 600) or 600),
         "cookies_logged_in": bool(plugins.managed_cookies_verified().get("logged_in")),
         "cookies_auth_keys": plugins.managed_cookies_verified().get("auth_keys") or [],
         "pot_plugin_installed": plugins.pot_plugin_installed(),
@@ -819,6 +823,67 @@ def filter_entries_by_kind(entries: List[Dict[str, Any]], kind: str) -> List[Dic
     return items
 
 
+def channel_browser_enabled() -> bool:
+    """True when the browser channel reader should be tried before yt-dlp."""
+
+    return bool(getattr(settings, "PV_DOWNLOAD_CHANNEL_BROWSER", True))
+
+
+def _looks_like_channel_url(url: str) -> bool:
+    """True only for real YouTube channel URLs (never a single video/playlist).
+
+    Prevents opening a browser for a plain video link, which has no channel
+    header count and no grid to scroll.
+    """
+
+    low = str(url or "").strip().casefold().rstrip("/")
+    if not is_youtube_url(low):
+        return False
+    if "/watch" in low or "/shorts/" in low or "youtu.be/" in low or "list=" in low or "/playlist" in low:
+        return False
+    return any(token in low for token in ("/@", "/channel/", "/c/", "/user/"))
+
+
+def _channel_browser_available() -> bool:
+    """True when the browser channel reader can actually run (Playwright)."""
+
+    try:
+        from app.bot.services import yt_channel
+
+        return yt_channel.available()
+    except Exception:  # pragma: no cover - import guard
+        return False
+
+
+async def _browse_channel(target: str, *, key: str, cap: int) -> Optional[Dict[str, Any]]:
+    """Best-effort browser read of a YouTube channel; ``None`` on any failure.
+
+    For a full enumeration (``cap <= 0``) only the header **count** is read
+    (the entry list still comes from yt-dlp, which pages quickly).  For a
+    bounded window (``0 < cap <= PV_DOWNLOAD_CHANNEL_SCROLL_MAX``) the page is
+    scrolled to list the posts of that range.  Returns ``None`` so the caller
+    silently falls back to yt-dlp whenever the browser cannot read the page.
+    """
+
+    if not channel_browser_enabled() or not _looks_like_channel_url(target):
+        return None
+    try:
+        from app.bot.services import yt_channel
+    except Exception:  # pragma: no cover - import guard
+        return None
+    if not yt_channel.available():
+        return None
+    scroll_max = int(getattr(settings, "PV_DOWNLOAD_CHANNEL_SCROLL_MAX", 600) or 600)
+    want_scroll = cap > 0 and cap <= scroll_max
+    try:
+        return await yt_channel.probe_channel(
+            target, kind=key, limit=(cap if want_scroll else 0)
+        )
+    except Exception as exc:  # noqa: BLE001 - never break probing on a browser error
+        logger.debug("channel browser read failed: %s", exc)
+        return None
+
+
 async def probe_kind(
     url: str, *, kind: str = "any", limit: Optional[int] = None
 ) -> Dict[str, Any]:
@@ -828,6 +893,10 @@ async def probe_kind(
     so shorts and long videos are listed correctly; entries are then filtered
     by kind (a safety net for other platforms) and capped at ``limit``.
     ``limit=0`` means "no cap" — enumerate and return every matching entry.
+
+    When the browser channel reader is enabled it opens the real channel page to
+    read the header post-count and, for a bounded window, to scroll/list the
+    range; anything it cannot read falls back to yt-dlp (never faked).
     """
 
     if limit is None:
@@ -838,7 +907,25 @@ async def probe_kind(
     if key not in KIND_KEYS:
         key = "any"
     target = channel_tab_url(url, key)
-    res = await probe(target, limit=cap)
+
+    header_count: Optional[int] = None
+    browser_entries: Optional[List[Dict[str, Any]]] = None
+    browsed = await _browse_channel(target, key=key, cap=cap)
+    if isinstance(browsed, dict) and browsed.get("ok"):
+        header_count = browsed.get("header_count")
+        if cap > 0 and browsed.get("entries"):
+            browser_entries = browsed["entries"]
+
+    if browser_entries:
+        res: Dict[str, Any] = {
+            "ok": True,
+            "kind": "playlist",
+            "title": None,
+            "extractor": "youtube_browser",
+            "entries": browser_entries,
+        }
+    else:
+        res = await probe(target, limit=cap)
     if not res.get("ok"):
         return res
     entries = [e for e in (res.get("entries") or []) if isinstance(e, dict)]
@@ -856,6 +943,8 @@ async def probe_kind(
     out["entries"] = filtered if cap <= 0 else filtered[:cap]
     out["kind_filter"] = key
     out["capped"] = cap > 0
+    if header_count:
+        out["header_count"] = int(header_count)
     return out
 
 

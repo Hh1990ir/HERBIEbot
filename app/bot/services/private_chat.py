@@ -1167,9 +1167,21 @@ def _range_menu_text(request: PvDownloadRequest) -> str:
     total = len(entries)
     meta = request.entries if isinstance(request.entries, dict) else {}
     enumerated_all = bool(meta.get("enum_all"))
+    header_count = meta.get("header_count")
+    try:
+        header_count = int(header_count) if header_count else None
+    except (TypeError, ValueError):
+        header_count = None
     if total <= 0:
         head = "🎯 اول بازهٔ پست‌ها را انتخاب کن (شماره‌ها از جدید به قدیم؛ ۱ = جدیدترین)."
+    elif header_count and header_count != total:
+        head = (
+            "🎯 اول بازهٔ پست‌ها را انتخاب کن (شماره‌ها از جدید به قدیم؛ ۱ = جدیدترین پست).\n"
+            f"📊 پل صفحهٔ یوتیوب کانال را باز کرد و طبق آن {header_count} پست دارد؛ "
+            f"در حال حاضر {total} مورد فهرست شده (۱ تا {total})."
+        )
     else:
+        shown_total = header_count if header_count else total
         source = (
             "این کانال را کامل از پل بررسی کردم"
             if enumerated_all
@@ -1177,7 +1189,7 @@ def _range_menu_text(request: PvDownloadRequest) -> str:
         )
         head = (
             "🎯 اول بازهٔ پست‌ها را انتخاب کن (شماره‌ها از جدید به قدیم؛ ۱ = جدیدترین پست).\n"
-            f"📊 {source} و {total} پست دارد (۱ تا {total})."
+            f"📊 {source} و {shown_total} پست دارد (۱ تا {shown_total})."
         )
     lines = [
         head,
@@ -1214,6 +1226,11 @@ async def _prepare_range_entries(request: PvDownloadRequest, kind: str) -> bool:
     meta = dict(request.entries or {})
     meta["entries"] = entries
     meta["enum_all"] = bool(resolved.get("capped") is False)
+    if resolved.get("header_count"):
+        try:
+            meta["header_count"] = int(resolved["header_count"])
+        except (TypeError, ValueError):
+            pass
     request.entries = meta
     if resolved.get("title"):
         request.source_title = resolved.get("title")
