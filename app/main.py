@@ -167,9 +167,10 @@ async def lifespan(app: FastAPI):
         yield
     finally:
         try:
-            from app.bot.services.downloader_plugins import stop_pot_server
+            from app.bot.services.downloader_plugins import stop_pot_server, stop_harvest
 
             stop_pot_server()
+            stop_harvest()
         except Exception as exc:  # pragma: no cover - shutdown guard
             logger.warning("bgutil PO-token provider stop failed: %s", exc)
         try:

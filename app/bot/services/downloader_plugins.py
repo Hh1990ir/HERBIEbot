@@ -27,6 +27,7 @@ import logging
 import socket
 import subprocess
 import sys
+import threading
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -524,6 +525,13 @@ _LOGIN_URL = (
     "?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F"
 )
 _harvest_state: Dict[str, Any] = {"running": False, "ok": None, "message": "", "auth_keys": []}
+_harvest_proc: Optional[subprocess.Popen] = None
+_harvest_lock = threading.Lock()
+
+
+def _project_root() -> Path:
+    # downloader_plugins.py -> services -> bot -> app -> <root>
+    return Path(__file__).resolve().parents[3]
 
 
 def harvest_status() -> Dict[str, Any]:
@@ -594,6 +602,48 @@ def _cdp_ready(port: int, timeout: float) -> bool:
     return False
 
 
+def _port_file(folder: Path) -> Path:
+    # Sits next to (not inside) the profile dir so it survives profile resets.
+    return Path(folder).parent / "yt_login_port.txt"
+
+
+def _existing_harvest_port(folder: Path) -> Optional[int]:
+    """Return the CDP port of an already-open harvest browser, if any."""
+
+    path = _port_file(folder)
+    try:
+        port = int(path.read_text(encoding="utf-8").strip())
+    except (OSError, ValueError):
+        return None
+    if port and _cdp_ready(port, timeout=1.0):
+        return port
+    return None
+
+
+def _remember_harvest_port(folder: Path, port: int) -> None:
+    try:
+        _port_file(folder).write_text(str(port), encoding="utf-8")
+    except OSError:  # pragma: no cover - disk guard
+        pass
+
+
+def _harvest_profile_dir(profile_dir: Optional[Path] = None) -> Path:
+    """Return the *absolute* harvest browser profile directory.
+
+    Chrome silently exits when handed a relative ``--user-data-dir`` (no window,
+    no debug port), so the path must be absolutised before it is used.
+    """
+
+    base = profile_dir or (
+        Path(str(settings.PV_DOWNLOAD_DIR or "data/media/pv_downloads")).expanduser()
+        / "yt_login_profile"
+    )
+    try:
+        return Path(base).expanduser().resolve()
+    except OSError:  # pragma: no cover - path guard
+        return Path(base).expanduser().absolute()
+
+
 async def _harvest_real_browser(
     *,
     folder: Path,
@@ -619,33 +669,65 @@ async def _harvest_real_browser(
 
     from app.bot.services.pv_downloader import write_managed_cookies
 
-    port = _pick_debug_port()
-    args = [
-        browser_path,
-        f"--user-data-dir={folder}",
-        f"--remote-debugging-port={port}",
-        "--no-first-run",
-        "--no-default-browser-check",
-        "--start-maximized",
-        _LOGIN_URL,
-    ]
-    try:
-        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    except Exception as exc:  # pragma: no cover - spawn guard
-        logger.warning("real-browser launch failed: %s", exc)
-        return None
+    # Reuse a harvest browser that is already open (its port is cached next to
+    # the profile).  Re-launching with the same ``--user-data-dir`` would only
+    # hand off to the running instance and exit, leaving no debug port.
+    port = _existing_harvest_port(folder)
+    if port is not None:
+        logger.info("real-browser harvest: reusing open browser on port %s", port)
+    else:
+        port = _pick_debug_port()
+        args = [
+            browser_path,
+            f"--user-data-dir={folder}",
+            f"--remote-debugging-port={port}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--start-maximized",
+            _LOGIN_URL,
+        ]
+        try:
+            proc = subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            logger.info("real-browser harvest: launched %s pid=%s port=%s", browser_path, proc.pid, port)
+        except Exception as exc:  # pragma: no cover - spawn guard
+            logger.warning("real-browser launch failed: %s", exc)
+            return None
 
-    if not _cdp_ready(port, timeout=30.0):
-        return {
-            "ok": False,
-            "error": "cdp_unavailable",
-            "message": "مرورگر باز شد ولی اتصال دیباگ برقرار نشد؛ دوباره تلاش کن.",
-        }
+        _remember_harvest_port(folder, port)
+        if not _cdp_ready(port, timeout=30.0):
+            handed_off = proc.poll() is not None
+            logger.warning(
+                "real-browser harvest: CDP port %s not ready (handed_off=%s)", port, handed_off
+            )
+            if handed_off:
+                return {
+                    "ok": False,
+                    "error": "browser_busy",
+                    "message": (
+                        "یک پنجرهٔ ورود یوتیوب از قبل باز است. همان پنجره را پیدا کن و در آن وارد شو، "
+                        "یا همهٔ پنجره‌های آن را ببند و دوباره «ورود به یوتیوب» را بزن."
+                    ),
+                }
+            return {
+                "ok": False,
+                "error": "cdp_unavailable",
+                "message": "مرورگر باز شد ولی اتصال دیباگ برقرار نشد؛ دوباره تلاش کن.",
+            }
 
     pw_cm = async_playwright()
     pw = await pw_cm.__aenter__()
     try:
-        browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+        try:
+            browser = await asyncio.wait_for(
+                pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}"), timeout=20.0
+            )
+        except Exception as exc:  # noqa: BLE001 - connect guard
+            logger.warning("real-browser harvest: CDP connect to %s failed: %s", port, exc)
+            return {
+                "ok": False,
+                "error": "cdp_connect_failed",
+                "message": "اتصال به مرورگر برقرار نشد؛ دوباره تلاش کن.",
+            }
         contexts = browser.contexts
         context = contexts[0] if contexts else await browser.new_context()
         waited = 0.0
@@ -710,7 +792,7 @@ async def harvest_youtube_cookies(
         return {"ok": False, "error": "playwright_unavailable", "message": "کتابخانهٔ Playwright نصب نیست."}
     from app.bot.services.pv_downloader import managed_cookies_path, write_managed_cookies
 
-    folder = profile_dir or (Path(str(settings.PV_DOWNLOAD_DIR or "data/media/pv_downloads")).expanduser() / "yt_login_profile")
+    folder = _harvest_profile_dir(profile_dir)
     try:
         folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:  # pragma: no cover - disk guard
@@ -789,30 +871,179 @@ async def harvest_youtube_cookies(
             pass
 
 
-async def _run_harvest(profile_dir: Optional[Path], timeout: int) -> None:
-    _harvest_state.update(running=True, ok=None, message="در حال باز کردن مرورگر…", auth_keys=[])
+def _parse_worker_result(text: str) -> Dict[str, Any]:
+    """Return the last JSON object printed by the harvest worker."""
+
+    for line in reversed((text or "").strip().splitlines()):
+        line = line.strip()
+        if not line.startswith("{"):
+            continue
+        try:
+            obj = json.loads(line)
+        except ValueError:
+            continue
+        if isinstance(obj, dict):
+            return obj
+    return {}
+
+
+def _read_text(path: Optional[Path]) -> str:
     try:
-        result = await harvest_youtube_cookies(profile_dir=profile_dir, timeout=timeout)
-        _harvest_state.update(
-            running=False,
-            ok=bool(result.get("ok")),
-            message=str(result.get("message") or ""),
-            auth_keys=result.get("auth_keys") or [],
-        )
-    except Exception as exc:  # pragma: no cover - task guard
-        _harvest_state.update(running=False, ok=False, message=f"خطای غیرمنتظره: {str(exc)[:200]}")
+        if path and Path(path).exists():
+            return Path(path).read_text(encoding="utf-8", errors="replace")
+    except OSError:  # pragma: no cover - read guard
+        pass
+    return ""
+
+
+def _harvest_supervise(
+    proc: subprocess.Popen,
+    timeout: int,
+    out_path: Optional[Path] = None,
+    err_path: Optional[Path] = None,
+) -> None:
+    """Wait for the out-of-process harvester and publish its result.
+
+    A hard deadline guarantees the harvest state can never wedge on ``running``
+    forever (e.g. a browser that stays alive keeps inherited handles open); on
+    expiry the worker is killed and the operator is told to retry.  Worker
+    output is captured to files (not pipes) for the same reason.
+    """
+
+    global _harvest_proc
+
+    try:
+        proc.wait(timeout=max(60.0, float(timeout) + 60.0))
+        result = _parse_worker_result(_read_text(out_path))
+    except subprocess.TimeoutExpired:
+        try:
+            proc.kill()
+            proc.wait(timeout=10.0)
+        except Exception:  # pragma: no cover - kill guard
+            pass
+        result = {
+            "ok": False,
+            "message": "برداشت کوکی بیش از حد طول کشید و متوقف شد؛ دوباره «ورود به یوتیوب» را بزن.",
+        }
+    except Exception:  # pragma: no cover - wait guard
+        result = {}
+    if not result:
+        err = _read_text(err_path).strip().splitlines()[-1:] or [""]
+        result = {
+            "ok": False,
+            "message": "کارگر برداشت کوکی بدون نتیجه پایان یافت.",
+            "detail": err[0][-200:],
+        }
+    _harvest_state.update(
+        running=False,
+        ok=bool(result.get("ok")),
+        message=str(
+            result.get("message")
+            or ("کوکی‌های ورود یوتیوب ذخیره شد." if result.get("ok") else "برداشت کوکی ناموفق بود.")
+        ),
+        auth_keys=result.get("auth_keys") or [],
+    )
+    with _harvest_lock:
+        if _harvest_proc is proc:
+            _harvest_proc = None
+
+
+def harvest_running() -> bool:
+    with _harvest_lock:
+        proc = _harvest_proc
+    return proc is not None and proc.poll() is None
+
+
+def stop_harvest() -> None:
+    """Terminate a running harvester (used on app shutdown)."""
+
+    global _harvest_proc
+
+    with _harvest_lock:
+        proc = _harvest_proc
+        _harvest_proc = None
+    if proc is not None and proc.poll() is None:
+        try:
+            proc.terminate()
+        except Exception:  # pragma: no cover - kill guard
+            pass
 
 
 def start_harvest(*, timeout: int = 300) -> Dict[str, Any]:
-    """Start the interactive harvester as a background task (idempotent)."""
+    """Start the interactive harvester as an isolated worker *process*.
 
-    if _harvest_state.get("running"):
+    The harvester is deliberately run out-of-process: its synchronous checks
+    (DevTools readiness polling, browser launch) would otherwise block the
+    asyncio event loop driving the dashboard for tens of seconds, which on
+    Windows can wedge uvicorn's accept loop and make the whole app unreachable.
+    A separate process keeps the server responsive no matter what the harvester
+    does.  Idempotent: a second call while one is running is a no-op.
+    """
+
+    global _harvest_proc
+
+    if harvest_running():
         return {"ok": True, "running": True, "message": "برداشت کوکی از قبل در حال اجراست."}
     if not playwright_available():
         return {"ok": False, "running": False, "message": "کتابخانهٔ Playwright نصب نیست."}
+
+    cmd = [
+        sys.executable,
+        "-m",
+        "app.bot.services.yt_login_worker",
+        "--timeout",
+        str(int(timeout)),
+    ]
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if sys.platform == "win32" else 0
+    log_dir = _project_root() / "logs"
+    out_path = log_dir / "harvest_worker.out"
+    err_path = log_dir / "harvest_worker.err"
+    stdout = stderr = subprocess.DEVNULL
+    opened: List[Any] = []
     try:
-        loop = asyncio.get_running_loop()
-    except RuntimeError:
-        return {"ok": False, "running": False, "message": "حلقهٔ رویداد در دسترس نیست."}
-    loop.create_task(_run_harvest(None, timeout))
+        log_dir.mkdir(parents=True, exist_ok=True)
+        stdout = open(out_path, "w", encoding="utf-8", errors="replace")
+        stderr = open(err_path, "w", encoding="utf-8", errors="replace")
+        opened = [stdout, stderr]
+    except OSError:  # pragma: no cover - log guard
+        stdout = stderr = subprocess.DEVNULL
+    try:
+        proc = subprocess.Popen(
+            cmd,
+            cwd=str(_project_root()),
+            stdout=stdout,
+            stderr=stderr,
+            creationflags=creationflags,
+        )
+    except Exception as exc:  # pragma: no cover - spawn guard
+        for handle in opened:
+            try:
+                handle.close()
+            except OSError:
+                pass
+        return {
+            "ok": False,
+            "running": False,
+            "message": f"اجرای کارگر ورود یوتیوب ناموفق بود: {str(exc)[:200]}",
+        }
+    finally:
+        for handle in opened:
+            try:
+                handle.close()
+            except OSError:
+                pass
+
+    with _harvest_lock:
+        _harvest_proc = proc
+    _harvest_state.update(
+        running=True,
+        ok=None,
+        message="پنجرهٔ مرورگر باز شد؛ وارد یوتیوب شو.",
+        auth_keys=[],
+    )
+    threading.Thread(
+        target=_harvest_supervise,
+        args=(proc, int(timeout), out_path, err_path),
+        daemon=True,
+    ).start()
     return {"ok": True, "running": True, "message": "پنجرهٔ مرورگر باز شد؛ وارد یوتیوب شو."}

@@ -250,3 +250,169 @@ def test_pot_server_api_roundtrip(tmp_path, monkeypatch):
         assert stopped.status_code == 200, stopped.text
         assert stopped.json()["server"]["running"] is False
 
+
+# ---------------------------------------------------------------------------
+# Out-of-process cookie harvester (no real browser/process spawned)
+# ---------------------------------------------------------------------------
+
+
+def test_parse_worker_result():
+    from app.bot.services import downloader_plugins as dp
+
+    assert dp._parse_worker_result("") == {}
+    text = 'noise line\n{"ok": false, "message": "a"}\ntrailing'
+    assert dp._parse_worker_result(text) == {"ok": False, "message": "a"}
+    # Last JSON object wins.
+    both = '{"ok": false}\n{"ok": true, "auth_keys": ["SID"]}'
+    assert dp._parse_worker_result(both)["ok"] is True
+
+
+def test_harvest_profile_dir_is_absolute():
+    from pathlib import Path
+
+    from app.bot.services import downloader_plugins as dp
+
+    # Relative settings value must be absolutised (Chrome exits on a relative
+    # --user-data-dir, which is what made the harvest silently do nothing).
+    default = dp._harvest_profile_dir()
+    assert default.is_absolute()
+    assert default.name == "yt_login_profile"
+    custom = dp._harvest_profile_dir(Path("data/media/pv_downloads/yt_login_profile"))
+    assert custom.is_absolute()
+
+
+def test_port_file_reuse_detects_open_browser(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    from app.bot.services import downloader_plugins as dp
+
+    folder = (tmp_path / "yt_login_profile").resolve()
+    folder.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setattr(dp, "_cdp_ready", lambda port, timeout: port == 9321)
+    dp._remember_harvest_port(folder, 9321)
+    assert dp._existing_harvest_port(folder) == 9321
+    monkeypatch.setattr(dp, "_cdp_ready", lambda port, timeout: False)
+    assert dp._existing_harvest_port(folder) is None
+
+
+def test_start_harvest_runs_isolated_worker(monkeypatch):
+    import json as _json
+    import time as _time
+
+    from app.bot.services import downloader_plugins as dp
+
+    spawned = {}
+
+    class FakeProc:
+        def __init__(self, cmd, **kwargs):
+            spawned["cmd"] = cmd
+            spawned["kwargs"] = kwargs
+
+        def poll(self):
+            return None
+
+        def wait(self, timeout=None):
+            return 0
+
+        def terminate(self):
+            spawned["terminated"] = True
+
+        def kill(self):
+            spawned["killed"] = True
+
+    monkeypatch.setattr(dp, "playwright_available", lambda: True)
+    monkeypatch.setattr(dp, "_harvest_proc", None)
+    monkeypatch.setattr(dp.subprocess, "Popen", lambda cmd, **kw: FakeProc(cmd, **kw))
+    monkeypatch.setattr(
+        dp,
+        "_read_text",
+        lambda path: _json.dumps({"ok": True, "auth_keys": ["SID"], "message": "ذخیره شد"}),
+    )
+    dp._harvest_state.update(running=False, ok=None, message="", auth_keys=[])
+
+    result = dp.start_harvest(timeout=5)
+    assert result["ok"] is True and result["running"] is True
+    # The harvester must run in its own process (module entrypoint), never inline.
+    assert "app.bot.services.yt_login_worker" in spawned["cmd"]
+    assert spawned["kwargs"].get("cwd")
+
+    deadline = _time.time() + 3
+    while dp.harvest_status()["running"] and _time.time() < deadline:
+        _time.sleep(0.05)
+    status = dp.harvest_status()
+    assert status["running"] is False
+    assert status["ok"] is True
+    assert "SID" in status["auth_keys"]
+
+
+def test_harvest_supervise_handles_garbage_output(monkeypatch):
+    from app.bot.services import downloader_plugins as dp
+
+    class FakeProc:
+        def wait(self, timeout=None):
+            return 0
+
+    monkeypatch.setattr(dp, "_read_text", lambda path: "not json")
+    dp._harvest_state.update(running=True, ok=None, message="", auth_keys=[])
+    dp._harvest_supervise(FakeProc(), 5)
+    status = dp.harvest_status()
+    assert status["running"] is False
+    assert status["ok"] is False
+
+
+def test_harvest_supervise_kills_on_timeout(monkeypatch):
+    import subprocess
+
+    from app.bot.services import downloader_plugins as dp
+
+    killed = {}
+
+    class FakeProc:
+        def wait(self, timeout=None):
+            raise subprocess.TimeoutExpired(cmd="worker", timeout=timeout)
+
+        def kill(self):
+            killed["yes"] = True
+
+    dp._harvest_state.update(running=True, ok=None, message="", auth_keys=[])
+    dp._harvest_supervise(FakeProc(), 5)
+    assert killed.get("yes") is True
+    status = dp.harvest_status()
+    assert status["running"] is False and status["ok"] is False
+
+
+def test_worker_main_prints_json(monkeypatch, capsys):
+    import json as _json
+
+    from app.bot.services import downloader_plugins as dp
+    from app.bot.services import yt_login_worker as worker
+
+    async def fake_harvest(**kwargs):
+        return {"ok": True, "auth_keys": ["SID"], "message": "ok", "path": "x"}
+
+    monkeypatch.setattr(dp, "harvest_youtube_cookies", fake_harvest)
+    rc = worker.main(["--timeout", "3"])
+    out = capsys.readouterr().out.strip()
+    assert rc == 0
+    assert _json.loads(out)["ok"] is True
+
+
+def test_stop_harvest_terminates_worker(monkeypatch):
+    from app.bot.services import downloader_plugins as dp
+
+    class FakeProc:
+        def __init__(self):
+            self.terminated = False
+
+        def poll(self):
+            return None
+
+        def terminate(self):
+            self.terminated = True
+
+    proc = FakeProc()
+    monkeypatch.setattr(dp, "_harvest_proc", proc)
+    dp.stop_harvest()
+    assert proc.terminated is True
+    assert dp.harvest_running() is False
+
