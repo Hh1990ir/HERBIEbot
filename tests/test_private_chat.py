@@ -3277,5 +3277,73 @@ def test_pv_done_message_only_after_all_sent(tmp_path, monkeypatch, db_factory):
     asyncio.run(scenario())
 
 
+def test_pv_topic_search_asks_kind_then_lists(tmp_path, monkeypatch, db_factory):
+    """A topic (no link) is searched on YouTube; the bot then asks shorts vs.
+    long and lists the matching posts for download."""
+
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    calls = []
+
+    async def _search(_query, *, limit=8, kind=None):
+        calls.append({"query": _query, "limit": limit, "kind": kind})
+        mixed = [
+            {"index": 1, "id": "s1", "url": "https://www.youtube.com/shorts/s1",
+             "title": "شورت یک", "duration": 30, "is_short": True},
+            {"index": 2, "id": "l1", "url": "https://youtu.be/l1",
+             "title": "ویدیوی بلند", "duration": 600, "is_short": False},
+            {"index": 3, "id": "s2", "url": "https://www.youtube.com/shorts/s2",
+             "title": "شورت دو", "duration": 45, "is_short": True},
+        ]
+        if kind == "short":
+            entries = [e for e in mixed if e["is_short"]]
+        elif kind == "long":
+            entries = [e for e in mixed if not e["is_short"]]
+        else:
+            entries = mixed
+        return {
+            "ok": True, "kind": "playlist", "title": f"نتایج جستجو: {_query}",
+            "extractor": "ytsearch", "entries": entries,
+        }
+
+    async def _probe_kind(_url, *, kind="any", limit=None):  # must not be called
+        raise AssertionError("a topic search must not fall through to probe_kind")
+
+    monkeypatch.setattr(pv_downloader, "search", _search)
+    monkeypatch.setattr(pv_downloader, "probe_kind", _probe_kind)
+    user = f"77{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            # A topical message with no URL -> search, then the kind question.
+            reply, intent = await pv._start_download_request(
+                db, contact, "سرودهای حماسی", await pv.get_settings_row(db)
+            )
+            assert intent == "download_kind_menu"
+            assert "راهنمای دانلود" in reply
+            req = await pv._active_download_request(db, contact)
+            assert req.source_kind == "search"
+            assert req.source_ref == "سرودهای حماسی"
+            assert calls and calls[0]["query"] == "سرودهای حماسی"
+
+            # Pick «فقط شورت» -> the search re-runs filtered to shorts and lists them.
+            reply2, intent2 = await pv._handle_download_menu(db, contact, req, "1")
+            assert intent2 == "download_count_menu"
+            entries = pv._request_entries(req)
+            assert entries and all(e["is_short"] for e in entries)
+            assert calls[-1]["kind"] == "short"
+            assert len(entries) == 2
+
+    asyncio.run(scenario())
+
+
 
 

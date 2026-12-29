@@ -1108,7 +1108,8 @@ def _download_intro_text() -> str:
     return (
         "🎬 راهنمای دانلود رسانه\n"
         "می‌توانی یکی از این دو کار را انجام دهی:\n"
-        "۱) فقط «موضوع/نام» را بفرست (مثلاً «سرودهای حماسی») تا در یوتیوب برایت جست‌وجو کنم.\n"
+        "۱) فقط «موضوع/نام» را بفرست (مثلاً «سرودهای حماسی») تا در یوتیوب برایت جست‌وجو کنم؛ "
+        "سپس می‌پرسم شورت می‌خواهی یا ویدیوی بلند و همان‌ها را لیست می‌کنم.\n"
         "۲) یا «لینک کانال/پست» را همراه با پلتفرم بفرست (یوتیوب یا اینستاگرام) تا پست‌هایش را بیاورم.\n"
         "سپس نوع محتوا (شورت/بلند)، تعداد پست‌ها، کیفیت و بقیهٔ گزینه‌ها را می‌پرسم."
     )
@@ -2011,7 +2012,11 @@ async def _start_download_request(
             "download_instagram_needs_link",
         )
     else:
-        probe = await pv_downloader.search(text)
+        probe = await pv_downloader.search(
+            text,
+            limit=int(getattr(settings, "PV_DOWNLOAD_SEARCH_LIMIT", 20) or 20),
+            kind=kind_hint if kind_hint in ("short", "long") else None,
+        )
     if not probe.get("ok"):
         return (
             "⚠️ " + str(probe.get("message") or "دریافت اطلاعات این لینک ناموفق بود."),
@@ -2046,7 +2051,7 @@ async def _start_download_request(
         request.status = "awaiting_quality"
         return (_with_intro(_quality_menu_text(plan_max_height)), "download_quality_menu")
     if kind_hint:
-        if feats.get("posting_ranges"):
+        if feats.get("posting_ranges") and url:
             await _prepare_range_entries(request, kind_hint)
             request.status = "awaiting_range"
             return (_with_intro(_range_menu_text(request)), "download_range_menu")
@@ -2458,7 +2463,8 @@ async def _handle_download_menu(
             )
         request.entries = dict(request.entries or {})
         request.entries["kind"] = kind
-        # Re-resolve the channel's matching tab (YouTube shorts vs. videos).
+        # Re-resolve the matching content: a channel re-reads its shorts/videos
+        # tab; a topic search re-runs the search filtered to shorts or long.
         source_ref = str(request.source_ref or "").strip()
         if request.source_kind == "url" and source_ref:
             resolved = await pv_downloader.probe_kind(source_ref, kind=kind)
@@ -2468,15 +2474,36 @@ async def _handle_download_menu(
                 ]
                 if resolved.get("title"):
                     request.source_title = resolved.get("title")
+        elif request.source_kind == "search" and source_ref:
+            resolved = await pv_downloader.search(
+                source_ref,
+                kind=kind,
+                limit=int(getattr(settings, "PV_DOWNLOAD_SEARCH_LIMIT", 20) or 20),
+            )
+            if resolved.get("ok"):
+                request.entries["entries"] = [
+                    e for e in (resolved.get("entries") or []) if isinstance(e, dict)
+                ]
+                if resolved.get("title"):
+                    request.source_title = resolved.get("title")
+                request.total_items = len(request.entries["entries"])
+            else:
+                return (
+                    "⚠️ "
+                    + str(resolved.get("message") or "جست‌وجوی موضوع ناموفق بود؛ دوباره تلاش کن."),
+                    "download_probe_failed",
+                )
         entries = _request_entries(request)
         if not entries:
             request.status = "awaiting_kind"
+            label = "شورت" if kind == "short" else ("ویدیوی بلند" if kind == "long" else "این گزینه")
             return (
-                "⚠️ برای این گزینه پستی پیدا نشد؛ گزینهٔ دیگری را انتخاب کن.",
+                f"⚠️ برای {label} نتیجه‌ای پیدا نشد؛ گزینهٔ دیگری را انتخاب کن یا موضوع را "
+                "دقیق‌تر/دیگری بفرست.",
                 "download_kind_empty",
             )
         _record_stage(request)
-        if feats.get("posting_ranges"):
+        if feats.get("posting_ranges") and request.source_kind == "url":
             # Enumerate the whole channel through the bridge so the range menu
             # can report the true total before the user picks a window.
             await _prepare_range_entries(request, kind)

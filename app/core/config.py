@@ -185,6 +185,10 @@ class Settings(BaseSettings):
     # for e.g. the last 30 posts, a single post, or a range like "20 تا 50"; the
     # default was raised from 50 to 200 so long channels can be listed/picked.
     PV_DOWNLOAD_MAX_ITEMS: int = Field(200, ge=1, le=200)
+    # How many YouTube search results a topic search lists (search mode: the user
+    # sends a topic, not a link).  Extra candidates are fetched when the user
+    # narrows to shorts/long so the filtered list is useful.
+    PV_DOWNLOAD_SEARCH_LIMIT: int = Field(20, ge=1, le=60)
     PV_DOWNLOAD_TIMEOUT_SECONDS: int = Field(900, ge=30, le=7200)
     PV_DOWNLOAD_MAX_HEIGHT: int = Field(1080, ge=144, le=4320)
     # When a provider ("Too Many Requests"/429/FLOOD_WAIT) rate-limits a

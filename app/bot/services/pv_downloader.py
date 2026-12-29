@@ -948,16 +948,29 @@ async def probe_kind(
     return out
 
 
-async def search(query: str, *, limit: int = 8) -> Dict[str, Any]:
-    """Search a site (YouTube) for the user's requested channel/videos."""
+async def search(
+    query: str, *, limit: int = 8, kind: Optional[str] = None
+) -> Dict[str, Any]:
+    """Search YouTube for the user's topic and return matching entries.
+
+    ``kind`` (``short``/``long``) filters the results so a topic search can
+    list only shorts or only long videos — YouTube's plain search returns a mix,
+    so more candidates than ``limit`` are fetched and then filtered down.
+    """
 
     if not ytdlp_available():
         return {"ok": False, "error": "yt_dlp_unavailable", "message": "ابزار yt-dlp نصب نیست."}
     q = str(query or "").strip()
     if not q:
         return {"ok": False, "error": "empty_query", "message": "عبارت جستجو خالی است."}
+    key = str(kind or "").strip().casefold()
+    if key not in ("short", "long"):
+        key = ""
+    want = max(1, min(int(limit or 8), 40))
+    # When filtering by kind, pull extra candidates so the filtered list is useful.
+    fetch = min(60, want * 4) if key else want
     code, out, err = await _run(
-        ["-J", "--flat-playlist", f"ytsearch{max(1, min(limit, 20))}:{q}"],
+        ["-J", "--flat-playlist", f"ytsearch{fetch}:{q}"],
         timeout=90,
     )
     if code != 0 or not out.strip():
@@ -978,11 +991,17 @@ async def search(query: str, *, limit: int = 8) -> Dict[str, Any]:
         compact = _compact_entry(entry, i)
         if compact:
             entries.append(compact)
+    if key:
+        entries = filter_entries_by_kind(entries, key)
+    entries = entries[:want]
+    for i, entry in enumerate(entries, start=1):
+        entry["index"] = i
     return {
         "ok": True,
         "kind": "playlist",
         "title": f"نتایج جستجو: {q}",
         "extractor": "ytsearch",
+        "kind_filter": key or None,
         "entries": entries,
     }
 
