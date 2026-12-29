@@ -79,6 +79,12 @@ _CANCEL_ALL_WORDS = _CANCEL_WORDS | {
     "توقف", "استاپ", "stop", "لغو دانلود", "لغو همه", "لغو کل", "لغو تمام",
     "توقف دانلود", "متوقف کن", "لغو کن همه",
 }
+# Words that step one stage *back* in the download form (undo/return).  Exact
+# match after Persian normalisation so ordinary text is never hijacked.
+_BACK_WORDS = {
+    "قبلی", "مرحله قبل", "مرحلهٔ قبل", "بازگشت", "برگرد", "برگرد به قبل",
+    "عقب", "اصلاح", "تغییر", "ویرایش", "back", "previous", "undo", "بازگشت به عقب",
+}
 # Status/list request words (exact match after Persian normalisation).
 _STATUS_WORDS = {
     "وضعیت دانلود", "وضعیت دانلودها", "دانلودها", "دانلود ها", "صف دانلود",
@@ -551,6 +557,10 @@ def download_item_dict(item: PvDownloadItem) -> Dict[str, Any]:
         "result_detail": item.result_detail or {},
         "sent_at": _iso(item.sent_at),
         "error": item.error,
+        "rate_limited": bool(
+            str(item.status or "") == "retrying"
+            or pv_downloader.is_rate_limit_error(item.error)
+        ),
         "created_at": _iso(item.created_at),
         "cancellable": str(item.status or "") in pv_downloader.CANCELLABLE_ITEM_STATUSES,
     }
@@ -1088,8 +1098,19 @@ def _count_menu_text(request: PvDownloadRequest) -> str:
     meta = request.entries if isinstance(request.entries, dict) else {}
     plan_code = str(meta.get("plan") or subscriptions.default_pv_plan())
     allow_ranges = bool(subscriptions.pv_features(plan_code).get("posting_ranges", False))
+    plan_title = subscriptions.PV_PLANS[plan_code]["title_fa"]
     total = max(1, len(entries))
     lines = [f"🔢 چند پست آخر را می‌خواهی؟ (۱ تا {total})"]
+    # Subscription reminder: show the plan and how many posts the user may still
+    # download this month, so an over-limit request is caught before it starts.
+    remaining = meta.get("quota_remaining")
+    if isinstance(remaining, int):
+        lines.append(
+            f"🏆 پلن «{plan_title}» — سقف مجاز ماهانه: {remaining} پست دیگر "
+            "(درخواست بیشتر از این رد می‌شود)."
+        )
+    else:
+        lines.append(f"🏆 پلن «{plan_title}» — دانلود نامحدود در این دوره.")
     if allow_ranges:
         lines.append(
             "مثال: «5» برای ۵ پست آخر؛ «فقط 30» برای فقط پست شماره ۳۰؛ "
@@ -1100,12 +1121,56 @@ def _count_menu_text(request: PvDownloadRequest) -> str:
         lines.append("انتخاب بازه‌ای («20 تا 50» یا «همه») در پلن نقره‌ای و طلایی فعال است.")
     # List the found posts (newest first) so the user can pick a range, but cap
     # the preview so the message stays within the Eitaa length limit.
-    preview_limit = min(len(entries), 30)
+    preview_limit = min(len(entries), 50)
     for i, entry in enumerate(entries[:preview_limit], start=1):
         lines.append(_entry_line(i, entry))
     if len(entries) > preview_limit:
         lines.append(f"… و {len(entries) - preview_limit} پست دیگر (برای همه «همه» را بفرست).")
-    lines.append("برای لغو «لغو» را بفرست.")
+    lines.append("برای اصلاح مرحلهٔ قبل «قبلی» و برای لغو «لغو» را بفرست.")
+    return "\n".join(lines)
+
+
+def _record_stage(request: PvDownloadRequest) -> None:
+    """Push the current menu status onto the form's history stack (for «قبلی»)."""
+
+    meta = dict(request.entries or {})
+    history = meta.get("stage_history")
+    if not isinstance(history, list):
+        history = []
+    current = str(request.status or "")
+    if current and (not history or history[-1] != current):
+        history = (history + [current])[-20:]
+    meta["stage_history"] = history
+    request.entries = meta
+
+
+def _go_back(request: PvDownloadRequest) -> Optional[str]:
+    """Pop the form history and return the previous status (or ``None``)."""
+
+    meta = dict(request.entries or {})
+    history = meta.get("stage_history")
+    if not isinstance(history, list) or not history:
+        return None
+    previous = str(history.pop() or "")
+    meta["stage_history"] = history
+    request.entries = meta
+    if not previous:
+        return None
+    request.status = previous
+    return previous
+
+
+def _selection_confirm_text(chosen: List[Dict[str, Any]], *, limit: int = 40) -> str:
+    """Echo the selected posts so a large range is listed before download starts."""
+
+    if len(chosen) <= 1:
+        return ""
+    lines = [f"📋 پست‌های انتخابی ({len(chosen)} مورد):"]
+    for i, entry in enumerate(chosen[:limit], start=1):
+        title = str(entry.get("title") or entry.get("url") or "بدون عنوان")[:70]
+        lines.append(f"{i}) {title}")
+    if len(chosen) > limit:
+        lines.append(f"… و {len(chosen) - limit} پست دیگر.")
     return "\n".join(lines)
 
 
@@ -1114,26 +1179,16 @@ def _header_menu_text() -> str:
         "🔗 آیا پیش از فرستادن هر فایل، یک پیام شامل عنوان و لینک پست ارسال شود؟\n"
         "۱) بله (عنوان + لینک قبل از فایل)\n"
         "۲) نه (فقط خود فایل)\n"
-        "شماره یا «بله/نه» را بفرست. برای لغو «لغو»."
+        "شماره یا «بله/نه» را بفرست. برای اصلاح «قبلی» و برای لغو «لغو»."
     )
 
 
 def _destination_menu_text() -> str:
     return (
         "📤 آیا فایل‌ها به یک گروه/کانال مقصد ارسال شوند؟\n"
-        "۱) بله (نام/لینک گروه یا کانال مقصد را می‌پرسم)\n"
+        "۱) بله (فهرست گروه‌ها/کانال‌هایی که ربات عضو آن‌هاست را نشان می‌دهم تا یکی را انتخاب کنی)\n"
         "۲) نه، همین پیوی خودت\n"
-        "شماره یا «بله/نه» را بفرست. برای لغو «لغو»."
-    )
-
-
-def _destination_link_text() -> str:
-    return (
-        "📌 برای ارسال به گروه/کانال مقصد، ابتدا حساب ربات (HERBIE) را داخل آن "
-        "گروه/کانال اضافه کنید (برای کانال باید به‌عنوان ادمین با اجازهٔ ارسال اضافه شوم). "
-        "سپس لینک یا آیدی (@username) یا شناسهٔ عددیِ همان گروه/کانال را همین‌جا بفرستید.\n"
-        "اگر همین حالا ربات را اضافه کردید، چند لحظه صبر کنید و دوباره لینک را بفرستید. "
-        "برای لغو «لغو»."
+        "شماره یا «بله/نه» را بفرست. برای اصلاح «قبلی» و برای لغو «لغو»."
     )
 
 
@@ -1297,6 +1352,85 @@ def resolve_destination(link: str) -> Dict[str, Any]:
     }
 
 
+def joined_destinations() -> List[Dict[str, Any]]:
+    """All group/channel dialogs the signed-in bridge account is a member of.
+
+    Private user chats are never returned (the bot must not deliver a download
+    into an arbitrary person's DM).  The list is drawn ONLY from the live bridge
+    state file, so it is an honest snapshot of the real joined groups/channels.
+    """
+
+    state = bridge_service.read_bridge_state()
+    out: List[Dict[str, Any]] = []
+    for dialog in state.get("dialogs") or []:
+        if not isinstance(dialog, dict):
+            continue
+        peer_id = str(dialog.get("peer_id") or "").strip()
+        if not peer_id:
+            continue
+        if str(dialog.get("type") or "group") == "user":
+            continue
+        out.append(
+            {
+                "peer_id": peer_id,
+                "title": str(dialog.get("title") or "").strip() or peer_id,
+                "type": str(dialog.get("type") or "group"),
+                "username": dialog.get("username"),
+            }
+        )
+    return out
+
+
+def _destination_from_choice(text: str) -> Optional[Dict[str, Any]]:
+    """Resolve a bare menu number into one of the joined destinations.
+
+    Lets the user pick a joined group/channel by its number in the picker list
+    instead of typing a link.  Returns ``None`` when the text is not a pure
+    number or is out of range (the caller then falls back to link resolution).
+    """
+
+    raw = _normalize_persian(text).strip().translate(_DIGIT_TRANS)
+    if not re.fullmatch(r"\d+", raw):
+        return None
+    index = int(raw)
+    destinations = joined_destinations()
+    if 1 <= index <= len(destinations):
+        return _dest_from_dialog(destinations[index - 1])
+    return None
+
+
+def _destination_picker_text() -> str:
+    """Show the complete list of joined groups/channels to pick as destination.
+
+    Implements the "always keep checking the groups the account is a member of"
+    requirement: the user gets every joined group/channel and can pick one by
+    number, or still paste an invite link/@username.
+    """
+
+    destinations = joined_destinations()
+    lines = [
+        "📌 یکی از گروه‌ها/کانال‌های زیر را انتخاب کن (فقط گفتگوهایی که حساب ربات "
+        "عضو آن‌هاست نمایش داده می‌شوند). شمارهٔ آن را بفرست، یا لینک/آیدی (‎@username) "
+        "را مستقیم بفرست.",
+    ]
+    if not destinations:
+        lines.append(
+            "⛔ در حال حاضر هیچ گروه/کانالی در فهرست حساب ربات پیدا نشد. مطمئن شوید پل "
+            "روشن و وارد حساب است و ربات در گروه/کانال مقصد عضو است، سپس دوباره تلاش کنید."
+        )
+    else:
+        for i, dest in enumerate(destinations, start=1):
+            kind = "کانال" if dest.get("type") == "channel" else "گروه"
+            uname = f" (@{dest['username']})" if dest.get("username") else ""
+            lines.append(f"{i}) [{kind}] {dest['title']}{uname}")
+        lines.append(
+            "مثال: شمارهٔ «3» را بفرست. اگر ربات را همین حالا اضافه کردید، چند لحظه صبر "
+            "کنید، سپس «قبلی» و دوباره «بله» را بفرستید تا فهرست تازه شود."
+        )
+    lines.append("برای لغو «لغو». برای بازگشت به مرحلهٔ قبل «قبلی» را بفرست.")
+    return "\n".join(lines)
+
+
 _KIND_SHORT_WORDS = ("shorts", "شورت", "short")
 _KIND_LONG_WORDS = ("long", "لانگ", "بلند", "ویدیو بلند")
 _KIND_ANY_WORDS = ("هر دو", "هردو", "both", "همه")
@@ -1391,6 +1525,13 @@ def _is_cancel(text: str) -> bool:
     return low in {_normalize_persian(w).casefold() for w in _CANCEL_WORDS}
 
 
+def _is_back(text: str) -> bool:
+    """True only for an exact back/undo command (never partial)."""
+
+    low = _normalize_persian(text).casefold()
+    return low in {_normalize_persian(w).casefold() for w in _BACK_WORDS}
+
+
 def _is_help_request(text: str) -> bool:
     """True only for an exact ``کمک``/``HELP``-style match (never partial)."""
 
@@ -1418,12 +1559,21 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
             "یا نام کانال را بفرست؛ من یک «فرم دانلود» می‌پرسم: "
             "نوع (شورت/ویدیوی بلند)، تعداد پست‌های آخر (مثلاً «5»)، یک پست خاص "
             "(مثلاً «فقط 30»)، یا انتخاب بازه‌ای/گروهی («20 تا 50» یا «1,3-5» یا «همه») "
-            "که در پلن نقره‌ای و طلایی فعال است، "
+            "که در پلن نقره‌ای و طلایی فعال است. فهرست پست‌های انتخابی پیش از شروع دانلود "
+            "برایم نمایش داده می‌شود. "
             "کیفیت، نحوهٔ تقسیم پارت‌ها برای ویدیوهای بلند (خودکار/بر اساس دقیقه/بر اساس مگ)، "
             "زبان کپشن (اختیاری)، اینکه پیام لینک قبل از فایل بیاید یا نه (اختیاری)، "
             "مقصد (همین پیوی یا یک گروه/کانال) و متن تگ. "
             "سپس لینک‌ها را خودم برمی‌دارم، با yt-dlp دانلود می‌کنم، کپشنِ همراه ایموجی "
             "می‌سازم، تگ را زیر آن می‌گذارم و پست را می‌فرستم."
+        )
+        lines.append(
+            "↩️ اصلاح و بازگشت: در هر مرحله از فرم، با فرستادن «قبلی» (یا «بازگشت») به مرحلهٔ "
+            "قبل برمی‌گردی و می‌توانی انتخاب‌ات را عوض کنی."
+        )
+        lines.append(
+            "🏆 سقف پلن: پیش از هر دانلود، سقف مجاز پلن و تعداد باقی‌ماندهٔ پست‌ها را نشان "
+            "می‌دهم. اگر بیش از باقی‌مانده درخواست کنی، به‌جای شروع، مقدار مجاز را اعلام می‌کنم."
         )
         lines.append(
             "۳) ✍️ کپشن و لینک (اختیاری): در فرم می‌توانی زبان کپشن را انتخاب کنی یا «رد کنی» "
@@ -1432,7 +1582,8 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
         lines.append(
             "۴) 📤 مقصد ارسال (اختیاری): می‌توانی فایل‌ها را به یک گروه/کانال بفرستی. "
             "برای این کار اول ربات (HERBIE) را داخل آن گروه/کانال اضافه کن (برای کانال باید "
-            "ادمین با اجازهٔ ارسال باشم)، سپس لینک/آیدی آن را در فرم بفرست تا مقصد ثبت شود."
+            "ادمین با اجازهٔ ارسال باشم)؛ سپس من فهرست همهٔ گروه‌ها/کانال‌هایی که ربات عضو "
+            "آن‌هاست را نشان می‌دهم و کافی است شمارهٔ مقصد را بفرستی (یا لینک/آیدی آن را)."
         )
         lines.append(
             "۵) 📦 پارت‌پارت‌کردن: ایتا ویدیوی بزرگ‌تر از حدود ۲۰ مگابایت را نمی‌پذیرد؛ "
@@ -1978,6 +2129,7 @@ async def _handle_download_menu(
     meta = request.entries if isinstance(request.entries, dict) else {}
     plan_code = str(meta.get("plan") or subscriptions.pv_plan_code(contact))
     feats = subscriptions.pv_features(plan_code)
+    plan_title = subscriptions.PV_PLANS[plan_code]["title_fa"]
     caption_style = str(meta.get("caption_style") or feats.get("smart_caption") or "smart")
     try:
         plan_max_height = int(meta.get("max_height") or settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
@@ -1986,6 +2138,41 @@ async def _handle_download_menu(
     remaining = meta.get("quota_remaining")
     if not isinstance(remaining, int):
         remaining = None
+
+    def _menu_for_status(status: str) -> Optional[Tuple[str, str]]:
+        """Re-render the menu text for a status (used by «قبلی»/back)."""
+
+        if status == "awaiting_kind":
+            return (_kind_menu_text(), "download_kind_menu")
+        if status in {"awaiting_count", "awaiting_selection"}:
+            return (_count_menu_text(request), "download_count_menu")
+        if status == "awaiting_quality":
+            return (_quality_menu_text(plan_max_height), "download_quality_menu")
+        if status == "awaiting_parts":
+            return (_parts_menu_text(), "download_parts_menu")
+        if status == "awaiting_language":
+            return (_language_menu_text(), "download_language_menu")
+        if status == "awaiting_header":
+            return (_header_menu_text(), "download_header_menu")
+        if status == "awaiting_destination":
+            return (_destination_menu_text(), "download_destination_menu")
+        if status == "awaiting_destination_link":
+            return (_destination_picker_text(), "download_destination_link_menu")
+        if status == "awaiting_tag":
+            return (_tag_menu_text(), "download_tag_menu")
+        return None
+
+    if _is_back(text):
+        previous = _go_back(request)
+        if previous is None:
+            return (
+                "مرحلهٔ قبلی‌ای برای بازگشت وجود ندارد. برای شروع دوباره لینک/نام کانال را بفرست.",
+                "download_back_none",
+            )
+        menu = _menu_for_status(previous)
+        if menu is None:
+            return ("مرحلهٔ قبلی قابل بازگشت نیست.", "download_back_none")
+        return menu
 
     # -- plan-aware step routing -------------------------------------------
     def _commit_items() -> Tuple[str, str]:
@@ -1996,24 +2183,28 @@ async def _handle_download_menu(
     def _goto_tag() -> Tuple[str, str]:
         if not feats.get("header_tag", True):
             return _commit_items()
+        _record_stage(request)
         request.status = "awaiting_tag"
         return (_tag_menu_text(), "download_tag_menu")
 
     def _goto_destination() -> Tuple[str, str]:
         if not feats.get("destination", True):
             return _goto_tag()
+        _record_stage(request)
         request.status = "awaiting_destination"
         return (_destination_menu_text(), "download_destination_menu")
 
     def _goto_header() -> Tuple[str, str]:
         if not feats.get("header_tag", True):
             return _goto_destination()
+        _record_stage(request)
         request.status = "awaiting_header"
         return (_header_menu_text(), "download_header_menu")
 
     def _goto_language() -> Tuple[str, str]:
         if caption_style == "none":
             return _goto_header()
+        _record_stage(request)
         request.status = "awaiting_language"
         return (_language_menu_text(), "download_language_menu")
 
@@ -2043,6 +2234,7 @@ async def _handle_download_menu(
                 "⚠️ برای این گزینه پستی پیدا نشد؛ گزینهٔ دیگری را انتخاب کن.",
                 "download_kind_empty",
             )
+        _record_stage(request)
         request.status = "awaiting_count"
         return (_count_menu_text(request), "download_count_menu")
     if request.status in {"awaiting_count", "awaiting_selection"}:
@@ -2061,11 +2253,26 @@ async def _handle_download_menu(
                 "تعداد/شمارهٔ معتبری داده نشد. مثال: «5»، «فقط 30» یا «1,3-5». برای لغو «لغو».",
                 "download_count_invalid",
             )
+        # Subscription reminder + honest over-limit stop: if the user asked for
+        # more posts than the plan allows this period, do not silently start a
+        # larger job — tell them the remaining allowance and let them re-pick.
+        if remaining is not None and remaining >= 0 and len(chosen) > remaining:
+            return (
+                f"🔒 سقف پلن «{plan_title}»: فقط {remaining} پست دیگر می‌توانی دانلود کنی، "
+                f"اما {len(chosen)} پست انتخاب شد. یک عدد کمتر یا مساوی {remaining} بفرست "
+                "(مثلاً «فقط 1») یا پلن بالاتری بگیر؛ برای لغو «لغو».",
+                "download_quota_exceeded_count",
+            )
         request.entries = dict(request.entries or {})
         request.entries["chosen"] = chosen
         request.selected = list(range(1, len(chosen) + 1))
+        _record_stage(request)
         request.status = "awaiting_quality"
-        return (_quality_menu_text(plan_max_height), "download_quality_menu")
+        # List the selected posts first, then continue to the quality step.
+        confirm = _selection_confirm_text(chosen)
+        quality_text = _quality_menu_text(plan_max_height)
+        reply = f"{confirm}\n\n{quality_text}" if confirm else quality_text
+        return (reply, "download_quality_menu")
     if request.status == "awaiting_quality":
         quality = _match_option(text, subscriptions.quality_options_for(plan_max_height))
         if not quality:
@@ -2075,6 +2282,7 @@ async def _handle_download_menu(
             )
         request.quality = quality
         if feats.get("part_split", True) and _needs_part_question(request):
+            _record_stage(request)
             request.status = "awaiting_parts"
             return (_parts_menu_text(), "download_parts_menu")
         return _goto_language()
@@ -2103,6 +2311,7 @@ async def _handle_download_menu(
             request.entries["part_minutes"] = parts["part_minutes"]
         if parts.get("part_mb"):
             request.entries["part_mb"] = parts["part_mb"]
+        _record_stage(request)
         request.status = "awaiting_language"
         return (_language_menu_text(), "download_language_menu")
     if request.status == "awaiting_language":
@@ -2131,15 +2340,20 @@ async def _handle_download_menu(
         if not choice:
             request.entries.pop("destination", None)
             return _goto_tag()
+        _record_stage(request)
         request.status = "awaiting_destination_link"
-        return (_destination_link_text(), "download_destination_link_menu")
+        return (_destination_picker_text(), "download_destination_link_menu")
     if request.status == "awaiting_destination_link":
-        resolved = resolve_destination(text)
+        # First try a numeric pick from the joined-groups list, then a link.
+        resolved = _destination_from_choice(text)
+        if resolved is None:
+            resolved = resolve_destination(text)
         if not resolved.get("ok"):
             return (
-                "⚠️ این مقصد را در گفتگوهای ربات پیدا نکردم. مطمئن شوید ربات را به آن "
-                "گروه/کانال اضافه کرده‌اید و لینک/آیدی درست را فرستاده‌اید، سپس دوباره بفرستید. "
-                "برای لغو «لغو».",
+                "⚠️ این مقصد را در فهرست گروه‌ها/کانال‌های ربات پیدا نکردم. مطمئن شوید ربات را "
+                "به آن گروه/کانال اضافه کرده‌اید (برای کانال: ادمین با اجازهٔ ارسال)، سپس شمارهٔ "
+                "آن را از فهرست یا لینک/آیدی درست را بفرستید.\n"
+                + _destination_picker_text(),
                 "download_destination_not_found",
             )
         request.entries = dict(request.entries or {})
@@ -2149,6 +2363,7 @@ async def _handle_download_menu(
             "type": resolved.get("type"),
             "username": resolved.get("username"),
         }
+        _record_stage(request)
         request.status = "awaiting_tag"
         return (
             f"✅ مقصد ثبت شد: «{resolved.get('title') or resolved['peer_id']}».\n"

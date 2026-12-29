@@ -2814,3 +2814,239 @@ def test_pv_limit_presets_cookies_api_roundtrip(tmp_path, monkeypatch):
         assert up.json()["ok"] is True
 
 
+def test_pv_download_back_navigation_and_selection_echo(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
+
+    user = f"71{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            await pv._start_download_request(
+                db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
+            )
+            await db.commit()
+            req = await pv._active_download_request(db, contact)
+            assert req is not None and req.status == "awaiting_kind"
+
+            # kind -> count
+            await pv._handle_download_menu(db, contact, req, "3")
+            assert req.status == "awaiting_count"
+
+            # «قبلی» steps back to the kind menu.
+            _, intent = await pv._handle_download_menu(db, contact, req, "قبلی")
+            assert intent == "download_kind_menu" and req.status == "awaiting_kind"
+
+            # Go forward again, then pick a range: it must be listed first.
+            await pv._handle_download_menu(db, contact, req, "3")
+            reply, intent = await pv._handle_download_menu(db, contact, req, "1 تا 2")
+            assert intent == "download_quality_menu"
+            assert "پست‌های انتخابی" in reply and "2 مورد" in reply
+            assert len((req.entries or {}).get("chosen") or []) == 2
+
+            # Back from quality returns to the count stage.
+            _, intent = await pv._handle_download_menu(db, contact, req, "قبلی")
+            assert intent == "download_count_menu" and req.status == "awaiting_count"
+
+    asyncio.run(scenario())
+
+
+def test_pv_destination_picker_lists_joined_groups(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(
+        tmp_path,
+        dialogs=[
+            {"peer_id": "-100500", "title": "کانال مقصد", "username": "destchan", "type": "channel"},
+            {"peer_id": "-100600", "title": "گروه دوم", "username": None, "type": "group"},
+            {"peer_id": "777", "title": "کاربر شخصی", "type": "user"},
+        ],
+    )
+
+    # Private user chats are never offered as a destination.
+    dests = pv.joined_destinations()
+    assert [d["peer_id"] for d in dests] == ["-100500", "-100600"]
+    assert pv._destination_from_choice("2")["peer_id"] == "-100600"
+    assert pv._destination_from_choice("9") is None
+    assert pv._destination_from_choice("https://eitaa.com/destchan") is None
+    picker = pv._destination_picker_text()
+    assert "کانال مقصد" in picker and "گروه دوم" in picker
+
+    monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
+    user = f"72{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            await pv._start_download_request(
+                db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
+            )
+            await db.commit()
+            req = await pv._active_download_request(db, contact)
+            await pv._handle_download_menu(db, contact, req, "3")  # kind = any
+            await pv._handle_download_menu(db, contact, req, "1")  # last 1 post
+            await pv._handle_download_menu(db, contact, req, "1")  # best quality
+            _, intent = await pv._handle_download_menu(db, contact, req, "رد کردن")
+            assert intent == "download_header_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "نه")
+            assert intent == "download_destination_menu"
+            reply, intent = await pv._handle_download_menu(db, contact, req, "بله")
+            assert intent == "download_destination_link_menu"
+            assert "گروه دوم" in reply
+            # Pick the second joined group by its number.
+            _, intent = await pv._handle_download_menu(db, contact, req, "2")
+            assert intent == "download_tag_menu"
+            assert (req.entries or {}).get("destination", {}).get("peer_id") == "-100600"
+
+    asyncio.run(scenario())
+
+
+def test_pv_quota_over_limit_stops_before_download(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from app.bot.services import subscriptions as subs
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
+
+    async def _used(_db, _user_id, **_kwargs):
+        return 149
+
+    monkeypatch.setattr(subs, "pv_posts_used_this_month", _used)
+    user = f"73{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            contact.subscription_plan = "silver"  # monthly_posts = 150
+            await db.commit()
+            await pv._start_download_request(
+                db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
+            )
+            await db.commit()
+            req = await pv._active_download_request(db, contact)
+            assert (req.entries or {}).get("quota_remaining") == 1
+            await pv._handle_download_menu(db, contact, req, "3")  # kind = any
+            # Asking for 2 posts when only 1 remains must stop, not silently trim.
+            reply, intent = await pv._handle_download_menu(db, contact, req, "2")
+            assert intent == "download_quota_exceeded_count"
+            assert "1 پست" in reply and req.status == "awaiting_count"
+
+    asyncio.run(scenario())
+
+
+def test_pv_done_message_only_after_all_sent(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from sqlalchemy import select as _select
+    from app.models.private_chat import PvDownloadItem
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
+
+    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None, token=None):
+        root = Path(pv_downloader.download_root()) / request_id
+        root.mkdir(parents=True, exist_ok=True)
+        out = root / ((entry.get("id") or "x") + ".mp4")
+        out.write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+        return {
+            "ok": True, "path": str(out), "file_name": out.name, "mime": "video/mp4",
+            "size": out.stat().st_size, "title": entry.get("title"),
+            "duration": entry.get("duration"), "is_short": bool(entry.get("is_short")),
+            "subtitle_text": "",
+        }
+
+    async def fake_caption(engine, **kwargs):
+        return "کپشن تست"
+
+    monkeypatch.setattr(pv_downloader, "download_item", fake_download)
+    monkeypatch.setattr(pv_downloader, "generate_caption", fake_caption)
+
+    def _done_texts():
+        return [
+            str(o.get("text") or "")
+            for o in bridge_service.read_outbox_items()
+            if o.get("kind") == "send" and "پایان فرایند ارسال" in str(o.get("text") or "")
+        ]
+
+    user = f"74{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            await pv._start_download_request(
+                db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
+            )
+            await db.commit()
+            req = await pv._active_download_request(db, contact)
+            await pv._handle_download_menu(db, contact, req, "3")  # kind = any
+            await pv._handle_download_menu(db, contact, req, "2")  # last 2 posts
+            await pv._handle_download_menu(db, contact, req, "3")  # quality
+            await pv._handle_download_menu(db, contact, req, "1")  # caption language
+            await pv._handle_download_menu(db, contact, req, "نه")  # no header
+            await pv._handle_download_menu(db, contact, req, "نه")  # no destination
+            await pv._handle_download_menu(db, contact, req, "بدون تگ")
+            await db.commit()
+            assert req.status == "downloading"
+
+            await pv_downloader.process_download_queue(db, engine=None)
+            await db.commit()
+            await db.refresh(req)
+            # Downloads are queued, not sent: no "پایان فرایند ارسال" yet.
+            assert req.status == "queued"
+            assert _done_texts() == []
+
+            items = (
+                await db.execute(_select(PvDownloadItem).where(PvDownloadItem.request_id == req.id))
+            ).scalars().all()
+            # Confirm a real bridge result for the first item only: still not done.
+            bridge_service.write_outbox_result(
+                {"id": items[0].outbox_item_id, "ok": True, "mid": "7001", "message_id": 1, "kind": "file"}
+            )
+            await pv_downloader.reconcile_download_items(db, commit=True)
+            assert _done_texts() == []
+
+            # Confirm the rest: now the finish message is emitted exactly once.
+            for it in items[1:]:
+                bridge_service.write_outbox_result(
+                    {"id": it.outbox_item_id, "ok": True, "mid": "7002", "message_id": 2, "kind": "file"}
+                )
+            await pv_downloader.reconcile_download_items(db, commit=True)
+            await db.refresh(req)
+            assert req.status == "queued" or req.status == "complete"
+            dones = _done_texts()
+            assert len(dones) == 1
+            # Idempotent: a further reconcile does not send it again.
+            await pv_downloader.reconcile_download_items(db, commit=True)
+            assert len(_done_texts()) == 1
+
+    asyncio.run(scenario())
+
+
+
+

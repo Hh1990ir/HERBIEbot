@@ -1837,6 +1837,17 @@ async def _finalize_request(db: AsyncSession, request: PvDownloadRequest) -> Non
         request.status = "failed"
     else:
         request.status = "queued"
+    # Surface the main failure reason at the request level so the dashboard
+    # shows *why* a post failed (the user's "write the main reason" request).
+    if request.failed_items and request.status in {"failed", "queued"}:
+        failed_items = [i for i in items if i.status == "failed"]
+        main_reason = next(
+            (str(i.error).strip() for i in failed_items if i.error), ""
+        ) or "دانلود یک یا چند پست ناموفق بود."
+        request.error = main_reason[:300]
+    elif request.status == "queued" and not request.failed_items:
+        request.error = None
+
 
 
 async def _item_is_cancelled(db: AsyncSession, item: PvDownloadItem) -> bool:
@@ -2368,14 +2379,34 @@ async def process_download_queue(
             target_note = (
                 "به گروه/کانال مقصد" if destination else "به همین پیوی"
             )
+            failed = int(request.failed_items or 0)
+            total = int(request.total_items or 0)
+            if failed:
+                reason = str(request.error or "دلیل نامشخص").strip()
+                await _notify(
+                    db,
+                    request,
+                    f"⚠️ از {total} پست، {failed} پست دانلود نشد.\n"
+                    f"دلیل اصلی: {reason}\n"
+                    f"بقیهٔ فایل‌ها در صف ارسال {target_note} قرار گرفتند؛ ارسال هرکدام فقط "
+                    "با نتیجهٔ واقعی پل تأیید می‌شود.",
+                )
+            else:
+                await _notify(
+                    db,
+                    request,
+                    f"⬇️ دانلود {total} پست تمام شد و فایل‌ها برای ارسال {target_note} آماده شدند. "
+                    "این هنوز «پایان ارسال» نیست؛ به‌محض ثبت نتیجهٔ واقعی پل برای همهٔ فایل‌ها، "
+                    "پایان ارسال را اعلام می‌کنم.",
+                )
+        elif request.status == "failed":
+            reason = str(request.error or "").strip()
+            extra = f"\nدلیل اصلی خطا: {reason}" if reason else ""
             await _notify(
                 db,
                 request,
-                f"✅ دانلود تمام شد و فایل‌ها در صف ارسال {target_note} قرار گرفتند. "
-                "ارسال فقط وقتی «انجام‌شده» ثبت می‌شود که پل نتیجهٔ واقعی را برگرداند.",
+                "⚠️ هیچ‌یک از فایل‌ها دانلود/ارسال نشد." + extra,
             )
-        elif request.status == "failed":
-            await _notify(db, request, "⚠️ هیچ‌یک از فایل‌ها دانلود/ارسال نشد.")
     return stats
 
 
@@ -2396,6 +2427,43 @@ async def _notify(db: AsyncSession, request: PvDownloadRequest, text: str) -> No
         bridge_service.enqueue_private_text(int(request.peer_id), str(text)[:4000])
     except Exception as exc:  # pragma: no cover - queue guard
         logger.debug("PV download notify failed: %s", exc)
+
+
+async def _maybe_notify_done(db: AsyncSession, request: PvDownloadRequest) -> None:
+    """Announce «all posts sent» exactly once, only when every item is really sent.
+
+    This is the *only* place that claims the process finished; queued/pending
+    items never trigger it, which is the user's "do not send the finish message
+    until all requested posts have been sent" requirement.
+    """
+
+    meta = dict(request.entries or {})
+    if meta.get("done_notified"):
+        return
+    items = (
+        await db.execute(
+            select(PvDownloadItem).where(PvDownloadItem.request_id == request.id)
+        )
+    ).scalars().all()
+    if not items:
+        return
+    cancelled = [i for i in items if str(i.status) == "cancelled"]
+    if cancelled:
+        # A cancelled item means the request never fully completed the send.
+        return
+    if not all(str(i.status) == "sent" for i in items):
+        return
+    meta["done_notified"] = True
+    request.entries = meta
+    target = _request_destination(request)
+    target_note = "به گروه/کانال مقصد" if target else "به همین پیوی"
+    await _notify(
+        db,
+        request,
+        f"✅ پایان فرایند ارسال: هر {len(items)} پست دانلود و با نتیجهٔ واقعی پل "
+        f"{target_note} ارسال شد.",
+    )
+
 
 
 async def reconcile_download_items(
@@ -2490,6 +2558,7 @@ async def reconcile_download_items(
             request = await db.get(PvDownloadRequest, request_id)
             if request is not None:
                 await _finalize_request(db, request)
+                await _maybe_notify_done(db, request)
         if commit:
             await db.commit()
     return changed

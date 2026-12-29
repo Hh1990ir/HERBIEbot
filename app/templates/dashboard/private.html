@@ -613,6 +613,10 @@
             escapeHtml(it.id) + "' data-cancel-label='" +
             escapeHtml((it.title || it.source_url || ("#" + (it.position || "")))) + "'>🚫 لغو</button>")
         : "<span class='muted'>—</span>";
+      var errText = it.error || "—";
+      var errCell = it.rate_limited
+        ? ("<span class='badge off'>🔥 محدودیت درخواست</span> <span style='color:#fda4af;'>" + escapeHtml(errText) + "</span>")
+        : escapeHtml(errText);
       html += "<tr>" +
         "<td dir='ltr'>" + escapeHtml(it.user_id) + "</td>" +
         "<td>" + escapeHtml(String(it.position || "—")) + "</td>" +
@@ -622,7 +626,7 @@
         "<td>" + escapeHtml(mb) + "</td>" +
         "<td>" + pvStatusBadge(it.status) + "</td>" +
         "<td>" + escapeHtml(pvFmt(it.sent_at || it.created_at)) + "</td>" +
-        "<td>" + escapeHtml(it.error || "—") + "</td>" +
+        "<td>" + errCell + "</td>" +
         "<td>" + action + "</td></tr>";
     });
     wrap.innerHTML = html + "</tbody></table>";
