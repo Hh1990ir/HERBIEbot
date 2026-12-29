@@ -3001,25 +3001,122 @@ async def api_private_reconcile(request: Request, db: AsyncSession = Depends(get
     "/api/private/downloads",
     dependencies=[Depends(verify_dashboard_secret)],
 )
-async def api_private_downloads(request: Request, db: AsyncSession = Depends(get_db)):
-    """Downloader sessions + per-post archive (queued vs. really sent)."""
+async def api_private_downloads(
+    request: Request,
+    rstatus: Optional[str] = None,
+    istatus: Optional[str] = None,
+    user: Optional[str] = None,
+    limit: int = 300,
+    db: AsyncSession = Depends(get_db),
+):
+    """Download-queue manager: full request + item lists with real statuses.
+
+    ``rstatus`` filters requests (``active`` = awaiting-* or downloading),
+    ``istatus`` filters items (``active`` = any non-terminal item), and ``user``
+    matches by ``user_id`` substring.  Everything reported is the real DB state;
+    "sent" only ever comes from a real bridge result file.
+    """
 
     _require_global_pv(request)
     await pv_downloader.reconcile_download_items(db, commit=True)
-    requests = (
-        await db.execute(
-            select(PvDownloadRequest).order_by(PvDownloadRequest.created_at.desc()).limit(50)
+    limit = max(1, min(int(limit or 300), 1000))
+    user_filter = str(user or "").strip().lower()
+    req_status = str(rstatus or "").strip()
+    item_status = str(istatus or "").strip()
+
+    req_stmt = (
+        select(PvDownloadRequest)
+        .order_by(PvDownloadRequest.created_at.desc())
+        .limit(limit)
+    )
+    if user_filter:
+        req_stmt = req_stmt.where(
+            func.lower(PvDownloadRequest.user_id).contains(user_filter)
         )
-    ).scalars().all()
-    items = (
-        await db.execute(
-            select(PvDownloadItem).order_by(PvDownloadItem.created_at.desc()).limit(100)
+    if req_status == "active":
+        req_stmt = req_stmt.where(
+            PvDownloadRequest.status.like("awaiting%")
+            | (PvDownloadRequest.status == "downloading")
         )
-    ).scalars().all()
+    elif req_status:
+        req_stmt = req_stmt.where(PvDownloadRequest.status == req_status)
+    requests = (await db.execute(req_stmt)).scalars().all()
+
+    item_stmt = (
+        select(PvDownloadItem).order_by(PvDownloadItem.created_at.desc()).limit(limit)
+    )
+    if user_filter:
+        item_stmt = item_stmt.where(
+            func.lower(PvDownloadItem.user_id).contains(user_filter)
+        )
+    if item_status == "active":
+        item_stmt = item_stmt.where(
+            PvDownloadItem.status.in_(pv_downloader.CANCELLABLE_ITEM_STATUSES)
+        )
+    elif item_status:
+        item_stmt = item_stmt.where(PvDownloadItem.status == item_status)
+    items = (await db.execute(item_stmt)).scalars().all()
+
+    # Per-request progress from real item statuses (over ALL items of the row,
+    # not just the filtered set) so the progress figure is never misleading.
+    status_counts: Dict[str, Dict[str, int]] = {}
+    req_ids = [r.id for r in requests]
+    if req_ids:
+        rows = await db.execute(
+            select(
+                PvDownloadItem.request_id,
+                PvDownloadItem.status,
+                func.count(PvDownloadItem.id),
+            )
+            .where(PvDownloadItem.request_id.in_(req_ids))
+            .group_by(PvDownloadItem.request_id, PvDownloadItem.status)
+        )
+        for req_id, st, n in rows:
+            status_counts.setdefault(str(req_id), {})[str(st or "")] = int(n)
+
+    request_payload: List[Dict[str, Any]] = []
+    for r in requests:
+        payload = private_chat_service.download_request_dict(r)
+        bucket = status_counts.get(str(r.id), {})
+        total = sum(bucket.values())
+        sent_n = int(bucket.get("sent", 0))
+        failed_n = int(bucket.get("failed", 0))
+        cancelled_n = int(bucket.get("cancelled", 0))
+        active_n = sum(
+            int(bucket.get(k, 0)) for k in pv_downloader.CANCELLABLE_ITEM_STATUSES
+        )
+        payload["item_counts"] = {
+            "total": total,
+            "sent": sent_n,
+            "failed": failed_n,
+            "cancelled": cancelled_n,
+            "active": active_n,
+        }
+        st = str(r.status or "")
+        payload["cancellable"] = bool(active_n) or st == "downloading" or st.startswith(
+            "awaiting"
+        )
+        payload["retryable"] = failed_n > 0
+        payload["complete"] = bool(total) and sent_n == total
+        request_payload.append(payload)
+
+    total_requests = (
+        await db.execute(select(func.count(PvDownloadRequest.id)))
+    ).scalar_one() or 0
+    total_items = (
+        await db.execute(select(func.count(PvDownloadItem.id)))
+    ).scalar_one() or 0
+
     return {
         "downloader": pv_downloader.tool_status(),
-        "requests": [private_chat_service.download_request_dict(r) for r in requests],
+        "requests": request_payload,
         "items": [private_chat_service.download_item_dict(i) for i in items],
+        "counts": {
+            "total_requests": int(total_requests),
+            "total_items": int(total_items),
+            "shown_requests": len(request_payload),
+            "shown_items": len(items),
+        },
         "note": "وضعیت «ارسال‌شده» فقط با فایل نتیجهٔ واقعی پل تأیید می‌شود.",
     }
 
@@ -3099,6 +3196,72 @@ async def api_private_cancel_download_item(
         "removed_outbox": int(outcome.get("removed_outbox") or 0),
         "was_downloading": bool(outcome.get("was_downloading")),
     }
+
+
+@router.post(
+    "/api/private/downloads/{request_id}/retry",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_retry_download(
+    request: Request, request_id: str, db: AsyncSession = Depends(get_db)
+):
+    """Re-queue every failed post of a download request (real re-download)."""
+
+    principal = _require_global_pv(request)
+    row = await db.get(PvDownloadRequest, request_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="درخواست دانلود پیدا نشد.")
+    outcome = await pv_downloader.retry_download_request(
+        db, row, reason="تلاش دوباره از داشبورد."
+    )
+    await db.commit()
+    if not outcome.get("ok"):
+        raise HTTPException(
+            status_code=400,
+            detail=outcome.get("message") or "مورد ناموفقی برای تلاش دوباره نیست.",
+        )
+    await audit_event(
+        db,
+        "private.download_retried",
+        actor=principal,
+        detail={"request_id": request_id, "requeued": outcome.get("requeued")},
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {"ok": True, "requeued": int(outcome.get("requeued") or 0)}
+
+
+@router.post(
+    "/api/private/downloads/items/{item_id}/retry",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_retry_download_item(
+    request: Request, item_id: str, db: AsyncSession = Depends(get_db)
+):
+    """Re-queue one failed post so the worker downloads it again (never faked)."""
+
+    principal = _require_global_pv(request)
+    item = await db.get(PvDownloadItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="این مورد دانلود پیدا نشد.")
+    outcome = await pv_downloader.retry_download_item(
+        db, item, reason="تلاش دوباره از داشبورد."
+    )
+    await db.commit()
+    if not outcome.get("ok"):
+        raise HTTPException(
+            status_code=400,
+            detail=outcome.get("message") or "این مورد قابل تلاش دوباره نیست.",
+        )
+    await audit_event(
+        db,
+        "private.download_item_retried",
+        actor=principal,
+        detail={"item_id": item_id, "request_id": item.request_id},
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {"ok": True, "status": "pending", "item_id": item_id}
 
 
 @router.post(

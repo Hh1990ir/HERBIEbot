@@ -565,6 +565,7 @@ def download_item_dict(item: PvDownloadItem) -> Dict[str, Any]:
         ),
         "created_at": _iso(item.created_at),
         "cancellable": str(item.status or "") in pv_downloader.CANCELLABLE_ITEM_STATUSES,
+        "retryable": str(item.status or "") == "failed",
     }
 
 

@@ -215,19 +215,65 @@
   <div id="pvContactsWrap" class="table-wrap" style="margin-top:14px;">در حال بارگذاری…</div>
 </div>
 
-<!-- Downloads / archive -->
-<div class="card" data-jump="📥 دانلودهای پیوی (آرشیو)">
-  <h2>📥 دانلودهای پیوی (آرشیو)</h2>
+<!-- Download queue management -->
+<div class="card" id="pvQueueCard" data-jump="🎛 مدیریت صف دانلود پیوی">
+  <h2>🎛 مدیریت صف دانلود پیوی</h2>
   <p class="muted">
-    دانلود از یوتیوب، اینستاگرام و هر سایتی که yt-dlp پشتیبانی می‌کند. کاربر در چت یک «فرم
-    دانلود» می‌بیند: نوع (شورت/ویدیوی بلند)، تعداد پست‌های آخر، کیفیت، زبان کپشن و متن تگ؛ سپس
-    لینک‌ها خودکار برداشته و دانلود می‌شوند و هر فایل با کپشن خودکارِ همراه ایموجی و تگ زیر
-    آن برای کاربر ارسال می‌شود؛ وضعیت «ارسال‌شده» فقط با فایل نتیجهٔ واقعی پل تأیید می‌شود.
+    صف کامل دانلودها این‌جاست: هر درخواست (کاربر + منبع) و فایل‌هایش با وضعیت واقعی. می‌توانی
+    کل یک درخواست را لغو کنی، یک فایل را جدا لغو کنی، یا فایل‌های ناموفق را دوباره به صف دانلود
+    بفرستی. «ارسال‌شده» فقط با فایل نتیجهٔ واقعی پل تأیید می‌شود؛ «در صف» یا «در حال دانلود»
+    یعنی هنوز ارسال نشده.
   </p>
-  <div class="actions" style="margin-bottom:12px;">
+  <div class="actions" style="margin-bottom:10px; flex-wrap:wrap;">
     <button type="button" class="btn btn-outline" onclick="pvReconcile(this)">🔄 بررسی نتیجهٔ ارسال‌ها</button>
+    <button type="button" class="btn btn-outline" onclick="pvLoadQueue()">🔄 به‌روزرسانی صف</button>
   </div>
-  <div id="pvDownloaderInfo" class="muted" style="margin-bottom:10px;"></div>
+  <div class="form-row" style="flex-wrap:wrap;gap:10px;align-items:flex-end;">
+    <div class="field" style="flex:1.2;min-width:200px;">
+      <label for="pvQueueStatus">وضعیت درخواست</label>
+      <select id="pvQueueStatus" onchange="pvLoadQueue()">
+        <option value="">همه</option>
+        <option value="active">در جریان (منتظر کاربر / در حال دانلود)</option>
+        <option value="awaiting_kind">منتظر انتخاب نوع</option>
+        <option value="awaiting_range">منتظر انتخاب بازه</option>
+        <option value="awaiting_count">منتظر انتخاب تعداد</option>
+        <option value="awaiting_selection">منتظر انتخاب پست</option>
+        <option value="awaiting_quality">منتظر انتخاب کیفیت</option>
+        <option value="awaiting_language">منتظر زبان</option>
+        <option value="awaiting_header">منتظر پیام لینک</option>
+        <option value="awaiting_destination">منتظر مقصد</option>
+        <option value="awaiting_tag">منتظر تگ</option>
+        <option value="downloading">در حال دانلود</option>
+        <option value="queued">در صف ارسال</option>
+        <option value="failed">ناموفق</option>
+        <option value="cancelled">لغو‌شده</option>
+      </select>
+    </div>
+    <div class="field" style="flex:1;min-width:170px;">
+      <label for="pvQueueItemStatus">وضعیت فایل</label>
+      <select id="pvQueueItemStatus" onchange="pvLoadQueue()">
+        <option value="">همه</option>
+        <option value="active">فعال (قابل لغو)</option>
+        <option value="pending">در نوبت</option>
+        <option value="downloading">در حال دانلود</option>
+        <option value="downloaded">دانلود شد</option>
+        <option value="queued">در صف ارسال</option>
+        <option value="uploading">در حال ارسال</option>
+        <option value="retrying">تلاش دوباره</option>
+        <option value="sent">ارسال‌شده</option>
+        <option value="failed">ناموفق</option>
+        <option value="cancelled">لغو‌شده</option>
+      </select>
+    </div>
+    <div class="field" style="flex:1.6;min-width:190px;">
+      <label for="pvQueueUser">کاربر (شناسه)</label>
+      <input id="pvQueueUser" dir="ltr" placeholder="user_id" oninput="pvQueueUserDebounced()">
+    </div>
+  </div>
+  <div id="pvQueueInfo" class="muted" style="margin:10px 0;"></div>
+  <h3 style="font-size:.95rem;margin:10px 0 4px;">درخواست‌های دانلود</h3>
+  <div id="pvQueueRequestsWrap" class="table-wrap">در حال بارگذاری…</div>
+  <h3 style="font-size:.95rem;margin:16px 0 4px;">فایل‌های دانلود</h3>
   <div id="pvDownloadsWrap" class="table-wrap">در حال بارگذاری…</div>
 </div>
 
@@ -594,33 +640,81 @@
     wrap.innerHTML = html + "</tbody></table>";
   }
 
-  function pvRenderDownloads(data) {
-    var items = (data && data.download_items) || [];
-    var requests = (data && data.download_requests) || [];
-    var info = $("pvDownloaderInfo");
-    if (info) {
-      var active = requests.filter(function (r) {
-        return r.status && r.status.indexOf("awaiting") === 0 || r.status === "downloading";
-      });
-      var livens = items.filter(function (it) { return it.cancellable; });
-      info.textContent = requests.length
-        ? (requests.length + " درخواست دانلود • " + active.length + " در جریان • " + items.length + " فایل در آرشیو")
-        : "هنوز درخواست دانلودی ثبت نشده است.";
+  var PV_QUEUE_TIMER = null;
+  function pvQueueUserDebounced() {
+    if (PV_QUEUE_TIMER) clearTimeout(PV_QUEUE_TIMER);
+    PV_QUEUE_TIMER = setTimeout(pvLoadQueue, 350);
+  }
+
+  function pvRequestProgressCell(c) {
+    var counts = c.item_counts || {};
+    var total = counts.total || 0;
+    if (!total) return "<span class='muted'>— (بدون فایل)</span>";
+    var sent = counts.sent || 0, failed = counts.failed || 0;
+    var cancelled = counts.cancelled || 0, active = counts.active || 0;
+    var bits = ["✅ " + sent];
+    if (active) bits.push("⏳ " + active);
+    if (failed) bits.push("❌ " + failed);
+    if (cancelled) bits.push("🚫 " + cancelled);
+    return "<span dir='ltr'>" + escapeHtml(sent + "/" + total) + "</span>" +
+      "<div class='muted' style='font-size:.72rem;'>" + bits.join(" • ") + "</div>";
+  }
+
+  function pvRenderQueueRequests(requests) {
+    var wrap = $("pvQueueRequestsWrap");
+    if (!wrap) return;
+    if (!requests.length) {
+      wrap.innerHTML = "<p class='muted'>درخواستی با این فیلتر پیدا نشد.</p>";
+      return;
     }
+    var html = "<table><thead><tr><th>کاربر</th><th>منبع</th><th>وضعیت</th><th>پیشرفت</th><th>کیفیت</th><th>خطا</th><th>زمان</th><th>عملیات</th></tr></thead><tbody>";
+    requests.forEach(function (r) {
+      var source = r.source_title || r.source_ref || r.source_kind || "—";
+      var actions = "";
+      if (r.cancellable) {
+        actions += "<button type='button' class='btn btn-outline btn-sm' data-queue-cancel-request='" +
+          escapeHtml(r.id) + "' data-queue-label='" + escapeHtml(source) + "'>🚫 لغو کل</button> ";
+      }
+      if (r.retryable) {
+        actions += "<button type='button' class='btn btn-outline btn-sm' data-queue-retry-request='" +
+          escapeHtml(r.id) + "'>🔁 تلاش دوبارهٔ ناموفق‌ها</button>";
+      }
+      if (r.complete) actions = "<span class='badge on'>✅ کامل</span> " + actions;
+      if (!actions) actions = "<span class='muted'>—</span>";
+      html += "<tr data-request-id='" + escapeHtml(r.id) + "'>" +
+        "<td dir='ltr'>" + escapeHtml(r.user_id || "—") + "</td>" +
+        "<td>" + escapeHtml(source) + "</td>" +
+        "<td>" + pvStatusBadge(r.status) + "</td>" +
+        "<td>" + pvRequestProgressCell(r) + "</td>" +
+        "<td>" + escapeHtml(r.quality || "—") + "</td>" +
+        "<td>" + escapeHtml(r.error || "—") + "</td>" +
+        "<td>" + escapeHtml(pvFmt(r.created_at)) + "</td>" +
+        "<td style='white-space:nowrap;'>" + actions + "</td></tr>";
+    });
+    wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  function pvRenderQueueItems(items) {
     var wrap = $("pvDownloadsWrap");
     if (!wrap) return;
     if (!items.length) {
-      wrap.innerHTML = "<p class='muted'>هیچ فایل دانلودشده‌ای در آرشیو نیست.</p>";
+      wrap.innerHTML = "<p class='muted'>فایلی با این فیلتر پیدا نشد.</p>";
       return;
     }
     var html = "<table><thead><tr><th>کاربر</th><th>#</th><th>عنوان</th><th>کیفیت</th><th>کپشن</th><th>حجم</th><th>وضعیت</th><th>زمان</th><th>خطا</th><th>عملیات</th></tr></thead><tbody>";
     items.forEach(function (it) {
       var mb = it.size_bytes ? (Math.round(it.size_bytes / (1024 * 1024) * 10) / 10 + " MB") : "—";
-      var action = it.cancellable
-        ? ("<button type='button' class='btn btn-outline btn-sm' data-cancel-item='" +
-            escapeHtml(it.id) + "' data-cancel-label='" +
-            escapeHtml((it.title || it.source_url || ("#" + (it.position || "")))) + "'>🚫 لغو</button>")
-        : "<span class='muted'>—</span>";
+      var action = "";
+      if (it.cancellable) {
+        action += "<button type='button' class='btn btn-outline btn-sm' data-cancel-item='" +
+          escapeHtml(it.id) + "' data-cancel-label='" +
+          escapeHtml((it.title || it.source_url || ("#" + (it.position || "")))) + "'>🚫 لغو</button> ";
+      }
+      if (it.retryable) {
+        action += "<button type='button' class='btn btn-outline btn-sm' data-retry-item='" +
+          escapeHtml(it.id) + "'>🔁 تلاش دوباره</button>";
+      }
+      if (!action) action = "<span class='muted'>—</span>";
       var errText = it.error || "—";
       var errCell = it.rate_limited
         ? ("<span class='badge off'>🔥 محدودیت درخواست</span> <span style='color:#fda4af;'>" + escapeHtml(errText) + "</span>")
@@ -635,9 +729,37 @@
         "<td>" + pvStatusBadge(it.status) + "</td>" +
         "<td>" + escapeHtml(pvFmt(it.sent_at || it.created_at)) + "</td>" +
         "<td>" + errCell + "</td>" +
-        "<td>" + action + "</td></tr>";
+        "<td style='white-space:nowrap;'>" + action + "</td></tr>";
     });
     wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  function pvRenderQueue(data) {
+    var requests = (data && data.requests) || [];
+    var items = (data && data.items) || [];
+    var counts = (data && data.counts) || {};
+    var info = $("pvQueueInfo");
+    if (info) {
+      info.textContent = "کل صف: " + (counts.total_requests || 0) + " درخواست • " +
+        (counts.total_items || 0) + " فایل — نمایش " + requests.length + " درخواست و " +
+        items.length + " فایل با فیلتر فعلی.";
+    }
+    pvRenderQueueRequests(requests);
+    pvRenderQueueItems(items);
+  }
+
+  async function pvLoadQueue() {
+    var status = ($("pvQueueStatus") && $("pvQueueStatus").value) || "";
+    var istatus = ($("pvQueueItemStatus") && $("pvQueueItemStatus").value) || "";
+    var user = ($("pvQueueUser") && ($("pvQueueUser").value || "").trim()) || "";
+    var url = "/api/private/downloads?limit=300&rstatus=" + encodeURIComponent(status) +
+      "&istatus=" + encodeURIComponent(istatus) + "&user=" + encodeURIComponent(user);
+    try {
+      var data = await readJson(await apiFetch(url));
+      pvRenderQueue(data);
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    }
   }
 
   function pvRenderAll(data) {
@@ -647,11 +769,11 @@
     pvRenderDownloaderStatus(data.downloader);
     PV_CONTACTS = data.contacts || [];
     pvRenderContacts(PV_CONTACTS);
-    pvRenderDownloads(data);
     pvRenderMessages(data);
     pvRenderBridge(data.bridge);
     pvRenderGate(data.gate_pending_contacts);
     pvRenderCanned(data.canned_messages);
+    pvLoadQueue();
   }
 
   function pvPresetSettingsText(settings) {
@@ -1029,32 +1151,58 @@
     });
   }
 
-  /* Delegated per-item download cancel (chat + dashboard parity) */
-  var downloadsWrap = $("pvDownloadsWrap");
-  if (downloadsWrap) {
-    downloadsWrap.addEventListener("click", async function (event) {
+  /* Delegated download-queue actions (cancel/retry — chat + dashboard parity) */
+  var queueCard = $("pvQueueCard");
+  if (queueCard) {
+    queueCard.addEventListener("click", async function (event) {
       var target = event.target;
       if (!target || !target.getAttribute) return;
-      var itemId = target.getAttribute("data-cancel-item");
-      if (!itemId) return;
-      var label = target.getAttribute("data-cancel-label") || "";
-      var ok = window.confirm("لغو دانلود «" + label + "»؟ اگر هنوز ارسال نشده باشد، از صف ارسال حذف می‌شود.");
-      if (!ok) return;
+      var cancelItem = target.getAttribute("data-cancel-item");
+      var retryItem = target.getAttribute("data-retry-item");
+      var cancelRequest = target.getAttribute("data-queue-cancel-request");
+      var retryRequest = target.getAttribute("data-queue-retry-request");
+      if (!cancelItem && !retryItem && !cancelRequest && !retryRequest) return;
       target.disabled = true;
       try {
-        var data = await readJson(await apiFetch(
-          "/api/private/downloads/items/" + encodeURIComponent(itemId) + "/cancel",
-          { method: "POST" }
-        ));
-        if (data && data.ok === false) {
-          pvShow("⚠️ " + (data.note || "این مورد دیگر فعال نیست."), "warn");
-        } else {
-          pvShow("🚫 مورد لغو شد" + (data.was_downloading ? " (دانلود در حال اجرا متوقف شد)" : "") + ".", "ok");
+        if (cancelItem) {
+          var label = target.getAttribute("data-cancel-label") || "";
+          if (!window.confirm("لغو دانلود «" + label + "»؟ اگر هنوز ارسال نشده باشد، از صف ارسال حذف می‌شود.")) {
+            target.disabled = false; return;
+          }
+          var d1 = await readJson(await apiFetch(
+            "/api/private/downloads/items/" + encodeURIComponent(cancelItem) + "/cancel",
+            { method: "POST" }
+          ));
+          pvShow("🚫 مورد لغو شد" + (d1.was_downloading ? " (دانلود در حال اجرا متوقف شد)" : "") + ".", "ok");
+        } else if (retryItem) {
+          var d2 = await readJson(await apiFetch(
+            "/api/private/downloads/items/" + encodeURIComponent(retryItem) + "/retry",
+            { method: "POST" }
+          ));
+          pvShow("🔁 مورد دوباره به صف دانلود برگشت.", "ok");
+        } else if (cancelRequest) {
+          var rlabel = target.getAttribute("data-queue-label") || "";
+          if (!window.confirm("لغو کل درخواست «" + rlabel + "»؟ همهٔ فایل‌های ارسال‌نشده از صف حذف می‌شوند.")) {
+            target.disabled = false; return;
+          }
+          var d3 = await readJson(await apiFetch(
+            "/api/private/downloads/" + encodeURIComponent(cancelRequest) + "/cancel",
+            { method: "POST" }
+          ));
+          pvShow("🚫 درخواست لغو شد (" + (d3.cancelled_items || 0) + " مورد متوقف شد).", "ok");
+        } else if (retryRequest) {
+          var d4 = await readJson(await apiFetch(
+            "/api/private/downloads/" + encodeURIComponent(retryRequest) + "/retry",
+            { method: "POST" }
+          ));
+          pvShow("🔁 " + (d4.requeued || 0) + " مورد ناموفق دوباره به صف برگشت.", "ok");
         }
-        await pvRefresh();
       } catch (err) {
         pvShow("❌ " + err.message, "err");
-      } finally { target.disabled = false; }
+      } finally {
+        target.disabled = false;
+        await pvLoadQueue();
+      }
     });
   }
 

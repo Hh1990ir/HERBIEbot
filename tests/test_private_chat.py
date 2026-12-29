@@ -3475,5 +3475,170 @@ def test_pv_topic_search_asks_kind_then_lists(tmp_path, monkeypatch, db_factory)
     asyncio.run(scenario())
 
 
+# ---------------------------------------------------------------------------
+# Download-queue management (list + cancel/retry)
+# ---------------------------------------------------------------------------
+
+
+def test_pv_download_queue_retry_service(tmp_path, monkeypatch, db_factory):
+    """Failed posts can be genuinely re-queued; sent/cancelled ones are final."""
+
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    async def scenario():
+        async with db_factory() as db:
+            cid = str(uuid.uuid4())
+            req = PvDownloadRequest(
+                status="failed", entries={}, contact_id=cid, user_id="5001", peer_id="1",
+                selected=[],
+            )
+            db.add(req)
+            await db.flush()
+            sent = PvDownloadItem(
+                request_id=req.id, contact_id=cid, user_id="5001", peer_id="1",
+                position=1, status="sent",
+            )
+            failed = PvDownloadItem(
+                request_id=req.id, contact_id=cid, user_id="5001", peer_id="1",
+                position=2, status="failed", error="boom",
+            )
+            cancelled = PvDownloadItem(
+                request_id=req.id, contact_id=cid, user_id="5001", peer_id="1",
+                position=3, status="cancelled",
+            )
+            db.add_all([sent, failed, cancelled])
+            await db.commit()
+
+            # Terminal items are refused honestly.
+            assert (await pv_downloader.retry_download_item(db, sent))["ok"] is False
+            assert (await pv_downloader.retry_download_item(db, cancelled))["ok"] is False
+
+            # The dict surfaces the retryable flag only for a failed item.
+            assert pv.download_item_dict(sent)["retryable"] is False
+            assert pv.download_item_dict(failed)["retryable"] is True
+
+            # A failed item is genuinely re-opened (status pending, errors cleared).
+            res = await pv_downloader.retry_download_item(db, failed)
+            assert res["ok"] and failed.status == "pending"
+            assert failed.error is None and failed.outbox_item_id is None
+            await db.refresh(req)
+            assert req.status == "downloading" and req.error is None
+            await db.commit()
+
+            # Request-level retry re-queues every failed item, and refuses when none.
+            failed.status = "failed"
+            req.status = "failed"
+            req.error = "x"
+            await db.commit()
+            out = await pv_downloader.retry_download_request(db, req)
+            assert out["ok"] and out["requeued"] == 1
+            await db.refresh(failed)
+            assert failed.status == "pending"
+            again = await pv_downloader.retry_download_request(db, req)
+            assert again["ok"] is False and again["requeued"] == 0
+
+    asyncio.run(scenario())
+
+
+def test_pv_download_queue_api_filters_and_retry(tmp_path, monkeypatch, db_factory):
+    """The queue endpoint reports real per-request progress and filters; the
+    request/item retry endpoints re-queue genuinely failed posts."""
+
+    from app.api.deps import get_db
+    from app.bot.services import private_chat as pv
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    user = f"80{uuid.uuid4().int % 100000:05d}"
+
+    async def setup():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            active = PvDownloadRequest(
+                contact_id=contact.id, user_id=contact.user_id, peer_id=contact.peer_id,
+                status="downloading", selected=[], entries={}, source_ref="https://youtu.be/chan",
+            )
+            done = PvDownloadRequest(
+                contact_id=contact.id, user_id=contact.user_id, peer_id=contact.peer_id,
+                status="queued", selected=[], entries={}, source_ref="https://youtu.be/chan",
+            )
+            db.add_all([active, done])
+            await db.flush()
+            a_item = PvDownloadItem(
+                request_id=active.id, contact_id=contact.id, user_id=contact.user_id,
+                peer_id=contact.peer_id, position=1, status="pending", title="فعال",
+                source_url="https://youtu.be/a",
+            )
+            d_ok = PvDownloadItem(
+                request_id=done.id, contact_id=contact.id, user_id=contact.user_id,
+                peer_id=contact.peer_id, position=1, status="sent", title="ارسال‌شده",
+                source_url="https://youtu.be/b",
+            )
+            d_fail = PvDownloadItem(
+                request_id=done.id, contact_id=contact.id, user_id=contact.user_id,
+                peer_id=contact.peer_id, position=2, status="failed", title="ناموفق",
+                source_url="https://youtu.be/c", error="boom",
+            )
+            db.add_all([a_item, d_ok, d_fail])
+            await db.commit()
+            return active.id, done.id, a_item.id, d_ok.id, d_fail.id
+
+    async def override_get_db():
+        async with db_factory() as session:
+            yield session
+
+    active_id, done_id, a_item_id, d_ok_id, d_fail_id = asyncio.run(setup())
+
+    app.dependency_overrides[get_db] = override_get_db
+    try:
+        with TestClient(app) as client:
+            _login(client)
+            data = client.get(f"/api/private/downloads?limit=50&user={user}").json()
+            by_id = {r["id"]: r for r in data["requests"]}
+            assert set(by_id) == {active_id, done_id}
+
+            active = by_id[active_id]
+            assert active["cancellable"] is True and active["retryable"] is False
+            assert active["item_counts"]["active"] == 1
+            assert active["item_counts"]["total"] == 1
+
+            done = by_id[done_id]
+            assert done["cancellable"] is False and done["retryable"] is True
+            assert done["complete"] is False
+            assert done["item_counts"] == {
+                "total": 2, "sent": 1, "failed": 1, "cancelled": 0, "active": 0,
+            }
+            # The item rows carry the honest action flags.
+            items = {i["id"]: i for i in data["items"]}
+            assert items[a_item_id]["cancellable"] is True
+            assert items[d_ok_id]["retryable"] is False
+            assert items[d_fail_id]["retryable"] is True and items[d_fail_id]["cancellable"] is False
+
+            # Request-status filter: only the active request is returned.
+            only_active = client.get(
+                f"/api/private/downloads?rstatus=active&user={user}"
+            ).json()
+            assert {r["id"] for r in only_active["requests"]} == {active_id}
+
+            # A different user filter matches nothing.
+            none = client.get("/api/private/downloads?user=no_such_user_zzz").json()
+            assert none["requests"] == []
+
+            # Retry the failed item, then the whole request's remaining failures.
+            r1 = client.post(f"/api/private/downloads/items/{d_fail_id}/retry")
+            assert r1.status_code == 200 and r1.json()["ok"] is True
+            r2 = client.post(f"/api/private/downloads/{active_id}/retry")
+            assert r2.status_code == 400  # nothing failed in this request
+    finally:
+        app.dependency_overrides.pop(get_db, None)
+
+
 
 

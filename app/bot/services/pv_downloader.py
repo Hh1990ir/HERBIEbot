@@ -2222,6 +2222,78 @@ async def cancel_download_request(
     return {"ok": True, "status": "cancelled", "cancelled_items": cancelled}
 
 
+def _requeue_item(item: PvDownloadItem, *, note: str = "") -> None:
+    """Reset a failed item so the worker really downloads/sends it again.
+
+    ``sent`` and ``cancelled`` are final and must never be re-opened; only a
+    ``failed`` item reaches here.  Retry counters are cleared so a fresh bounded
+    rate-limit window can start over.
+    """
+
+    item.status = "pending"
+    item.error = None
+    item.outbox_item_id = None
+    detail = _item_detail(item)
+    detail["retried_at"] = _now().isoformat()
+    detail["need_resend"] = False
+    detail["retry_count"] = 0
+    detail.pop("retry_after", None)
+    if note:
+        detail["retry_note"] = str(note)[:200]
+    item.result_detail = detail
+
+
+async def retry_download_item(
+    db: AsyncSession, item: PvDownloadItem, *, reason: str = ""
+) -> Dict[str, Any]:
+    """Re-open one failed item so the worker downloads it again (never faked)."""
+
+    current = str(item.status or "")
+    if current != "failed":
+        return {
+            "ok": False,
+            "status": current,
+            "message": "فقط موارد «ناموفق» را می‌توان دوباره به صف فرستاد.",
+        }
+    _requeue_item(item, note=reason)
+    request = await db.get(PvDownloadRequest, item.request_id)
+    if request is not None:
+        request.status = "downloading"
+        request.error = None
+    await db.flush()
+    return {"ok": True, "status": "pending"}
+
+
+async def retry_download_request(
+    db: AsyncSession, request: PvDownloadRequest, *, reason: str = ""
+) -> Dict[str, Any]:
+    """Re-open every failed item of a request so the worker downloads them again."""
+
+    items = (
+        await db.execute(
+            select(PvDownloadItem).where(PvDownloadItem.request_id == request.id)
+        )
+    ).scalars().all()
+    requeued = 0
+    for item in items:
+        if str(item.status or "") == "failed":
+            _requeue_item(item, note=reason)
+            requeued += 1
+    if requeued:
+        request.status = "downloading"
+        request.error = None
+        await db.flush()
+    return {
+        "ok": bool(requeued),
+        "requeued": requeued,
+        "message": (
+            f"{requeued} مورد ناموفق دوباره به صف دانلود برگشت."
+            if requeued
+            else "مورد ناموفقی برای تلاش دوباره در این درخواست نیست."
+        ),
+    }
+
+
 def _request_destination(request: PvDownloadRequest) -> Optional[Dict[str, Any]]:
     """Return the chosen group/channel destination for this request, if any."""
 
