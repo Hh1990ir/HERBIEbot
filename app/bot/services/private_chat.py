@@ -1092,14 +1092,29 @@ def _language_menu_text() -> str:
 
 def _kind_menu_text(request: Optional[PvDownloadRequest] = None) -> str:
     lines = ["🎞 چه نوع محتوایی می‌خواهی؟"]
-    count = None
-    if request is not None and isinstance(request.entries, dict):
+    meta = request.entries if (request is not None and isinstance(request.entries, dict)) else {}
+
+    def _meta_count(key: str) -> Optional[int]:
+        if key not in meta:
+            return None
         try:
-            count = int(request.entries.get("header_count") or 0) or None
+            return int(meta.get(key) or 0)
         except (TypeError, ValueError):
-            count = None
-    if count:
-        lines.append(f"📊 این کانال {count} پست دارد.")
+            return None
+
+    long_count = _meta_count("long_count")
+    short_count = _meta_count("short_count")
+    if long_count is not None or short_count is not None:
+        parts = []
+        if long_count is not None:
+            parts.append(f"{long_count} ویدیوی بلند")
+        if short_count is not None:
+            parts.append(f"{short_count} شورت")
+        lines.append("📊 این کانال " + " و ".join(parts) + " دارد.")
+    else:
+        count = _meta_count("header_count")
+        if count:
+            lines.append(f"📊 این کانال {count} پست دارد.")
     for i, (_, label) in enumerate(pv_downloader.KIND_OPTIONS, start=1):
         lines.append(f"{i}) {label}")
     lines.append("شماره را بفرست (مثال: «1»). برای لغو «لغو».")
@@ -2032,6 +2047,8 @@ async def _start_download_request(
     url = pv_downloader.extract_url(text)
     kind_hint = _kind_hint(text)
     platform = pv_downloader.detect_platform(url or text)
+    kind_counts: Optional[Dict[str, Any]] = None
+    is_channel = bool(url) and pv_downloader._looks_like_channel_url(url)
     if platform == "instagram" and not feats.get("instagram", True):
         return (
             f"ℹ️ پلن «{plan_title}» دانلود اینستاگرام را شامل نمی‌شود؛ برای آن پلن بالاتری لازم است.",
@@ -2048,7 +2065,18 @@ async def _start_download_request(
         entries={"kind": kind_hint} if kind_hint else {},
     )
     if url:
-        probe = await pv_downloader.probe_kind(url, kind=kind_hint or "any")
+        if is_channel and not kind_hint:
+            # A channel link: read both tabs so the bot can announce how many
+            # long videos and how many shorts the channel has before asking.
+            # No entry list is fetched here — the chosen kind is enumerated at
+            # the range step, so we never enumerate the channel twice.
+            try:
+                kind_counts = await pv_downloader.channel_kind_counts(url)
+            except Exception:  # noqa: BLE001 - never break on a count error
+                kind_counts = None
+            probe = {"ok": bool(kind_counts and kind_counts.get("ok"))}
+        else:
+            probe = await pv_downloader.probe_kind(url, kind=kind_hint or "any")
     elif platform == "instagram":
         # Instagram cannot be searched by topic; a link is required.
         return (
@@ -2062,13 +2090,14 @@ async def _start_download_request(
             limit=int(getattr(settings, "PV_DOWNLOAD_SEARCH_LIMIT", 20) or 20),
             kind=kind_hint if kind_hint in ("short", "long") else None,
         )
-    if not probe.get("ok"):
+    entries = [e for e in (probe.get("entries") or []) if isinstance(e, dict)]
+    have_counts = bool(kind_counts and kind_counts.get("ok"))
+    if not probe.get("ok") and not entries and not have_counts:
         return (
             "⚠️ " + str(probe.get("message") or "دریافت اطلاعات این لینک ناموفق بود."),
             "download_probe_failed",
         )
-    entries = [e for e in (probe.get("entries") or []) if isinstance(e, dict)]
-    if not entries:
+    if not entries and not have_counts:
         return ("⚠️ هیچ پستی در این لینک پیدا نشد.", "download_no_entries")
     request.entries = {
         "entries": entries,
@@ -2082,6 +2111,9 @@ async def _start_download_request(
             request.entries["header_count"] = int(probe["header_count"])
         except (TypeError, ValueError):
             pass
+    if have_counts:
+        request.entries["long_count"] = int(kind_counts.get("long") or 0)
+        request.entries["short_count"] = int(kind_counts.get("short") or 0)
     if kind_hint:
         request.entries["kind"] = kind_hint
     if platform:

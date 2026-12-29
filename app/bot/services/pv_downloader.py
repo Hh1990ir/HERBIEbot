@@ -758,12 +758,18 @@ async def probe(url: str, *, limit: Optional[int] = None) -> Dict[str, Any]:
             compact = _compact_entry(entry, i)
             if compact:
                 entries.append(compact)
+        # ``end == 0`` means "no cap" (enumerate the whole channel to report the
+        # real total); only a positive ``end`` truncates.  Never re-apply
+        # ``PV_DOWNLOAD_MAX_ITEMS`` here, otherwise a full enumeration would be
+        # silently cut to 200 and the reported total would be wrong.
+        if end > 0:
+            entries = entries[:end]
         return {
             "ok": True,
             "kind": "playlist",
             "title": str(info.get("title") or "").strip()[:300] or None,
             "extractor": extractor,
-            "entries": entries[: int(settings.PV_DOWNLOAD_MAX_ITEMS or 10)],
+            "entries": entries,
         }
     single = _compact_entry(info, 1)
     if not single:
@@ -917,6 +923,59 @@ async def channel_post_count(url: str) -> Dict[str, Any]:
         entries = [e for e in (res.get("entries") or []) if isinstance(e, dict)]
         return {"ok": True, "count": len(entries), "source": "ytdlp"}
     return {"ok": False, "error": "count_failed"}
+
+
+async def channel_kind_counts(url: str) -> Dict[str, Any]:
+    """Best-effort per-kind post counts of a YouTube channel.
+
+    Returns ``{"ok": True, "long": <n>, "short": <m>}`` so the bot can tell the
+    user how many **long videos** and how many **shorts** the channel has before
+    asking which kind they want.  The browser reads the header count of each tab
+    (``/videos`` and ``/shorts``) first; when the browser cannot read a tab the
+    whole tab is enumerated with yt-dlp (``limit=0``) and the entry count is
+    used.  A count that cannot be read stays honest (``0`` only when the tab
+    genuinely listed nothing).  Returns ``{"ok": False}`` when neither tab could
+    be read at all.
+    """
+
+    base = channel_tab_url(url, "any")
+    if not _looks_like_channel_url(base):
+        return {"ok": False, "error": "not_channel"}
+    counts: Dict[str, Optional[int]] = {"long": None, "short": None}
+    if channel_browser_enabled():
+        try:
+            from app.bot.services import yt_channel
+
+            if yt_channel.available():
+                for kind in ("long", "short"):
+                    target = channel_tab_url(url, kind)
+                    try:
+                        res = await yt_channel.probe_channel(target, kind=kind, limit=0)
+                    except Exception as exc:  # noqa: BLE001 - per-tab guard
+                        logger.debug("kind count browser read failed (%s): %s", kind, exc)
+                        continue
+                    if res.get("ok") and res.get("header_count"):
+                        counts[kind] = int(res["header_count"])
+        except Exception as exc:  # noqa: BLE001 - never break on a browser error
+            logger.debug("channel kind counts browser read failed: %s", exc)
+    for kind in ("long", "short"):
+        if counts[kind] is None:
+            try:
+                res = await probe_kind(url, kind=kind, limit=0)
+            except Exception as exc:  # noqa: BLE001 - per-tab guard
+                logger.debug("kind count ytdlp read failed (%s): %s", kind, exc)
+                res = {"ok": False}
+            if res.get("ok"):
+                counts[kind] = len(
+                    [e for e in (res.get("entries") or []) if isinstance(e, dict)]
+                )
+    if counts["long"] is None and counts["short"] is None:
+        return {"ok": False, "error": "count_failed"}
+    return {
+        "ok": True,
+        "long": int(counts["long"] or 0),
+        "short": int(counts["short"] or 0),
+    }
 
 
 async def probe_kind(

@@ -179,6 +179,78 @@ def test_kind_menu_shows_total_count():
     assert "3032" not in pv._kind_menu_text(SimpleNamespace(entries={}))
 
 
+def test_kind_menu_shows_both_counts():
+    from app.bot.services import private_chat as pv
+
+    text = pv._kind_menu_text(
+        SimpleNamespace(entries={"long_count": 22, "short_count": 1030})
+    )
+    assert "22" in text and "1030" in text
+    assert "ویدیوی بلند" in text and "شورت" in text
+    # A genuine zero is shown honestly (not hidden as "absent").
+    zero = pv._kind_menu_text(SimpleNamespace(entries={"long_count": 0, "short_count": 3032}))
+    assert "0 ویدیوی بلند" in zero and "3032 شورت" in zero
+
+
+def test_channel_kind_counts_browser(monkeypatch):
+    async def _probe_channel(target, *, kind="any", limit=None):
+        if target.endswith("/videos"):
+            return {"ok": True, "header_count": 22, "entries": []}
+        if target.endswith("/shorts"):
+            return {"ok": True, "header_count": 1030, "entries": []}
+        return {"ok": True, "header_count": 1052, "entries": []}
+
+    monkeypatch.setattr(pv_downloader, "channel_browser_enabled", lambda: True)
+    monkeypatch.setattr(yt_channel, "available", lambda: True)
+    monkeypatch.setattr(yt_channel, "probe_channel", _probe_channel)
+
+    res = asyncio.run(
+        pv_downloader.channel_kind_counts("https://www.youtube.com/@RabbityOfficial")
+    )
+    assert res == {"ok": True, "long": 22, "short": 1030}
+
+
+def test_channel_kind_counts_ytdlp_fallback(monkeypatch):
+    async def _probe_kind(url, *, kind="any", limit=None):
+        assert limit == 0  # must enumerate each tab fully to count it
+        if kind == "long":
+            return {"ok": True, "entries": _entries(22, short=False)}
+        if kind == "short":
+            return {"ok": True, "entries": _entries(1030)}
+        return {"ok": True, "entries": []}
+
+    monkeypatch.setattr(pv_downloader, "channel_browser_enabled", lambda: False)
+    monkeypatch.setattr(pv_downloader, "probe_kind", _probe_kind)
+
+    res = asyncio.run(
+        pv_downloader.channel_kind_counts("https://www.youtube.com/@RabbityOfficial")
+    )
+    assert res == {"ok": True, "long": 22, "short": 1030}
+    # Non-channel URLs are refused (never launches a browser / enumeration).
+    assert asyncio.run(pv_downloader.channel_kind_counts("https://youtu.be/abc"))["ok"] is False
+
+
+def test_probe_limit_zero_not_truncated(monkeypatch):
+    import json
+
+    async def _run(args, *, timeout=None):
+        entries = [
+            {"id": f"v{i:04d}", "url": f"https://youtu.be/v{i:04d}", "title": f"p{i}"}
+            for i in range(1, 260)
+        ]
+        return 0, json.dumps({"_type": "playlist", "entries": entries}), ""
+
+    monkeypatch.setattr(pv_downloader, "ytdlp_available", lambda: True)
+    monkeypatch.setattr(pv_downloader, "_run_with_cookie_fallback", _run)
+
+    # limit=0 must return the whole list, never silently cut to PV_DOWNLOAD_MAX_ITEMS.
+    full = asyncio.run(pv_downloader.probe("https://www.youtube.com/@X", limit=0))
+    assert full["ok"] is True and len(full["entries"]) == 259
+    # A positive limit still truncates to that many.
+    five = asyncio.run(pv_downloader.probe("https://www.youtube.com/@X", limit=5))
+    assert len(five["entries"]) == 5
+
+
 def test_looks_like_channel_url():
     assert pv_downloader._looks_like_channel_url("https://www.youtube.com/@SinshinTV")
     assert pv_downloader._looks_like_channel_url("https://www.youtube.com/@SinshinTV/shorts")

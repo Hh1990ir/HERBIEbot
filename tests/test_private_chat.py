@@ -3151,6 +3151,66 @@ def test_pv_range_reports_total_when_kind_tab_missing(tmp_path, monkeypatch, db_
     asyncio.run(scenario())
 
 
+def test_pv_channel_link_announces_both_counts(tmp_path, monkeypatch, db_factory):
+    """A channel link makes the bot announce the long-video and shorts counts and
+    then ask which kind the user wants (the requested conversation)."""
+
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    async def _counts(_url):
+        return {"ok": True, "long": 22, "short": 1030}
+
+    async def _probe_kind(_url, *, kind="any", limit=None):
+        # The base probe fails for a shorts-only channel; the /shorts tab works.
+        if kind in ("any", "long"):
+            return {"ok": False, "error": "probe_failed"}
+        return {
+            "ok": True,
+            "kind": "playlist",
+            "title": "کانال",
+            "entries": [
+                {
+                    "index": i,
+                    "id": f"s{i}",
+                    "url": f"https://www.youtube.com/shorts/s{i}",
+                    "title": f"شورت {i}",
+                    "duration": 30,
+                    "is_short": True,
+                }
+                for i in range(1, 4)
+            ],
+        }
+
+    monkeypatch.setattr(pv_downloader, "channel_kind_counts", _counts)
+    monkeypatch.setattr(pv_downloader, "probe_kind", _probe_kind)
+    user = f"79{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            reply, intent = await pv._start_download_request(
+                db,
+                contact,
+                "https://www.youtube.com/@SinShinTV",
+                await pv.get_settings_row(db),
+            )
+            assert intent == "download_kind_menu"
+            assert "22" in reply and "1030" in reply
+            assert "ویدیوی بلند" in reply and "شورت" in reply
+            req = await pv._active_download_request(db, contact)
+            assert (req.entries or {}).get("long_count") == 22
+            assert (req.entries or {}).get("short_count") == 1030
+
+    asyncio.run(scenario())
+
+
 def test_pv_destination_picker_lists_joined_groups(tmp_path, monkeypatch, db_factory):
     from app.bot.services import private_chat as pv
     from app.bot.services import pv_downloader
