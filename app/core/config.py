@@ -225,6 +225,20 @@ class Settings(BaseSettings):
     # Optional extra yt-dlp remote components (e.g. "ejs:github") fetched when a
     # JavaScript runtime/EJS build is not installed locally.  Empty by default.
     PV_DOWNLOAD_REMOTE_COMPONENTS: str = ""
+    # --- Downloader plugins -------------------------------------------------
+    # Ordered list of downloader plugins (backends) the worker tries.  Each key
+    # must exist in ``app/bot/services/downloader_plugins.py``; unknown keys are
+    # ignored honestly.  ``pot_provider`` is the bgutil PO-token plugin path and
+    # only activates when a provider URL/script is configured.
+    PV_DOWNLOAD_PLUGINS: str = "ytdlp,pot_provider,custom"
+    # bgutil PO-token provider (the documented yt-dlp plugin that generates a
+    # "Proof of Origin" token so YouTube stops demanding a bot check).  Point
+    # one of these at a running provider: the HTTP server
+    # (``brainicism/bgutil-ytdlp-pot-provider``) base URL, or the Node script
+    # build (``server/build/generate_once.js``).  Both are optional and honest:
+    # without a running provider the plugin reports "not configured".
+    PV_DOWNLOAD_POT_PROVIDER_URL: str = ""
+    PV_DOWNLOAD_POT_PROVIDER_SCRIPT: str = ""
 
     # --- Subscription plans (group management + PV/downloader) ---------------
     # Two plan families are assignable per group (``group_configs``) and per PV

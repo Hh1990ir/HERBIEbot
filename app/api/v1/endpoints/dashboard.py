@@ -43,6 +43,7 @@ from app.bot.services import eitaa_bridge as bridge_service
 from app.bot.services import private_chat as private_chat_service
 from app.bot.services import pv_downloader
 from app.bot.services import pv_presets as pv_presets_service
+from app.bot.services import downloader_plugins as downloader_plugins_service
 from app.bot.services import rules as rules_service
 from app.bot.services import subscriptions as subscriptions_service
 from app.core.operations import reconcile_outbox_results, scrub_text
@@ -99,6 +100,7 @@ from app.schemas.chatbot import (
     PvDownloadLimitUpdate,
     PvDownloadPresetCreate,
     PvDownloadPresetUpdate,
+    PvPotProviderUpdate,
     SubscriptionAssign,
 )
 from app.schemas.dashboard import (
@@ -3265,6 +3267,8 @@ async def api_private_cookies_status(request: Request):
         "browser": status.get("cookies_browser"),
         "auto_browser": bool(status.get("cookies_auto_browser")),
         "managed_file": status.get("cookies_file"),
+        "logged_in": bool(status.get("cookies_logged_in")),
+        "auth_keys": status.get("cookies_auth_keys") or [],
         "note": "کوکی واقعی یوتیوب، خطای «تأیید ربات»/۴۰۳ را حل می‌کند.",
     }
 
@@ -3298,6 +3302,109 @@ async def api_private_cookies_upload(
         "lines": result.get("lines"),
         "sha": result.get("sha"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Downloader plugins (backends + YouTube auth)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/api/private/plugins",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_plugins(request: Request):
+    """Status of every downloader plugin + the interactive cookie harvester."""
+
+    _require_global_pv(request)
+    return {
+        "ok": True,
+        "plugins": downloader_plugins_service.plugin_status(),
+        "priority": downloader_plugins_service.plugin_keys(),
+        "harvest": downloader_plugins_service.harvest_status(),
+        "cookies": downloader_plugins_service.managed_cookies_verified(),
+        "note": "افزونه‌ها به ترتیب اولویت اجرا می‌شوند؛ خطای «ربات» با کوکیِ ورود یا provider توکن PO رفع می‌شود.",
+    }
+
+
+@router.post(
+    "/api/private/plugins/install-pot",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_install_pot(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Install the bgutil PO-token yt-dlp plugin (real pip install)."""
+
+    principal = _require_global_pv(request)
+    result = await downloader_plugins_service.install_pot_plugin()
+    if result.get("ok"):
+        await audit_event(
+            db,
+            "private.pot_plugin_installed",
+            actor=principal,
+            detail={"already": bool(result.get("already"))},
+            source="dashboard_private",
+        )
+        await db.commit()
+    return result
+
+
+@router.post(
+    "/api/private/plugins/pot-provider",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_set_pot_provider(
+    request: Request,
+    payload: PvPotProviderUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Set (or clear) the bgutil provider URL/script used by the POT plugin."""
+
+    principal = _require_global_pv(request)
+    result = downloader_plugins_service.set_pot_provider(url=payload.url, script=payload.script)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("message") or "ذخیرهٔ provider ناموفق بود.")
+    await audit_event(
+        db,
+        "private.pot_provider_updated",
+        actor=principal,
+        detail={
+            "url": downloader_plugins_service.pot_provider_url() or None,
+            "script": downloader_plugins_service.pot_provider_script() or None,
+        },
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "provider_url": downloader_plugins_service.pot_provider_url() or None,
+        "provider_script": downloader_plugins_service.pot_provider_script() or None,
+    }
+
+
+@router.post(
+    "/api/private/cookies/harvest",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_harvest_cookies(request: Request):
+    """Open a browser so the operator can sign in to YouTube and save cookies."""
+
+    _require_global_pv(request)
+    result = downloader_plugins_service.start_harvest()
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("message") or "برداشت کوکی ناموفق بود.")
+    return result
+
+
+@router.get(
+    "/api/private/cookies/harvest",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_harvest_status(request: Request):
+    _require_global_pv(request)
+    return {"ok": True, "harvest": downloader_plugins_service.harvest_status()}
 
 
 # ---------------------------------------------------------------------------

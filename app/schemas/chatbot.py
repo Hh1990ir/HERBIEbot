@@ -198,6 +198,17 @@ class PvCookiesUpload(BaseModel):
     content: str = Field(..., min_length=1, max_length=2_000_000)
 
 
+class PvPotProviderUpdate(BaseModel):
+    """Set the bgutil PO-token provider URL and/or script path (plugin config).
+
+    Empty strings clear the corresponding override so the env value (if any)
+    applies again.
+    """
+
+    url: Optional[str] = Field(default=None, max_length=500)
+    script: Optional[str] = Field(default=None, max_length=1000)
+
+
 class SubscriptionAssign(BaseModel):
     """Assign a subscription plan to groups (per group) or PV users (per user).
 

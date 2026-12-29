@@ -34,6 +34,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.bot.services import eitaa_bridge as bridge_service
 from app.bot.services import subscriptions
 from app.bot.services import pv_custom
+from app.bot.services import downloader_plugins as plugins
 from app.core.config import settings
 from app.models.private_chat import PvDownloadItem, PvDownloadRequest
 
@@ -321,7 +322,14 @@ def tool_status() -> Dict[str, Any]:
         ),
         "cookies_source": cookies_source(),
         "cookies_file": str(managed_cookies_path()),
-        "custom_extractor": True,
+        "custom_extractor": bool(getattr(settings, "PV_DOWNLOAD_CUSTOM_EXTRACTOR", True)),
+        "cookies_logged_in": bool(plugins.managed_cookies_verified().get("logged_in")),
+        "cookies_auth_keys": plugins.managed_cookies_verified().get("auth_keys") or [],
+        "pot_plugin_installed": plugins.pot_plugin_installed(),
+        "pot_provider_configured": plugins.pot_provider_configured(),
+        "pot_provider_url": plugins.pot_provider_url() or None,
+        "pot_provider_script": plugins.pot_provider_script() or None,
+        "plugins": plugins.plugin_status(),
     }
 
 
@@ -942,6 +950,12 @@ def download_command(
         extractor_arg = _youtube_extractor_arg(player_client)
         if extractor_arg:
             args += ["--extractor-args", extractor_arg]
+        # bgutil PO-token provider plugin — the documented fix for YouTube's
+        # "confirm you're not a bot" wall.  Only added when a provider (HTTP
+        # server URL or script path) is actually configured; otherwise the
+        # plugin reports "not configured" and nothing is passed.
+        for pot_arg in plugins.pot_extractor_args():
+            args += ["--extractor-args", pot_arg]
     args.append(url)
     return args
 
@@ -1146,23 +1160,25 @@ def explain_download_error(text: Any) -> str:
     category = classify_ytdlp_error(raw)
     if category == "bot_check":
         auto = detect_cookie_browser()
-        extra = (
-            f"یک مرورگر ({auto}) برای خواندن کوکی‌ها به‌صورت خودکار پیدا شد؛ "
-            "اگر آن مرورگر به یوتیوب وارد نشده باشد، یک فایل cookies.txt یا نام "
-            "مرورگرِ وارد‌شده را در PV_DOWNLOAD_COOKIES_FILE / "
-            "PV_DOWNLOAD_COOKIES_FROM_BROWSER قرار بده."
-            if auto
-            else (
-                "هیچ فایل کوکی یا مرورگرِ وارد‌شده‌ای پیدا نشد؛ یک فایل کوکی "
-                "(cookies.txt) از یک اکانت یوتیوب یا نام مرورگرِ واردشده را در "
-                "تنظیمات PV_DOWNLOAD_COOKIES_FILE / PV_DOWNLOAD_COOKIES_FROM_BROWSER "
-                "قرار بده."
-            )
+        verified = plugins.managed_cookies_verified()
+        pot_ok = plugins.pot_plugin_installed()
+        pot_cfg = plugins.pot_provider_configured()
+        steps: List[str] = []
+        if verified.get("logged_in"):
+            steps.append("کوکی ذخیره‌شده مربوط به یک اکانت واردشده است ولی یوتیوب باز هم رد کرد؛ چند دقیقه بعد دوباره امتحان کن.")
+        else:
+            steps.append("۱) از داشبورد کارت «افزونه‌های دانلودر» دکمهٔ «ورود به یوتیوب» را بزن و یک‌بار در پنجرهٔ بازشده وارد اکانت یوتیوب شو تا کوکی‌های ورود ذخیره شوند (قطعی‌ترین راه).")
+        if pot_ok and not pot_cfg:
+            steps.append("۲) افزونهٔ POT نصب است ولی provider تنظیم نشده؛ آدرس سرور bgutil را در همان کارت وارد کن.")
+        elif not pot_ok:
+            steps.append("۲) افزونهٔ POT را از همان کارت نصب کن و آدرس provider (bgutil) را وارد کن تا توکن PO ساخته شود.")
+        else:
+            steps.append("۲) provider توکن PO تنظیم است؛ مطمئن شو سرورش در حال اجراست.")
+        steps.append(
+            "۳) یا یک فایل cookies.txt از مرورگرِ واردشده بساز و در کارت «کوکی یوتیوب» بچسبان"
+            + (f" (مرورگر پیدا شد: {auto})." if auto else ".")
         )
-        return (
-            "⚠️ یوتیوب برای این درخواست «ورود/تأیید ربات» را الزامی کرده است. "
-            "کلاینت‌های جایگزین امتحان شد؛ برای حل کامل، " + extra
-        )
+        return "⚠️ یوتیوب برای این درخواست «ورود/تأیید ربات» را الزامی کرده است. کلاینت‌های جایگزین امتحان شد؛ برای حل کامل: " + " ".join(steps)
     if category == "forbidden":
         return (
             "⚠️ یوتیوب دسترسی را رد کرد (خطای ۴۰۳/توکن PO). با کلاینت‌ها و فرمت‌های "

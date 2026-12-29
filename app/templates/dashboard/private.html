@@ -292,6 +292,33 @@
   </form>
 </div>
 
+<!-- Downloader plugins (backends + YouTube auth) -->
+<div class="card" data-jump="🧩 افزونه‌های دانلودر">
+  <h2>🧩 افزونه‌های دانلودر (رفع قطعی خطای «تأیید ربات» یوتیوب)</h2>
+  <p class="muted">
+    افزونه‌ها به ترتیب اولویت اجرا می‌شوند. برای عبور از دیوار ربات یوتیوب یا
+    <b>یک‌بار در پنجرهٔ «ورود به یوتیوب» وارد اکانت شو</b> (کوکی ذخیره می‌شود)، یا افزونهٔ
+    <code>POT Provider</code> (bgutil) را نصب و آدرس سرورِ provider را وارد کن.
+    هیچ‌کدام اجباری نیست و وضعیت هر افزونه واقعی گزارش می‌شود.
+  </p>
+  <div id="pvPluginsWrap" class="muted" style="margin-bottom:10px;">در حال بررسی…</div>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-bottom:10px;">
+    <button type="button" id="pvHarvestBtn" class="btn">🔓 ورود به یوتیوب و برداشت کوکی</button>
+    <button type="button" id="pvInstallPotBtn" class="btn btn-outline">⬇️ نصب افزونهٔ POT</button>
+    <button type="button" id="pvHarvestRefresh" class="btn btn-sm btn-outline">↻ وضعیت برداشت</button>
+  </div>
+  <div id="pvHarvestStatus" class="muted" style="margin-bottom:10px;"></div>
+  <div class="field">
+    <label for="pvPotUrl">آدرس سرور provider توکن PO (bgutil HTTP)</label>
+    <input type="text" id="pvPotUrl" dir="ltr" placeholder="http://127.0.0.1:4416">
+  </div>
+  <div class="field">
+    <label for="pvPotScript">یا مسیر اسکریپت provider (bgutil script)</label>
+    <input type="text" id="pvPotScript" dir="ltr" placeholder="...\server\build\generate_once.js">
+  </div>
+  <button type="button" id="pvSavePotBtn" class="btn">💾 ذخیرهٔ provider</button>
+</div>
+
 <!-- Messages -->
 <div class="card">
   <h2>📨 آخرین پیام‌های پیوی</h2>
@@ -685,6 +712,63 @@
       var data = await readJson(await apiFetch("/api/private/cookies"));
       pvRenderCookiesStatus(data);
     } catch (err) { /* ignore */ }
+  }
+
+  function pvPluginBadge(p) {
+    if (p.key === "pot_provider") {
+      if (p.available && p.configured) return "<span class='badge on'>✅ نصب و تنظیم</span>";
+      if (p.available) return "<span class='badge warn'>⚠️ نصب؛ provider ندارد</span>";
+      return "<span class='badge off'>❌ نصب نیست</span>";
+    }
+    return p.available
+      ? "<span class='badge on'>✅ فعال</span>"
+      : "<span class='badge off'>❌ غیرفعال</span>";
+  }
+
+  function pvRenderPlugins(data) {
+    data = data || {};
+    var wrap = $("pvPluginsWrap");
+    if (wrap) {
+      var plugins = data.plugins || [];
+      if (!plugins.length) {
+        wrap.innerHTML = "<p class='muted'>افزونه‌ای گزارش نشد.</p>";
+      } else {
+        var html = "<table><thead><tr><th>افزونه</th><th>وضعیت</th><th>توضیح</th></tr></thead><tbody>";
+        plugins.forEach(function (p) {
+          html += "<tr><td>" + escapeHtml(p.label || p.key) + "</td>" +
+            "<td>" + pvPluginBadge(p) + "</td>" +
+            "<td>" + escapeHtml(p.detail || p.description || "—") + "</td></tr>";
+        });
+        wrap.innerHTML = html + "</tbody></table>";
+      }
+    }
+    var potUrl = $("pvPotUrl");
+    if (potUrl && data.plugins) {
+      var pot = data.plugins.filter(function (p) { return p.key === "pot_provider"; })[0];
+      if (pot && pot.provider_url && !potUrl.value) potUrl.value = pot.provider_url;
+    }
+    var potScript = $("pvPotScript");
+    if (potScript && data.plugins) {
+      var pot2 = data.plugins.filter(function (p) { return p.key === "pot_provider"; })[0];
+      if (pot2 && pot2.provider_script && !potScript.value) potScript.value = pot2.provider_script;
+    }
+    var st = $("pvHarvestStatus");
+    if (st) {
+      var h = data.harvest || {};
+      var c = data.cookies || {};
+      if (h.running) st.textContent = "⏳ " + (h.message || "در حال برداشت کوکی…");
+      else if (h.ok === true) st.textContent = "✅ " + (h.message || "کوکی ورود ذخیره شد.");
+      else if (h.ok === false) st.textContent = "⚠️ " + (h.message || "برداشت کوکی ناموفق بود.");
+      else if (c.logged_in) st.textContent = "✅ کوکی ذخیره‌شده مربوط به یک اکانت واردشده است (" + (c.auth_keys || []).join(", ") + ").";
+      else st.textContent = "ℹ️ کوکی ورود ذخیره نشده؛ دکمهٔ «ورود به یوتیوب» را بزن.";
+    }
+  }
+
+  async function pvLoadPlugins() {
+    try {
+      var data = await readJson(await apiFetch("/api/private/plugins"));
+      pvRenderPlugins(data);
+    } catch (err) { /* keep old */ }
   }
 
   async function pvSetLimit(contactId, action, btn) {
@@ -1146,9 +1230,59 @@
     });
   }
 
+  /* Downloader plugins */
+  var harvestBtn = $("pvHarvestBtn");
+  if (harvestBtn) {
+    harvestBtn.addEventListener("click", async function () {
+      harvestBtn.disabled = true;
+      try {
+        await readJson(await apiFetch("/api/private/cookies/harvest", { method: "POST" }));
+        pvShow("🔓 پنجرهٔ مرورگر باز شد؛ وارد اکانت یوتیوب شو.", "ok");
+        await pvLoadPlugins();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { harvestBtn.disabled = false; }
+    });
+  }
+  var harvestRefresh = $("pvHarvestRefresh");
+  if (harvestRefresh) {
+    harvestRefresh.addEventListener("click", function () { pvLoadPlugins(); });
+  }
+  var installPotBtn = $("pvInstallPotBtn");
+  if (installPotBtn) {
+    installPotBtn.addEventListener("click", async function () {
+      installPotBtn.disabled = true;
+      try {
+        var data = await readJson(await apiFetch("/api/private/plugins/install-pot", { method: "POST" }));
+        pvShow("✅ " + (data.message || "افزونهٔ POT نصب شد."), "ok");
+        await pvLoadPlugins();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { installPotBtn.disabled = false; }
+    });
+  }
+  var savePotBtn = $("pvSavePotBtn");
+  if (savePotBtn) {
+    savePotBtn.addEventListener("click", async function () {
+      savePotBtn.disabled = true;
+      try {
+        await readJson(await apiFetch("/api/private/plugins/pot-provider", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: $("pvPotUrl").value, script: $("pvPotScript").value }),
+        }));
+        pvShow("✅ تنظیمات provider ذخیره شد.", "ok");
+        await pvLoadPlugins();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { savePotBtn.disabled = false; }
+    });
+  }
+
   /* Initial render from the server-rendered snapshot. */
   pvRenderAll(INITIAL);
   pvLoadPresets();
   pvLoadCookies();
+  pvLoadPlugins();
 </script>
 {% endblock %}
