@@ -22,7 +22,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import delete, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.bot.handlers.natural import HELP_TEXT, parse_natural
+from app.bot.handlers.natural import HELP_TEXT, parse_natural, plan_help_text
 from app.bot.services import fun as fun_service
 from app.bot.services import games as games_service
 from app.bot.services import image_gen as image_service
@@ -272,6 +272,83 @@ def _resolve_target(
     return None
 
 
+# ---------------------------------------------------------------------------
+# Herby self-protection
+# ---------------------------------------------------------------------------
+#
+# With ``self_protect`` on (the default), Herby refuses any command that would
+# harm its own account in the group: kick / ban / mute / demote.  This stops the
+# bot being tricked into harming itself through chat.  It does not (and cannot)
+# stop a real Eitaa admin from removing the account at the platform level.
+
+_SELF_HARM_INTENTS = {"kick_user", "ban_user", "mute_user", "remove_admin"}
+
+_SELF_PROTECT_REPLY = (
+    "🛡 **محافظت از هربی روشن است.**\n"
+    "من هربی‌ام و اجازه نمی‌دهم کسی بلایی سرم بیاورد — نه اخراج، نه بن، نه سکوت و نه "
+    "سلب مدیریت. 🙅‍♀️\n"
+    "این محافظت از داشبورد هربی › «تنظیمات هوش مصنوعی گروه» قابل تغییر است."
+)
+
+
+def _herby_identifiers() -> set:
+    """Names/usernames/ids that identify Herby's own signed-in account."""
+
+    values = {
+        "هربی",
+        "هربى",
+        "هرب",
+        "herby",
+        "herbi",
+        "herbee",
+        "herbie",
+    }
+    try:
+        for candidate in (
+            getattr(settings, "BOT_USERNAME", None),
+            getattr(settings, "BOT_NAME", None),
+        ):
+            text = str(candidate or "").strip().lstrip("@").casefold()
+            if text:
+                values.add(text)
+    except Exception:
+        pass
+    try:
+        from app.bot.services import eitaa_bridge as bridge_service
+
+        state = bridge_service.read_bridge_state()
+        self_info = state.get("self") if isinstance(state, dict) else None
+        if isinstance(self_info, dict):
+            for key in ("id", "username", "name"):
+                text = str(self_info.get(key) or "").strip().lstrip("@").casefold()
+                if text:
+                    values.add(text)
+            for part in " ".join(str(self_info.get("name") or "").split()).split():
+                if len(part) >= 3:
+                    values.add(part.casefold())
+    except Exception:
+        pass
+    return {value for value in values if value}
+
+
+def _looks_like_herby(value: Optional[str]) -> bool:
+    """True when ``value`` names Herby's own account (name/username/id)."""
+
+    text = str(value or "").strip().lstrip("@")
+    if not text:
+        return False
+    try:
+        from app.bot.services.filter_engine import normalize_persian
+
+        folded = normalize_persian(text).casefold()
+    except Exception:
+        folded = text.casefold()
+    for identifier in _herby_identifiers():
+        if identifier and identifier in folded:
+            return True
+    return False
+
+
 def _context_mid(context: Optional[Dict[str, Any]], key: str) -> Optional[int]:
     """Read a non-negative message id (global mid) from the event context."""
 
@@ -286,13 +363,31 @@ def _context_mid(context: Optional[Dict[str, Any]], key: str) -> Optional[int]:
         return None
 
 
-def _warn_limit(config: GroupConfig) -> int:
-    anti_spam = config.anti_spam or {}
+def _warn_settings(config: GroupConfig) -> Tuple[int, str]:
+    """Warning ceiling and the action taken when it is reached.
+
+    The dashboard writes ``warn_limit``/``warn_action`` under the group's
+    ``security`` feature section; the legacy ``anti_spam`` JSON is still honored
+    as a fallback so old groups keep working.
+    """
+
+    from app.bot.services.feature_settings import get_feature_settings
+
+    sec = get_feature_settings(config, "security") or {}
+    legacy = config.anti_spam or {}
+    limit = sec.get("warn_limit", legacy.get("warn_limit", settings.DEFAULT_WARN_THRESHOLD))
     try:
-        value = int(anti_spam.get("warn_limit", settings.DEFAULT_WARN_THRESHOLD))
+        limit = int(limit)
     except (TypeError, ValueError):
-        value = settings.DEFAULT_WARN_THRESHOLD
-    return max(1, value)
+        limit = settings.DEFAULT_WARN_THRESHOLD
+    action = str(sec.get("warn_action") or "ban").strip().casefold()
+    if action not in {"ban", "kick", "mute", "none"}:
+        action = "ban"
+    return max(1, limit), action
+
+
+def _warn_limit(config: GroupConfig) -> int:
+    return _warn_settings(config)[0]
 
 
 # ---------------------------------------------------------------------------
@@ -1019,7 +1114,8 @@ async def _dispatch_extended_command(
                 )
             lines.append(
                 f"⚙️ اقدام پیش‌فرض: {sec.get('action')} | سکوت: {fa_digits(sec.get('mute_minutes', 60))} دقیقه | "
-                f"حد اخطار: {fa_digits(sec.get('warn_limit', 3))}"
+                f"حد اخطار: {fa_digits(sec.get('warn_limit', 3))} | "
+                f"اقدام در سقف اخطار: {sec.get('warn_action', 'ban')}"
             )
             return CommandResult(reply="\n".join(lines), intent=intent, detail=sec)
         rows = await security_service.violation_history(db, group.id, limit=15)
@@ -1212,11 +1308,48 @@ async def handle_text_command(
         )
 
     if intent == "help":
+        # Show only the commands the group's subscription actually includes, so
+        # a bronze group never sees silver/gold-only features in its command
+        # list («لیست دستورات هر گپ بسته به اشتراک»).
+        if group is not None and db is not None:
+            try:
+                from app.bot.services import subscriptions as subscriptions_service
+
+                cfg = await _get_or_create_config(db, group)
+                features = subscriptions_service.group_features(
+                    subscriptions_service.group_plan_code(cfg)
+                )
+                return CommandResult(
+                    reply=plan_help_text(features), intent=intent, applied=False
+                )
+            except Exception:  # pragma: no cover - help must never crash chat
+                pass
         return CommandResult(reply=HELP_TEXT, intent=intent, applied=False)
 
     # --- Fun & status commands work even without a selected group ---------
     actor_id = _actor_user_id(actor)
     has_group_db = group is not None and db is not None
+
+    # Herby self-protection: when on (default), refuse any command that would
+    # harm Herby's own account (kick / ban / mute / demote), whether the target
+    # is named in the text or is the message being replied to.
+    if has_group_db and intent in _SELF_HARM_INTENTS:
+        config = await _get_or_create_config(db, group)
+        ai_conf = config.ai_config if isinstance(config.ai_config, dict) else {}
+        if bool(ai_conf.get("self_protect", True)):
+            target = _resolve_target(parsed, context)
+            replies_to_bot = bool(
+                isinstance(context, dict) and context.get("reply_to_is_bot")
+            )
+            if (target and _looks_like_herby(target)) or (
+                not target and replies_to_bot
+            ):
+                return CommandResult(
+                    reply=_SELF_PROTECT_REPLY,
+                    intent=intent,
+                    applied=False,
+                    detail={"self_protect": True, "target": target},
+                )
 
     if intent == "fun_joke":
         if has_group_db:
@@ -2427,18 +2560,23 @@ async def handle_text_command(
     # --- Warnings --------------------------------------------------------
     if intent == "set_warn_limit":
         limit = max(1, int(parsed.amount or settings.DEFAULT_WARN_THRESHOLD))
+        from app.bot.services.feature_settings import update_feature_settings
+
+        update_feature_settings(config, "security", {"warn_limit": limit})
         anti_spam = dict(config.anti_spam or {})
         anti_spam["warn_limit"] = limit
         config.anti_spam = anti_spam
         await db.commit()
+        _, warn_action = _warn_settings(config)
         return CommandResult(
             reply=(
                 f"⚙️ **سقف اخطار روی {fa_digits(limit)} تنظیم شد.** ✅\n"
-                "وقتی تعداد اخطار کاربر به این عدد برسد، هربی هشدار می‌دهد. ⚠️"
+                "وقتی تعداد اخطار کاربر به این عدد برسد، کاربر طبق سیاست گروه "
+                f"(«{warn_action}») از گروه حذف/محدود می‌شود. ⚠️"
             ),
             intent=intent,
             applied=True,
-            detail={"warn_limit": limit},
+            detail={"warn_limit": limit, "warn_action": warn_action},
         )
 
     if intent == "warn_user":
@@ -2447,7 +2585,7 @@ async def handle_text_command(
             return _target_missing("اخطار")
         member = await _get_or_create_member(db, group.id, target)
         member.warning_count = int(member.warning_count or 0) + 1
-        limit = _warn_limit(config)
+        limit, warn_action = _warn_settings(config)
         _log_moderation(
             db,
             group,
@@ -2456,16 +2594,76 @@ async def handle_text_command(
             reason=text,
             metadata={"warning_count": member.warning_count, "warn_limit": limit},
         )
-        await db.commit()
         reached = member.warning_count >= limit
+        actions: List[Dict[str, Any]] = []
+        remove_note = ""
+        if reached and warn_action != "none":
+            if warn_action == "kick":
+                actions.append({"action": "kick_user", "user_id": member.user_id})
+                _log_moderation(
+                    db, group, "kick", target_user=member.user_id,
+                    reason="رسیدن به سقف اخطار",
+                    metadata={"warn_limit": limit, "auto": True},
+                )
+                remove_note = "\n🚪 **کاربر به‌خاطر رسیدن به سقف اخطار اخراج شد.**"
+            elif warn_action == "mute":
+                minutes = int((config.anti_spam or {}).get("mute_minutes") or 60)
+                until = _now() + timedelta(minutes=minutes)
+                member.is_restricted = True
+                member.restriction_until = until
+                actions.append(
+                    {
+                        "action": "mute_user",
+                        "user_id": member.user_id,
+                        "minutes": minutes,
+                        "until_date": int(until.timestamp()),
+                    }
+                )
+                _log_moderation(
+                    db, group, "mute", target_user=member.user_id,
+                    reason="رسیدن به سقف اخطار", duration_minutes=minutes,
+                    metadata={"warn_limit": limit, "auto": True},
+                )
+                remove_note = f"\n🔇 **کاربر به‌خاطر رسیدن به سقف اخطار برای {fa_digits(minutes)} دقیقه سکوت شد.**"
+            else:  # ban
+                existing = (
+                    await db.execute(
+                        select(Ban).where(
+                            Ban.group_id == group.id,
+                            Ban.user_id == member.user_id,
+                            Ban.unbanned_at.is_(None),
+                        )
+                    )
+                ).scalars().first()
+                if existing is None:
+                    db.add(
+                        Ban(
+                            group_id=group.id,
+                            user_id=member.user_id,
+                            banned_by="dashboard",
+                            reason="رسیدن به سقف اخطار",
+                            banned_at=_now(),
+                        )
+                    )
+                member.status = "banned"
+                actions.append({"action": "ban_user", "user_id": member.user_id})
+                _log_moderation(
+                    db, group, "ban", target_user=member.user_id,
+                    reason="رسیدن به سقف اخطار",
+                    metadata={"warn_limit": limit, "auto": True, "list": "bans"},
+                )
+                remove_note = "\n⛔️ **کاربر به‌خاطر رسیدن به سقف اخطار بن شد.**"
+            member.warning_count = 0
+        await db.commit()
         reply = (
             f"⚠️ **اخطار ثبت شد برای {_display_member(member)}.**\n"
             f"🔢 تعداد اخطار: {fa_digits(member.warning_count)} از {fa_digits(limit)}"
         )
         if reached:
-            reply += (
-                "\n🚨 **به سقف اخطار رسید!** پیشنهاد می‌شود کاربر را سکوت یا بن کنی."
-            )
+            if remove_note:
+                reply += remove_note
+            else:
+                reply += "\n🚨 **به سقف اخطار رسید!**"
         reply += "\n💡 «کسر اخطار @user» برای کاهش تعداد اخطار."
         return CommandResult(
             reply=reply,
@@ -2475,7 +2673,9 @@ async def handle_text_command(
                 "target_user": member.user_id,
                 "warning_count": member.warning_count,
                 "warn_limit": limit,
+                "warn_action": warn_action if reached else None,
             },
+            actions=actions,
         )
 
     if intent == "unwarn_user":

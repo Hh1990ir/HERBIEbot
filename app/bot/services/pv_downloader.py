@@ -707,14 +707,29 @@ def _compact_entry(entry: Dict[str, Any], index: int) -> Optional[Dict[str, Any]
     }
 
 
-async def probe(url: str) -> Dict[str, Any]:
-    """Resolve a URL into either one video or a list of entries."""
+async def probe(url: str, *, limit: Optional[int] = None) -> Dict[str, Any]:
+    """Resolve a URL into either one video or a list of entries.
+
+    ``limit`` overrides ``PV_DOWNLOAD_MAX_ITEMS`` for how many playlist entries
+    yt-dlp enumerates; the range-first download flow passes the end of the
+    requested window so a range like «500 تا 600» can actually be listed.  Pass
+    ``limit=0`` to enumerate **every** entry of the channel (used to tell the
+    user the real total before they pick a range).
+    """
 
     if not ytdlp_available():
         return {"ok": False, "error": "yt_dlp_unavailable", "message": "ابزار yt-dlp نصب نیست."}
+    if limit is None:
+        end = int(settings.PV_DOWNLOAD_MAX_ITEMS or 10)
+    else:
+        end = int(limit)
+    args = ["-J", "--flat-playlist"]
+    if end > 0:
+        args += ["--playlist-end", str(end)]
+    args.append(url)
     code, out, err = await _run_with_cookie_fallback(
-        ["-J", "--flat-playlist", "--playlist-end", str(int(settings.PV_DOWNLOAD_MAX_ITEMS or 10)), url],
-        timeout=90,
+        args,
+        timeout=180 if end == 0 else 90,
     )
     if code != 0 or not out.strip():
         raw = (err or "").strip()
@@ -812,14 +827,18 @@ async def probe_kind(
     For YouTube channels the matching tab is used (``/shorts`` or ``/videos``)
     so shorts and long videos are listed correctly; entries are then filtered
     by kind (a safety net for other platforms) and capped at ``limit``.
+    ``limit=0`` means "no cap" — enumerate and return every matching entry.
     """
 
-    cap = int(limit or settings.PV_DOWNLOAD_MAX_ITEMS or 10)
+    if limit is None:
+        cap = int(settings.PV_DOWNLOAD_MAX_ITEMS or 10)
+    else:
+        cap = int(limit)
     key = str(kind or "any").strip().casefold()
     if key not in KIND_KEYS:
         key = "any"
     target = channel_tab_url(url, key)
-    res = await probe(target)
+    res = await probe(target, limit=cap)
     if not res.get("ok"):
         return res
     entries = [e for e in (res.get("entries") or []) if isinstance(e, dict)]
@@ -827,15 +846,16 @@ async def probe_kind(
     # If the shorts tab returned nothing usable, fall back to filtering the
     # base URL so honest "nothing found" wins over a silent empty result.
     if not filtered and key != "any" and target != str(url or "").strip():
-        base_res = await probe(url)
+        base_res = await probe(url, limit=cap)
         if base_res.get("ok"):
             filtered = filter_entries_by_kind(
                 [e for e in (base_res.get("entries") or []) if isinstance(e, dict)], key
             )
             res = {**res, "title": res.get("title") or base_res.get("title")}
     out = dict(res)
-    out["entries"] = filtered[:cap]
+    out["entries"] = filtered if cap <= 0 else filtered[:cap]
     out["kind_filter"] = key
+    out["capped"] = cap > 0
     return out
 
 
@@ -1664,18 +1684,32 @@ async def generate_caption(
     return value[:limit].strip()
 
 
-def compose_caption(caption: str, tag: str) -> str:
+def compose_caption(caption: str, tag: str, gap: int = 2) -> str:
     """Return the final caption with the user's tag placed under it.
 
     The tag is a free-text panel (hashtags/mentions/signature) the user asked
     to add below the caption; an empty tag leaves the caption unchanged.
+    ``gap`` is the number of line breaks the user chose between the caption and
+    the tag (2 = one blank line, the default).
     """
 
-    base = str(caption or "").strip()
-    extra = str(tag or "").strip()
+    return _join_with_gap(caption, tag, gap)
+
+
+def _join_with_gap(base: str, extra: str, gap: int = 2) -> str:
+    """Join two blocks with the user-chosen number of line breaks before the tag."""
+
+    base = str(base or "").strip()
+    extra = str(extra or "").strip()
     if not extra:
         return base
-    return f"{base}\n\n{extra}".strip() if base else extra
+    if not base:
+        return extra
+    try:
+        breaks = max(1, min(8, int(gap)))
+    except (TypeError, ValueError):
+        breaks = 2
+    return f"{base}{chr(10) * breaks}{extra}"
 
 
 # ---------------------------------------------------------------------------
@@ -2026,23 +2060,19 @@ def _queue_file(
     )
 
 
-def _part_caption(base_caption: str, index: int, total: int, tag: str = "") -> str:
+def _part_caption(base_caption: str, index: int, total: int, tag: str = "", gap: int = 2) -> str:
     """Build a file caption in order: base caption, then «پارت i از N», then tag.
 
     The user's tag always stays last; the «پارت» note sits between the caption
-    and the tag so a split post reads caption → part → tag.
+    and the tag so a split post reads caption → part → tag.  ``gap`` sets the
+    number of line breaks before the tag (the user's chosen spacing).
     """
 
-    blocks: List[str] = []
-    base = str(base_caption or "").strip()
-    if base:
-        blocks.append(base)
+    head = str(base_caption or "").strip()
     if total > 1:
-        blocks.append(f"📦 پارت {index} از {total}")
-    extra = str(tag or "").strip()
-    if extra:
-        blocks.append(extra)
-    return "\n\n".join(blocks)
+        note = f"📦 پارت {index} از {total}"
+        head = f"{head}\n\n{note}" if head else note
+    return _join_with_gap(head, tag, gap)
 
 
 def _queue_parts(
@@ -2051,6 +2081,7 @@ def _queue_parts(
     parts: List[Dict[str, Any]],
     base_caption: str,
     tag: str = "",
+    gap: int = 2,
 ) -> List[Dict[str, Any]]:
     """Queue one bridge file per part and return per-part queue records.
 
@@ -2067,7 +2098,7 @@ def _queue_parts(
         index = int(part.get("index") or position)
         part_total = int(part.get("total") or total or len(parts))
         stored_caption = str(part.get("caption") or "").strip()
-        caption = stored_caption or _part_caption(base_caption, index, part_total, tag)
+        caption = stored_caption or _part_caption(base_caption, index, part_total, tag, gap)
         queued = _queue_file(
             item,
             caption,
@@ -2179,6 +2210,10 @@ async def process_download_queue(
             max_height = None
         destination = _request_destination(request)
         tag = str((request.entries or {}).get("tag") or "").strip()
+        try:
+            tag_gap = int((request.entries or {}).get("tag_gap") or 2)
+        except (TypeError, ValueError):
+            tag_gap = 2
         part_mode = str((request.entries or {}).get("part_mode") or "auto")
         part_minutes = (request.entries or {}).get("part_minutes")
         part_mb = (request.entries or {}).get("part_mb")
@@ -2228,7 +2263,7 @@ async def process_download_queue(
                     if tag and resend_base.endswith(tag):
                         resend_base = resend_base[: -len(tag)].rstrip()
                 queued_parts = _queue_parts(
-                    item, destination, payload, resend_base, tag=tag
+                    item, destination, payload, resend_base, tag=tag, gap=tag_gap
                 )
             else:
                 item.status = "downloading"
@@ -2300,7 +2335,7 @@ async def process_download_queue(
                 tag_text = tag if caption_style != "none" else ""
                 # The stored caption keeps the tag, but each file's caption is
                 # rebuilt in order: caption, then «پارت i از N», then the tag.
-                item.caption = compose_caption(base_caption, tag_text) or None
+                item.caption = compose_caption(base_caption, tag_text, gap=tag_gap) or None
                 # A file above the Eitaa single-file upload cap is split into
                 # parts (forced); the user picked the part size in the form.
                 parts_payload: List[Dict[str, Any]] = [
@@ -2340,7 +2375,7 @@ async def process_download_queue(
                 if header_enabled:
                     _queue_header(item, destination)
                 queued_parts = _queue_parts(
-                    item, destination, parts_payload, base_caption, tag=tag_text
+                    item, destination, parts_payload, base_caption, tag=tag_text, gap=tag_gap
                 )
             # A cancel may have arrived while we were splitting/queueing; never
             # mark a cancelled item as queued.

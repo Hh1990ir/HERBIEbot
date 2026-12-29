@@ -23,7 +23,7 @@ from app.core.config import settings
 from app.models.group import Group, GroupConfig
 from app.models.member import Member
 from app.models.message import MessageStat
-from app.models.moderation import ModerationLog, Restriction
+from app.models.moderation import Ban, ModerationLog, Restriction
 from app.models.part10 import CleanupReport, ProcessedEvent, SecurityViolation, ServiceCache
 from app.models.wordfilter import WordFilter
 
@@ -477,6 +477,43 @@ async def enforce_violation(
     if action == "warn":
         member.warning_count = int(member.warning_count or 0) + 1
         detail["warning_count"] = member.warning_count
+        limit = int(sec.get("warn_limit") or settings.DEFAULT_WARN_THRESHOLD)
+        warn_action = str(sec.get("warn_action") or "ban").casefold()
+        if warn_action not in {"ban", "kick", "mute", "none"}:
+            warn_action = "ban"
+        if member.warning_count >= limit and warn_action != "none":
+            # Reaching the warning ceiling removes (or restricts) the user per
+            # the group policy instead of only suggesting it.
+            if warn_action == "kick":
+                auto_action = {"action": "kick_user", "user_id": user_id}
+            elif warn_action == "mute":
+                minutes = int(sec.get("mute_minutes") or settings.DEFAULT_MUTE_DURATION_MINUTES)
+                until = moment + timedelta(minutes=minutes)
+                member.is_restricted = True
+                member.restriction_until = until
+                auto_action = {
+                    "action": "mute_user",
+                    "user_id": user_id,
+                    "minutes": minutes,
+                    "until_date": int(until.timestamp()),
+                }
+            else:
+                auto_action = {"action": "ban_user", "user_id": user_id}
+                member.status = "banned"
+                db.add(
+                    Ban(
+                        group_id=group.id,
+                        user_id=user_id,
+                        banned_by=actor,
+                        reason="رسیدن به سقف اخطار",
+                        banned_at=moment,
+                    )
+                )
+            ok, outbox_id = _enqueue(group, auto_action)
+            queued_actions.append({**auto_action, "queued": ok, "outbox_id": outbox_id})
+            detail["auto_removed"] = warn_action
+            detail["auto_action"] = auto_action["action"]
+            member.warning_count = 0
     if action in {"delete", "mute"} and message_id is not None:
         delete_action = {"action": "delete_message", "message_id": int(message_id)}
         ok, outbox_id = _enqueue(group, delete_action)
@@ -987,7 +1024,7 @@ async def update_security_settings(
         "anti_spam_enabled", "flood_enabled", "flood_max_messages", "flood_interval_seconds",
         "repeat_enabled", "repeat_threshold", "repeat_window_seconds", "gif_enabled", "gif_max",
         "ads_enabled", "link_enabled", "link_max", "action", "mute_minutes", "warn_limit",
-        "delete_violation", "categories",
+        "warn_action", "delete_violation", "categories",
     }}
     result = update_feature_settings(config, "security", clean)
     if commit:

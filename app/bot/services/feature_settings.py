@@ -27,6 +27,9 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         "action": "warn",
         "mute_minutes": 60,
         "warn_limit": 3,
+        # What happens when a user reaches the warning ceiling: ban / kick /
+        # mute / none.  The default removes the user (ban) per the group policy.
+        "warn_action": "ban",
         "delete_violation": True,
         "categories": {},
     },

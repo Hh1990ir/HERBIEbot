@@ -750,7 +750,7 @@ def test_download_kind_count_and_tag_helpers():
 
 
 def _probe_stub(url):
-    async def _probe(_url):
+    async def _probe(_url, **_kwargs):
         return {
             "ok": True,
             "kind": "playlist",
@@ -813,13 +813,19 @@ def test_pv_downloader_menu_flow_and_queue(tmp_path, monkeypatch, db_factory):
             req = await pv._active_download_request(db, contact)
             assert req is not None and req.status == "awaiting_kind"
 
-            # 2) choose "any" -> count menu
+            # 2) choose "any" -> range menu (gold plan: choose the range first)
             reply, intent = await pv._handle_download_menu(db, contact, req, "3")
             await db.commit()
-            assert intent == "download_count_menu" and req.status == "awaiting_count"
+            assert intent == "download_range_menu" and req.status == "awaiting_range"
 
-            # 3) last 2 posts -> quality menu
+            # 2b) pick the newest-2 range -> the list of that range is shown
             reply, intent = await pv._handle_download_menu(db, contact, req, "2")
+            await db.commit()
+            assert intent == "download_selection_menu" and req.status == "awaiting_selection"
+            assert "پست‌های بازهٔ" in reply
+
+            # 3) select both posts of the range -> quality menu
+            reply, intent = await pv._handle_download_menu(db, contact, req, "همه")
             await db.commit()
             assert intent == "download_quality_menu" and req.status == "awaiting_quality"
             assert len((req.entries or {}).get("chosen") or []) == 2
@@ -954,6 +960,14 @@ def test_pv_single_item_selection_and_range_gating():
     # … but a plain count and a single post still work.
     assert len(pv._resolve_count("4", entries, allow_ranges=False)) == 4
     assert [e["title"] for e in pv._resolve_count("فقط 2", entries, allow_ranges=False)] == ["p2"]
+
+    # Range-first window resolution (the range is picked before the list).
+    assert pv._resolve_window("500 تا 600", 1000) == list(range(500, 601))
+    assert pv._resolve_window("3", 10) == [1, 2, 3]
+    assert pv._resolve_window("همه", 10) == list(range(1, 11))
+    assert pv._resolve_window("1 تا 3", 10) == [1, 2, 3]
+    assert pv._resolve_window("بدون عدد", 10) is None
+    assert pv._resolve_window("50 تا 60", 10) is None  # outside 1..10
 
     # The plan catalog enables ranges for silver/gold only.
     from app.bot.services import subscriptions as subs
@@ -1136,8 +1150,11 @@ def test_pv_download_destination_flow(tmp_path, monkeypatch, db_factory):
             req = await pv._active_download_request(db, contact)
             assert req is not None and req.status == "awaiting_kind"
 
-            await pv._handle_download_menu(db, contact, req, "3")  # any kind
-            await pv._handle_download_menu(db, contact, req, "1")  # last 1 post
+            _, intent = await pv._handle_download_menu(db, contact, req, "3")  # any kind
+            assert intent == "download_range_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "1")  # range: newest 1
+            assert intent == "download_selection_menu"
+            await pv._handle_download_menu(db, contact, req, "1")  # select post 1
             await pv._handle_download_menu(db, contact, req, "1")  # best quality
             _, intent = await pv._handle_download_menu(db, contact, req, "رد کردن")
             assert intent == "download_header_menu" and req.caption_lang == "off"
@@ -1379,6 +1396,7 @@ def test_pv_download_gate_flow(tmp_path, monkeypatch):
         )
         assert second.json()["intent"] in {
             "download_kind_menu",
+            "download_range_menu",
             "download_count_menu",
             "download_quality_menu",
         }
@@ -1441,6 +1459,53 @@ def test_pv_canned_messages_crud_and_send(tmp_path, monkeypatch, db_factory):
             deleted = await pv.delete_canned_message(db, message_id, commit=True)
             assert deleted["ok"] is True
             assert await pv.list_canned_messages(db) == []
+
+    asyncio.run(scenario())
+
+
+def test_canned_messages_broadcast_to_all_groups(tmp_path, monkeypatch, db_factory):
+    """Ready messages are group-wide too: queued to every active group even
+    when PV delivery is switched off."""
+
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+    from app.models.group import Group
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    gid = str(uuid.uuid4())
+
+    async def scenario():
+        async with db_factory() as db:
+            # PV disabled: groups must still get the broadcast.
+            await pv.update_settings(db, enabled=False, commit=True)
+            db.add(
+                Group(
+                    id=gid,
+                    telegram_id="-1009876543210",
+                    title="گروه همگانی",
+                    type="supergroup",
+                    is_active=True,
+                )
+            )
+            await db.flush()
+            await pv.save_canned_message(
+                db,
+                title="پیام گروهی",
+                text="سلام گروه",
+                interval_minutes=30,
+                enabled=True,
+                commit=True,
+            )
+            result = await pv.process_due_canned_messages(db)
+            await db.commit()
+            assert result["sent"] == 1
+            queued = [
+                o
+                for o in bridge_service.read_outbox_items()
+                if o.get("kind") == "send" and o.get("group_id") == gid
+            ]
+            assert queued and "سلام گروه" in queued[0]["text"]
 
     asyncio.run(scenario())
 
@@ -1541,7 +1606,12 @@ def test_download_platform_and_intro_and_instagram(tmp_path, monkeypatch, db_fac
             reply, intent = await pv._start_download_request(
                 db, contact, "پست‌های https://instagram.com/Page", settings_row
             )
-            assert intent in {"download_kind_menu", "download_count_menu", "download_quality_menu"}
+            assert intent in {
+                "download_kind_menu",
+                "download_range_menu",
+                "download_count_menu",
+                "download_quality_menu",
+            }
             assert "راهنمای دانلود" in reply
             await db.commit()
 
@@ -1676,11 +1746,14 @@ def test_pv_download_long_parts_flow_and_reconcile(tmp_path, monkeypatch, db_fac
             req = await pv._active_download_request(db, contact)
             assert req is not None and req.status == "awaiting_kind"
 
-            # Long kind -> count menu.
+            # Long kind -> range menu.
             _, intent = await pv._handle_download_menu(db, contact, req, "2")
             await db.commit()
-            assert intent == "download_count_menu"
-            _, intent = await pv._handle_download_menu(db, contact, req, "1")  # last 1
+            assert intent == "download_range_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "1")  # newest 1
+            await db.commit()
+            assert intent == "download_selection_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "1")  # pick post 1
             await db.commit()
             assert intent == "download_quality_menu"
 
@@ -2838,24 +2911,175 @@ def test_pv_download_back_navigation_and_selection_echo(tmp_path, monkeypatch, d
             req = await pv._active_download_request(db, contact)
             assert req is not None and req.status == "awaiting_kind"
 
-            # kind -> count
-            await pv._handle_download_menu(db, contact, req, "3")
-            assert req.status == "awaiting_count"
+            # kind -> range
+            _, intent = await pv._handle_download_menu(db, contact, req, "3")
+            assert intent == "download_range_menu" and req.status == "awaiting_range"
 
             # «قبلی» steps back to the kind menu.
             _, intent = await pv._handle_download_menu(db, contact, req, "قبلی")
             assert intent == "download_kind_menu" and req.status == "awaiting_kind"
 
-            # Go forward again, then pick a range: it must be listed first.
+            # Go forward again, then choose the range: the list of that range is shown.
             await pv._handle_download_menu(db, contact, req, "3")
             reply, intent = await pv._handle_download_menu(db, contact, req, "1 تا 2")
+            assert intent == "download_selection_menu" and req.status == "awaiting_selection"
+            assert "پست‌های بازهٔ" in reply
+            assert (req.entries or {}).get("window") == [1, 2]
+
+            # Pick both posts -> quality; the selection is echoed first.
+            reply, intent = await pv._handle_download_menu(db, contact, req, "همه")
             assert intent == "download_quality_menu"
             assert "پست‌های انتخابی" in reply and "2 مورد" in reply
             assert len((req.entries or {}).get("chosen") or []) == 2
 
-            # Back from quality returns to the count stage.
+            # Back from quality returns to the selection list.
             _, intent = await pv._handle_download_menu(db, contact, req, "قبلی")
-            assert intent == "download_count_menu" and req.status == "awaiting_count"
+            assert intent == "download_selection_menu" and req.status == "awaiting_selection"
+
+    asyncio.run(scenario())
+
+
+def test_pv_range_first_then_list_then_select(tmp_path, monkeypatch, db_factory):
+    """The user picks the range first, the list of that range is shown, then a
+    single/group/total selection is made from inside the range."""
+
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    async def _probe(_url, **_kwargs):
+        return {
+            "ok": True,
+            "kind": "playlist",
+            "title": "کانال بزرگ",
+            "entries": [
+                {
+                    "index": i,
+                    "id": f"v{i:04d}",
+                    "url": f"https://youtu.be/v{i:04d}",
+                    "title": f"پست {i}",
+                    "duration": 90,
+                    "is_short": False,
+                }
+                for i in range(1, 601)
+            ],
+        }
+
+    monkeypatch.setattr(pv_downloader, "probe", _probe)
+    user = f"75{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            await pv._start_download_request(
+                db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
+            )
+            await db.commit()
+            req = await pv._active_download_request(db, contact)
+
+            # kind -> range menu
+            _, intent = await pv._handle_download_menu(db, contact, req, "3")
+            assert intent == "download_range_menu"
+
+            # Range 500..600 -> the list of exactly that range is shown.
+            reply, intent = await pv._handle_download_menu(db, contact, req, "500 تا 600")
+            assert intent == "download_selection_menu"
+            assert req.status == "awaiting_selection"
+            assert (req.entries or {}).get("window") == list(range(500, 601))
+            assert "بازهٔ 500 تا 600" in reply
+            assert "500)" in reply and "پست 500" in reply
+
+            # A single post from inside the range.
+            _, intent = await pv._handle_download_menu(db, contact, req, "فقط 550")
+            assert intent == "download_quality_menu"
+            chosen = (req.entries or {}).get("chosen") or []
+            assert len(chosen) == 1 and chosen[0]["title"] == "پست 550"
+
+            # Back to the selection list, then a group/range pick.
+            _, intent = await pv._handle_download_menu(db, contact, req, "قبلی")
+            assert intent == "download_selection_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "500 تا 502")
+            assert intent == "download_quality_menu"
+            chosen = (req.entries or {}).get("chosen") or []
+            assert [c["title"] for c in chosen] == ["پست 500", "پست 501", "پست 502"]
+
+            # A number outside the window is refused.
+            await pv._handle_download_menu(db, contact, req, "قبلی")  # back to selection
+            _, intent = await pv._handle_download_menu(db, contact, req, "40")
+            assert intent == "download_selection_out_of_range"
+            assert req.status == "awaiting_selection"
+
+    asyncio.run(scenario())
+
+
+def test_pv_range_step_enumerates_whole_channel(tmp_path, monkeypatch, db_factory):
+    """At the range step the bot enumerates the whole channel (limit=0) and
+    announces the real total before the user picks a window."""
+
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    limits = []
+
+    async def _probe_kind(_url, *, kind="any", limit=None):
+        limits.append(limit)
+        size = 800 if limit == 0 else 6
+        return {
+            "ok": True,
+            "kind": "playlist",
+            "title": "کانال بزرگ",
+            "capped": limit != 0,
+            "entries": [
+                {
+                    "index": i,
+                    "id": f"v{i:04d}",
+                    "url": f"https://youtu.be/v{i:04d}",
+                    "title": f"پست {i}",
+                    "duration": 90,
+                    "is_short": False,
+                }
+                for i in range(1, size + 1)
+            ],
+        }
+
+    monkeypatch.setattr(pv_downloader, "probe_kind", _probe_kind)
+    user = f"76{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            req = pv.PvDownloadRequest(
+                contact_id=contact.id,
+                user_id=contact.user_id,
+                peer_id=contact.peer_id or contact.user_id,
+                status="awaiting_range",
+                source_kind="url",
+                source_ref="https://youtu.be/chan",
+                selected=[],
+                entries={"kind": "long"},
+            )
+            db.add(req)
+            await db.flush()
+
+            ok = await pv._prepare_range_entries(req, "long")
+            assert ok is True
+            assert 0 in limits  # a full enumeration was requested
+            assert (req.entries or {}).get("enum_all") is True
+
+            text = pv._range_menu_text(req)
+            assert "800" in text
+            assert "بررسی" in text
 
     asyncio.run(scenario())
 
@@ -2898,8 +3122,11 @@ def test_pv_destination_picker_lists_joined_groups(tmp_path, monkeypatch, db_fac
             )
             await db.commit()
             req = await pv._active_download_request(db, contact)
-            await pv._handle_download_menu(db, contact, req, "3")  # kind = any
-            await pv._handle_download_menu(db, contact, req, "1")  # last 1 post
+            _, intent = await pv._handle_download_menu(db, contact, req, "3")  # kind = any
+            assert intent == "download_range_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "1")  # range: newest 1
+            assert intent == "download_selection_menu"
+            await pv._handle_download_menu(db, contact, req, "1")  # pick post 1
             await pv._handle_download_menu(db, contact, req, "1")  # best quality
             _, intent = await pv._handle_download_menu(db, contact, req, "رد کردن")
             assert intent == "download_header_menu"
@@ -2946,10 +3173,11 @@ def test_pv_quota_over_limit_stops_before_download(tmp_path, monkeypatch, db_fac
             req = await pv._active_download_request(db, contact)
             assert (req.entries or {}).get("quota_remaining") == 1
             await pv._handle_download_menu(db, contact, req, "3")  # kind = any
-            # Asking for 2 posts when only 1 remains must stop, not silently trim.
-            reply, intent = await pv._handle_download_menu(db, contact, req, "2")
+            await pv._handle_download_menu(db, contact, req, "2")  # range: newest 2
+            # Selecting 2 posts when only 1 remains must stop, not silently trim.
+            reply, intent = await pv._handle_download_menu(db, contact, req, "همه")
             assert intent == "download_quota_exceeded_count"
-            assert "1 پست" in reply and req.status == "awaiting_count"
+            assert "1 پست" in reply and req.status == "awaiting_selection"
 
     asyncio.run(scenario())
 
@@ -3005,7 +3233,8 @@ def test_pv_done_message_only_after_all_sent(tmp_path, monkeypatch, db_factory):
             await db.commit()
             req = await pv._active_download_request(db, contact)
             await pv._handle_download_menu(db, contact, req, "3")  # kind = any
-            await pv._handle_download_menu(db, contact, req, "2")  # last 2 posts
+            await pv._handle_download_menu(db, contact, req, "2")  # range: newest 2
+            await pv._handle_download_menu(db, contact, req, "همه")  # select both
             await pv._handle_download_menu(db, contact, req, "3")  # quality
             await pv._handle_download_menu(db, contact, req, "1")  # caption language
             await pv._handle_download_menu(db, contact, req, "نه")  # no header

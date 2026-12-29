@@ -112,9 +112,24 @@ class Settings(BaseSettings):
     STARTUP_BROADCAST_ENABLED: bool = True
     SHUTDOWN_BROADCAST_ENABLED: bool = True
     BROADCAST_DELAY_SECONDS: float = 0.15
+    # Start/stop notices go ONLY to the creator's private chat, never to the
+    # groups.  Resolved from the signed-in bridge dialogs by @username, or by a
+    # numeric id override.
+    CREATOR_PV_USERNAME: str = "HoseinChaman"
+    CREATOR_PV_USER_ID: str = ""
 
     # Database
     DATABASE_URL: str = "sqlite+aiosqlite:///./herby.db"
+    # SQLite concurrency: the app, the bridge, the scheduler and the dashboard
+    # all write to the same file. WAL lets readers proceed while one writer
+    # holds the lock, and the busy timeout makes writers wait for the lock
+    # instead of failing immediately with "database is locked".
+    SQLITE_WAL: bool = Field(
+        True, description="Enable SQLite WAL journal mode (better concurrent write/read)."
+    )
+    SQLITE_BUSY_TIMEOUT_MS: int = Field(
+        30000, ge=0, description="SQLite busy_timeout in ms before a locked write fails."
+    )
 
     # Redis
     REDIS_URL: str = "redis://localhost:6379/0"

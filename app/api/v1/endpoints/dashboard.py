@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, Form, HTTPException, Query, Request
 from fastapi.responses import HTMLResponse, RedirectResponse, Response
 from fastapi.templating import Jinja2Templates
 from sqlalchemy import delete, func, select, text
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import (
@@ -2273,29 +2274,44 @@ async def api_add_curse_words(
     seen = {normalize_persian(f.pattern).casefold() for f in existing}
     added: List[Dict[str, Any]] = []
     skipped: List[str] = []
-    for word in cleaned[:100]:
-        key = normalize_persian(word).casefold()
-        if key in seen:
-            skipped.append(word)
-            continue
-        seen.add(key)
-        try:
-            flt = await security_service.create_filter(
-                db,
-                group,
-                word,
-                action="delete",
-                pattern_type="phrase" if " " in word else "word",
-                category=security_service.CURSE_FILTER_CATEGORY,
-                case_insensitive=True,
-                persian_normalized=True,
-                enabled=True,
-                commit=False,
-            )
-        except ValueError as exc:
-            raise HTTPException(status_code=400, detail=str(exc))
-        added.append(_curse_word_payload(flt))
-    await db.commit()
+    try:
+        for word in cleaned[:100]:
+            key = normalize_persian(word).casefold()
+            if key in seen:
+                skipped.append(word)
+                continue
+            seen.add(key)
+            try:
+                flt = await security_service.create_filter(
+                    db,
+                    group,
+                    word,
+                    action="delete",
+                    pattern_type="phrase" if " " in word else "word",
+                    category=security_service.CURSE_FILTER_CATEGORY,
+                    case_insensitive=True,
+                    persian_normalized=True,
+                    enabled=True,
+                    commit=False,
+                )
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail=str(exc))
+            added.append(_curse_word_payload(flt))
+        await db.commit()
+    except HTTPException:
+        await db.rollback()
+        raise
+    except SQLAlchemyError as exc:
+        # A concurrent writer (bridge/scheduler) can briefly hold the SQLite
+        # write lock; report it clearly instead of a bare HTTP 500.
+        await db.rollback()
+        raise HTTPException(
+            status_code=503,
+            detail=(
+                "دیتابیس مشغول است و کلمات ذخیره نشدند؛ چند لحظه بعد دوباره تلاش کن. "
+                f"جزئیات: {scrub_text(str(exc), limit=160)}"
+            ),
+        )
     filters = [
         f
         for f in await security_service.list_filters(db, group.id)
@@ -5039,6 +5055,7 @@ async def api_group_ai_config_update(
         "commands_enabled",
         "ai_enabled",
         "admin_only_commands",
+        "self_protect",
     }
     unknown = sorted(set(updates) - allowed_ai - {"personality", "reply_style"})
     if unknown:

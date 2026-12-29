@@ -251,12 +251,15 @@ def _extract_duration(normalized: str, intent: str) -> Tuple[Optional[int], Opti
     minutes = _parse_duration(normalized)
     if minutes is not None:
         return minutes, (match.group(0) if match else None)
-    # DIGI ANTI style: «سکوت 26» means mute for 26 minutes.
+    # DIGI ANTI style: a bare number in a mute command means minutes (e.g.
+    # «سکوت 26» = 26 minutes).  Long numbers such as «سکوت 9999999» are also a
+    # duration in minutes — never a user id — so ids can't collide with a
+    # timing value.  To target a user, use their @username or reply to them.
     if intent == "mute_user":
-        bare = re.search(r"(?<!\d)(\d{1,4})(?!\d)", normalized)
+        bare = re.search(r"(?<!\d)(\d{1,8})(?!\d)", normalized)
         if bare:
             amount = int(bare.group(1))
-            if 0 < amount <= 43200:
+            if 0 < amount <= 100_000_000:
                 return amount, f"{amount} دقیقه"
     return None, (match.group(0) if match else None)
 
@@ -1129,6 +1132,11 @@ def parse_natural(text: str, chat_id: Optional[str] = None) -> ParsedCommand:
                 mute_target = _extract_target(mute_text)
     if mute_text is not None:
         duration_minutes, duration_label = _extract_duration(mute_text, "mute_user")
+        # A bare number in a mute command always means minutes; to mute a user
+        # use their @username (or reply to their message), never a bare numeric
+        # id that would be confused with the duration.
+        if mute_target and mute_target.isdigit():
+            mute_target = None
         return _intent_result(
             "mute_user",
             target_user=mute_target,
@@ -1299,14 +1307,21 @@ HELP_SECTIONS: List[Dict[str, object]] = [
             "«هوا تهران» / «آب و هوای استانبول» / «weather London» → وضعیت هوا و پیش‌بینی ۳ روزه",
             "«۲+۲» / «حساب کن (۱۲+۳)*۴» / «جذر ۱۶» / «فاکتوریل ۵» → محاسبه دقیق و امن",
             "«ارز» / «بورس» / «اخبار»",
-            "«تاس» / «شیر یا خط» / «سنگ کاغذ قیچی» / «عدد تصادفی بین 1 و 100» / «قرعه‌کشی بین علی، رضا، سارا» / «معما» → بازی‌های گروهی خلاقانه (فقط پلن نقره‌ای و طلایی).",
-            "«عکس بساز: یک گربه فضانورد» / «یه عکس از غروب دریا بساز» / «draw an image of a cat» → ساخت و ارسال تصویر با هوش مصنوعی از پرامپت کاربر (فقط پلن نقره‌ای و طلایی؛ نیازمند کلید سرویس تصویر).",
             "«+ @user» / «- @user» / «لیست امتیاز»",
             "«لود» → بررسی آماده‌بودن هربی",
         ],
     },
     {
+        "title": "🎮 بازی و تصویر هوش مصنوعی",
+        "feature": "games",
+        "commands": [
+            "«تاس» / «شیر یا خط» / «سنگ کاغذ قیچی» / «عدد تصادفی بین 1 و 100» / «قرعه‌کشی بین علی، رضا، سارا» / «معما» → بازی‌های گروهی خلاقانه (فقط پلن نقره‌ای و طلایی).",
+            "«عکس بساز: یک گربه فضانورد» / «یه عکس از غروب دریا بساز» / «draw an image of a cat» → ساخت و ارسال تصویر با هوش مصنوعی از پرامپت کاربر (فقط پلن نقره‌ای و طلایی؛ نیازمند کلید سرویس تصویر).",
+        ],
+    },
+    {
         "title": "🤖 دستیار هوشمند و مدیر گروه",
+        "feature": "ai_assistant",
         "commands": [
             "«هربی، اسم گروه رو به Havadaran Manchester United تغییر بده» → تغییر واقعی نام گروه/کانال در ایتا",
             "«اسم گپ رو با فونت بولد بساز» / «اسم گروه رو به Marvel با فونت مونو تغییر بده» → تغییر نام با فونت یونیکد (بولد، کج، مونو، اسکریپت، گوتیک، دوبل، دایره‌ای، پهن و...). عنوان ایتا متن ساده است؛ فونت یونیکد فقط روی حروف لاتین/اعداد اعمال می‌شود و حروف فارسی بدون تغییر می‌مانند (صادقانه اعلام می‌شود).",
@@ -1319,6 +1334,7 @@ HELP_SECTIONS: List[Dict[str, object]] = [
     },
     {
         "title": "🤖 چت هوش مصنوعی",
+        "feature": "ai_assistant",
         "commands": [
             "هر سؤال آزاد دیگر با هوش مصنوعی محلی Ollama (مدل Gemma 4) پاسخ داده می‌شود.",
             "برای موضوعات به‌روز/نامطمئن (مثل فیلم‌های جدید مارول) عامل وب را جستجو می‌کند و منابع را ذکر می‌کند؛ اگر جستجو غیرفعال یا ناموفق باشد صادقانه اعلام می‌کند.",
@@ -1331,6 +1347,27 @@ HELP_TEXT = "\n\n".join(
     f"**{section['title']}**\n" + "\n".join(f"• {cmd}" for cmd in section["commands"])  # type: ignore[index]
     for section in HELP_SECTIONS
 )
+
+
+def plan_help_text(features: Optional[Dict[str, Any]] = None) -> str:
+    """Help text filtered by the group's subscription features.
+
+    Sections tagged with a ``feature`` key are shown only when the plan grants
+    that feature, so a bronze group never sees a gold feature in its command
+    list.  Sections without a tag are always shown.
+    """
+
+    if not features:
+        return HELP_TEXT
+    sections = [
+        section
+        for section in HELP_SECTIONS
+        if not section.get("feature") or bool(features.get(str(section["feature"])))
+    ]
+    return "\n\n".join(
+        f"**{section['title']}**\n" + "\n".join(f"• {cmd}" for cmd in section["commands"])  # type: ignore[index]
+        for section in sections
+    )
 
 
 def natural_help() -> str:

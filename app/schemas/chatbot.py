@@ -26,6 +26,7 @@ class ChatbotConfigUpdate(BaseModel):
     trigger: Optional[TriggerMode] = None
     prefix: Optional[str] = Field(default=None, max_length=30)
     admin_only_commands: Optional[bool] = None
+    self_protect: Optional[bool] = None
 
 
 class InboundReplyTo(BaseModel):

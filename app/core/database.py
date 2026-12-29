@@ -21,6 +21,12 @@ if settings.DATABASE_URL.startswith("sqlite"):
     def _enable_sqlite_foreign_keys(dbapi_connection, _connection_record) -> None:
         cursor = dbapi_connection.cursor()
         cursor.execute("PRAGMA foreign_keys=ON")
+        if bool(getattr(settings, "SQLITE_WAL", True)):
+            cursor.execute("PRAGMA journal_mode=WAL")
+        cursor.execute(
+            "PRAGMA busy_timeout=%d" % int(getattr(settings, "SQLITE_BUSY_TIMEOUT_MS", 30000) or 0)
+        )
+        cursor.execute("PRAGMA synchronous=NORMAL")
         cursor.close()
 
 AsyncSessionLocal = async_sessionmaker(

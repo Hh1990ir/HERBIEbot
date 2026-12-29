@@ -51,6 +51,11 @@ CHATBOT_DEFAULTS: Dict[str, Any] = {
     "trigger": "addressed",
     "prefix": "هربی",
     "admin_only_commands": True,
+    # When on, Herby refuses any command that would harm its own account in the
+    # group (kick / ban / mute / demote).  A real Eitaa admin can still remove
+    # the bot at the platform level; this guard only blocks the bot from being
+    # tricked into harming itself via chat commands.
+    "self_protect": True,
 }
 
 TRIGGER_LABELS: Dict[str, str] = {
@@ -136,6 +141,7 @@ def chatbot_config(config: Optional[GroupConfig]) -> Dict[str, Any]:
     merged["commands_enabled"] = bool(merged.get("commands_enabled", True))
     merged["ai_enabled"] = bool(merged.get("ai_enabled", True))
     merged["admin_only_commands"] = bool(merged.get("admin_only_commands", True))
+    merged["self_protect"] = bool(merged.get("self_protect", True))
 
     trigger = str(merged.get("trigger") or "addressed").strip().lower()
     merged["trigger"] = trigger if trigger in TRIGGER_MODES else "addressed"

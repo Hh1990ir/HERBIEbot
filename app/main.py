@@ -9,7 +9,6 @@ from pathlib import Path
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 from fastapi.staticfiles import StaticFiles
-from sqlalchemy import select
 
 # Importing the models package registers every mapper/relationship.
 import app.models  # noqa: F401
@@ -20,7 +19,6 @@ from app.bot.services.ai import OllamaEngine
 from app.core.auth import ensure_owner_bootstrap
 from app.core.config import settings
 from app.core.database import AsyncSessionLocal
-from app.models.group import Group
 
 logging.basicConfig(
     level=logging.DEBUG if settings.DEBUG else logging.INFO,
@@ -51,50 +49,57 @@ SHUTDOWN_TEXT = (
 ollama: OllamaEngine | None = None
 
 
-async def _active_groups() -> list[tuple[str, str]]:
-    """Return ``(group_id, telegram_id)`` for every active group."""
+async def _resolve_creator_peer() -> "int | None":
+    """Resolve the creator's private-chat peer id from config / bridge dialogs."""
 
-    async with AsyncSessionLocal() as session:
-        result = await session.execute(
-            select(Group).where(Group.is_active == True)  # noqa: E712
-        )
-        return [
-            (str(g.id), str(g.telegram_id or ""))
-            for g in result.scalars().all()
-        ]
+    override = str(getattr(settings, "CREATOR_PV_USER_ID", "") or "").strip()
+    if override.isdigit() and int(override) > 0:
+        return int(override)
+    wanted = (
+        str(getattr(settings, "CREATOR_PV_USERNAME", "") or "")
+        .strip()
+        .lstrip("@")
+        .casefold()
+    )
+    if not wanted:
+        return None
+    try:
+        state = bridge_service.read_bridge_state()
+    except Exception:  # pragma: no cover - state read guard
+        return None
+    for key in ("pv_dialogs", "dialogs"):
+        for dialog in state.get(key) or []:
+            if not isinstance(dialog, dict):
+                continue
+            uname = str(dialog.get("username") or "").lstrip("@").casefold()
+            if not uname or uname != wanted:
+                continue
+            uid = str(dialog.get("user_id") or dialog.get("peer_id") or "").strip()
+            if uid.isdigit() and int(uid) > 0:
+                return int(uid)
+    return None
 
 
-async def notify_all_groups(kind: str) -> None:
-    """Queue a status message for every active group's bridge outbox."""
+async def notify_creator(kind: str) -> None:
+    """Queue the start/stop notice to the creator's PV only (never the groups)."""
 
     text = STARTUP_TEXT if kind == "startup" else SHUTDOWN_TEXT
     try:
-        groups = await _active_groups()
-        if not groups:
-            logger.info("No active groups for %s notification.", kind)
-            return
-        queued = 0
-        for group_id, telegram_id in groups:
-            item = bridge_service.enqueue_send(
-                group_id, text, chat_id=telegram_id or None
+        peer = await _resolve_creator_peer()
+        if not peer:
+            logger.info(
+                "Creator PV not resolved for %s notification; skipping.", kind
             )
-            if item.get("queued"):
-                queued += 1
-            else:
-                logger.warning(
-                    "%s notification queue failed for %s: %s",
-                    kind,
-                    telegram_id or group_id,
-                    item.get("error"),
-                )
+            return
+        item = bridge_service.enqueue_private_text(peer, text)
         logger.info(
-            "%s notification queued for %d/%d groups",
+            "Creator %s notification queued=%s peer=%s",
             kind,
-            queued,
-            len(groups),
+            bool(item.get("queued")),
+            peer,
         )
     except Exception as exc:  # pragma: no cover - startup guard
-        logger.error("Failed to queue %s notification: %s", kind, exc)
+        logger.error("Failed to queue creator %s notification: %s", kind, exc)
 
 
 @asynccontextmanager
@@ -118,7 +123,7 @@ async def lifespan(app: FastAPI):
         )
 
     if settings.STARTUP_BROADCAST_ENABLED:
-        await notify_all_groups("startup")
+        await notify_creator("startup")
 
     logger.info(
         "H.E.R.B.I.E (Eitaa) started. Dashboard at http://%s:%d/dashboard",
@@ -187,7 +192,7 @@ async def lifespan(app: FastAPI):
             except Exception as exc:  # pragma: no cover - shutdown guard
                 logger.warning("Scheduler stop failed: %s", exc)
         if settings.SHUTDOWN_BROADCAST_ENABLED:
-            await notify_all_groups("shutdown")
+            await notify_creator("shutdown")
         if ollama:
             await ollama.close()
         logger.info("H.E.R.B.I.E (Eitaa) shutdown complete")

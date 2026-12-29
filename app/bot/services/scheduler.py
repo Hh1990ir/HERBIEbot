@@ -483,12 +483,20 @@ async def run_scheduler_cycle(db: AsyncSession, *, now: Optional[datetime] = Non
     lifted = await lift_expired_restrictions(db, now=moment, commit=False)
     actions = await process_due_actions(db, now=moment)
     reconciled = await reconcile_outbox_results(db, commit=False)
+    moderation = {"groups": 0, "added_bans": 0, "added_restrictions": 0, "lifted_bans": 0, "lifted_restrictions": 0}
+    try:
+        from app.bot.services import moderation_sync
+
+        moderation = await moderation_sync.sync_bridge_moderation_lists(db, commit=False)
+    except Exception as exc:  # pragma: no cover - background safety
+        logger.warning("Moderation list sync failed: %s", exc)
     retention = await cleanup_retention(db, now=moment)
     await db.commit()
     return {
         "lifted_restrictions": lifted,
         "actions": actions,
         "reconciled": reconciled,
+        "moderation": moderation,
         "retention": retention,
     }
 

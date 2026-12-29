@@ -59,6 +59,7 @@ PV_SETTINGS_ID = "global"
 PV_CHAT_INTENT = "chat"
 PV_MENU_STATUSES = (
     "awaiting_kind",
+    "awaiting_range",
     "awaiting_count",
     "awaiting_selection",
     "awaiting_quality",
@@ -68,6 +69,7 @@ PV_MENU_STATUSES = (
     "awaiting_destination",
     "awaiting_destination_link",
     "awaiting_tag",
+    "awaiting_tag_gap",
 )
 # Request states where a download is actually running or waiting to send; the
 # user can still cancel the whole request or a single numbered item here.
@@ -772,17 +774,28 @@ async def delete_canned_message(
     return {"ok": True, "message_id": message_id}
 
 
+async def _broadcast_group_targets(db: AsyncSession) -> List[Tuple[str, str]]:
+    """Active groups that receive the ready-message broadcast (all groups)."""
+
+    from app.models.group import Group
+
+    rows = (
+        await db.execute(select(Group).where(Group.is_active == True))  # noqa: E712
+    ).scalars().all()
+    return [(str(g.id), str(g.telegram_id or "")) for g in rows]
+
+
 async def process_due_canned_messages(db: AsyncSession, *, now: Optional[datetime] = None) -> Dict[str, Any]:
     """Send every enabled ready-message that is due to all active PV users.
 
     Delivery is queued to the bridge outbox only (never claimed as delivered);
     the schedule advances by the message's own interval regardless of how many
     contacts were reachable, so a slow/unavailable bridge cannot wedge it.
+    The same message is also broadcast to every active group (group-wide
+    ready-message, like the PV broadcast).
     """
 
     row = await get_settings_row(db)
-    if not row.enabled or not bool(getattr(row, "canned_enabled", True)):
-        return {"sent": 0, "skipped": "disabled"}
     moment = now or _now()
     due = (
         await db.execute(
@@ -797,18 +810,21 @@ async def process_due_canned_messages(db: AsyncSession, *, now: Optional[datetim
     ).scalars().all()
     if not due:
         return {"sent": 0}
+    pv_enabled = bool(row.enabled) and bool(getattr(row, "canned_enabled", True))
     contacts = [
         c
         for c in await _contacts_for_bridge(db)
-        if c.enabled
+        if pv_enabled
+        and c.enabled
         and not bool(getattr(c, "blocked", False))
         and bool(subscriptions.pv_feature(c, "canned", default=False))
     ]
+    groups = await _broadcast_group_targets(db)
     sent_total = 0
     for message in due:
         text = str(message.text or "").strip()
         delivered = 0
-        if text and contacts:
+        if text:
             for contact in contacts:
                 if not str(contact.user_id).isdigit():
                     continue
@@ -820,6 +836,15 @@ async def process_due_canned_messages(db: AsyncSession, *, now: Optional[datetim
                         delivered += 1
                 except Exception as exc:  # pragma: no cover - queue guard
                     logger.debug("Canned enqueue failed for %s: %s", contact.user_id, exc)
+            for group_id, chat_id in groups:
+                try:
+                    item = bridge_service.enqueue_send(
+                        group_id, text, chat_id=chat_id or None
+                    )
+                    if item.get("queued"):
+                        delivered += 1
+                except Exception as exc:  # pragma: no cover - queue guard
+                    logger.debug("Canned group enqueue failed for %s: %s", group_id, exc)
         message.last_sent_at = moment
         message.sent_count = int(message.sent_count or 0) + delivered
         message.last_error = None if delivered else "no_reachable_contacts"
@@ -1130,6 +1155,154 @@ def _count_menu_text(request: PvDownloadRequest) -> str:
     return "\n".join(lines)
 
 
+# How many posts of a chosen range are echoed in the list message before the
+# user picks which ones to download (keeps the message under Eitaa's limit).
+_WINDOW_PREVIEW_LIMIT = 50
+
+
+def _range_menu_text(request: PvDownloadRequest) -> str:
+    """Ask the user to pick the post range (window) before the list is shown."""
+
+    entries = _request_entries(request)
+    total = len(entries)
+    meta = request.entries if isinstance(request.entries, dict) else {}
+    enumerated_all = bool(meta.get("enum_all"))
+    if total <= 0:
+        head = "🎯 اول بازهٔ پست‌ها را انتخاب کن (شماره‌ها از جدید به قدیم؛ ۱ = جدیدترین)."
+    else:
+        source = (
+            "این کانال را کامل از پل بررسی کردم"
+            if enumerated_all
+            else "این کانال"
+        )
+        head = (
+            "🎯 اول بازهٔ پست‌ها را انتخاب کن (شماره‌ها از جدید به قدیم؛ ۱ = جدیدترین پست).\n"
+            f"📊 {source} و {total} پست دارد (۱ تا {total})."
+        )
+    lines = [
+        head,
+        "مثال: «500 تا 600» یعنی پست‌های ۵۰۰ تا ۶۰۰؛ یا «20» یعنی ۲۰ پست آخر؛ "
+        "«همه» یعنی همهٔ پست‌ها.",
+        "پس از انتخاب بازه، فهرست همان بازه را نشان می‌دهم تا از داخلش انتخاب کنی. "
+        "برای لغو «لغو».",
+    ]
+    return "\n".join(lines)
+
+
+async def _prepare_range_entries(request: PvDownloadRequest, kind: str) -> bool:
+    """Enumerate the **whole** channel through the bridge before the range step.
+
+    The user asked that after sending a channel link the bot reports every
+    existing post so a range can be chosen accurately.  Returns ``True`` when a
+    fresh full list was fetched (the caller falls back to the first probe list
+    otherwise, so a failure never blocks the form).
+    """
+
+    if request.source_kind != "url" or not request.source_ref:
+        return False
+    try:
+        resolved = await pv_downloader.probe_kind(
+            request.source_ref, kind=kind or "any", limit=0
+        )
+    except Exception:  # noqa: BLE001 - never break the form on a probe error
+        return False
+    if not resolved.get("ok"):
+        return False
+    entries = [e for e in (resolved.get("entries") or []) if isinstance(e, dict)]
+    if not entries:
+        return False
+    meta = dict(request.entries or {})
+    meta["entries"] = entries
+    meta["enum_all"] = bool(resolved.get("capped") is False)
+    request.entries = meta
+    if resolved.get("title"):
+        request.source_title = resolved.get("title")
+    request.total_items = len(entries)
+    return True
+
+
+def _resolve_window(text: str, total: int) -> Optional[List[int]]:
+    """Resolve the user's range input into 1-based absolute post indices.
+
+    Accepts ``500 تا 600`` / ``500-600`` (a range), ``1,3-5`` (indices), a bare
+    number ``20`` (the newest 20) or ``همه`` (all posts).  Values are clamped to
+    ``1..total``; returns ``None`` when nothing valid was given.
+    """
+
+    if total <= 0:
+        return None
+    raw = _normalize_persian(text).casefold()
+    if raw in _ALL_WORDS:
+        return list(range(1, total + 1))
+    if "," in raw or re.search(r"\d+\s*(?:-|–|—|تا|to)\s*\d+", raw):
+        picked = _parse_selection(text, total)
+        return picked or None
+    match = re.search(r"\d+", raw)
+    if not match:
+        return None
+    value = int(match.group(0))
+    if value <= 0:
+        return None
+    return list(range(1, min(value, total) + 1))
+
+
+def _requested_end(text: str, total: int) -> int:
+    """Highest absolute post index referenced by a range input (0 = none).
+
+    Used to decide whether more of the channel must be enumerated before the
+    window can be listed (e.g. «500 تا 600» needs at least 600 entries).
+    """
+
+    raw = _normalize_persian(text).casefold()
+    if raw in _ALL_WORDS:
+        return total
+    values = [int(n) for n in re.findall(r"\d+", raw) if n]
+    return max(values) if values else 0
+
+
+def _window_indices(request: PvDownloadRequest) -> List[int]:
+    """Return the stored post range for a request (sanitised), or ``[]``."""
+
+    meta = request.entries if isinstance(request.entries, dict) else {}
+    raw = meta.get("window")
+    if not isinstance(raw, list):
+        return []
+    out: List[int] = []
+    for value in raw:
+        try:
+            idx = int(value)
+        except (TypeError, ValueError):
+            continue
+        if idx not in out:
+            out.append(idx)
+    return out
+
+
+def _window_list_text(request: PvDownloadRequest, window: List[int]) -> str:
+    """List the posts inside the chosen range and ask which ones to download."""
+
+    entries = _request_entries(request)
+    total = len(entries)
+    shown = [i for i in window if 1 <= i <= total]
+    if not shown:
+        return _range_menu_text(request)
+    lo, hi = min(shown), max(shown)
+    lines = [f"📋 پست‌های بازهٔ {lo} تا {hi} ({len(shown)} مورد):"]
+    for abs_idx in shown[: _WINDOW_PREVIEW_LIMIT]:
+        lines.append(_entry_line(abs_idx, entries[abs_idx - 1]))
+    if len(shown) > _WINDOW_PREVIEW_LIMIT:
+        lines.append(
+            f"… و {len(shown) - _WINDOW_PREVIEW_LIMIT} مورد دیگر "
+            "(می‌توانی شمارهٔ هرکدام از بازه را مستقیم بفرستی)."
+        )
+    lines.append(
+        "کدام‌ها را دانلود کنم؟ یک شماره (مثلاً «550»)، چند شماره/بازه («500 تا 510») "
+        "یا «همه» (همهٔ همین بازه)."
+    )
+    lines.append("برای اصلاح بازه «قبلی» و برای لغو «لغو» را بفرست.")
+    return "\n".join(lines)
+
+
 def _record_stage(request: PvDownloadRequest) -> None:
     """Push the current menu status onto the form's history stack (for «قبلی»)."""
 
@@ -1197,6 +1370,43 @@ def _tag_menu_text() -> str:
         "🏷 متنی که می‌خواهی زیر کپشن بگذارم (تگ/امضا/هشتگ‌ها) را بفرست.\n"
         "برای بدون تگ «بدون تگ» را بفرست. برای لغو «لغو»."
     )
+
+
+def _tag_gap_menu_text() -> str:
+    return (
+        "↕️ چقدر بین کپشن و تگ فاصله بگذارم؟ (تعداد خط خالی)\n"
+        "۰) بدون خط خالی (تگ در خط بعد)\n"
+        "۱) یک خط خالی\n"
+        "۲) دو خط خالی\n"
+        "۳) سه خط خالی\n"
+        "عدد ۰ تا ۳ را بفرست. برای لغو «لغو»."
+    )
+
+
+_TAG_GAP_WORDS = {
+    "بدون": 0, "بدون فاصله": 0, "بی فاصله": 0, "هم خط": 0, "همخط": 0,
+    "هیچ": 0, "none": 0,
+    "یک": 1, "یک خط": 1, "یه": 1, "یه خط": 1,
+    "دو": 2, "دو خط": 2,
+    "سه": 3, "سه خط": 3,
+}
+
+
+def _resolve_blank_lines(text: str) -> Optional[int]:
+    """Blank lines (0..3) between caption and tag from the user's answer."""
+
+    raw = _normalize_persian(text).casefold().strip()
+    if not raw:
+        return None
+    if raw in _TAG_GAP_WORDS:
+        return _TAG_GAP_WORDS[raw]
+    match = re.fullmatch(r"([0-9۰-۹]+)", raw)
+    if match:
+        digits = str(match.group(1))
+        digits = digits.translate(str.maketrans("۰۱۲۳۴۵۶۷۸۹", "0123456789"))
+        if digits.isdigit() and 0 <= int(digits) <= 3:
+            return int(digits)
+    return None
 
 
 _YES_WORDS = {"1", "۱", "بله", "اره", "آره", "بلی", "yes", "y", "true", "بعد", "باشه"}
@@ -1557,10 +1767,11 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
         lines.append(
             "۲) 🎬 دانلود ویدیو: لینک یوتیوب/اینستاگرام (یا هر سایتی که yt-dlp پشتیبانی می‌کند) "
             "یا نام کانال را بفرست؛ من یک «فرم دانلود» می‌پرسم: "
-            "نوع (شورت/ویدیوی بلند)، تعداد پست‌های آخر (مثلاً «5»)، یک پست خاص "
-            "(مثلاً «فقط 30»)، یا انتخاب بازه‌ای/گروهی («20 تا 50» یا «1,3-5» یا «همه») "
-            "که در پلن نقره‌ای و طلایی فعال است. فهرست پست‌های انتخابی پیش از شروع دانلود "
-            "برایم نمایش داده می‌شود. "
+            "نوع (شورت/ویدیوی بلند)، سپس **اول بازهٔ پست‌ها** (مثلاً «500 تا 600» یعنی پست‌های "
+            "۵۰۰ تا ۶۰۰، یا «20» یعنی ۲۰ پست آخر، یا «همه») را انتخاب می‌کنی، بعد "
+            "**فهرست همان بازه** را نشان می‌دهم و از داخلش با شمارهٔ پست (تکی مثل «550»، "
+            "چند/گروهی مثل «500 تا 510»، یا «همه») انتخاب می‌کنی. "
+            "انتخاب بازه در پلن نقره‌ای و طلایی فعال است (پلن‌های پایین‌تر عدد/تک‌پست دارند). "
             "کیفیت، نحوهٔ تقسیم پارت‌ها برای ویدیوهای بلند (خودکار/بر اساس دقیقه/بر اساس مگ)، "
             "زبان کپشن (اختیاری)، اینکه پیام لینک قبل از فایل بیاید یا نه (اختیاری)، "
             "مقصد (همین پیوی یا یک گروه/کانال) و متن تگ. "
@@ -1818,6 +2029,10 @@ async def _start_download_request(
         request.status = "awaiting_quality"
         return (_with_intro(_quality_menu_text(plan_max_height)), "download_quality_menu")
     if kind_hint:
+        if feats.get("posting_ranges"):
+            await _prepare_range_entries(request, kind_hint)
+            request.status = "awaiting_range"
+            return (_with_intro(_range_menu_text(request)), "download_range_menu")
         request.status = "awaiting_count"
         return (_with_intro(_count_menu_text(request)), "download_count_menu")
     request.status = "awaiting_kind"
@@ -2144,8 +2359,15 @@ async def _handle_download_menu(
 
         if status == "awaiting_kind":
             return (_kind_menu_text(), "download_kind_menu")
-        if status in {"awaiting_count", "awaiting_selection"}:
+        if status == "awaiting_range":
+            return (_range_menu_text(request), "download_range_menu")
+        if status == "awaiting_count":
             return (_count_menu_text(request), "download_count_menu")
+        if status == "awaiting_selection":
+            window = _window_indices(request)
+            if window:
+                return (_window_list_text(request, window), "download_selection_menu")
+            return (_range_menu_text(request), "download_range_menu")
         if status == "awaiting_quality":
             return (_quality_menu_text(plan_max_height), "download_quality_menu")
         if status == "awaiting_parts":
@@ -2160,6 +2382,8 @@ async def _handle_download_menu(
             return (_destination_picker_text(), "download_destination_link_menu")
         if status == "awaiting_tag":
             return (_tag_menu_text(), "download_tag_menu")
+        if status == "awaiting_tag_gap":
+            return (_tag_gap_menu_text(), "download_tag_gap_menu")
         return None
 
     if _is_back(text):
@@ -2235,9 +2459,95 @@ async def _handle_download_menu(
                 "download_kind_empty",
             )
         _record_stage(request)
+        if feats.get("posting_ranges"):
+            # Enumerate the whole channel through the bridge so the range menu
+            # can report the true total before the user picks a window.
+            await _prepare_range_entries(request, kind)
+            entries = _request_entries(request)
+            request.status = "awaiting_range"
+            return (_range_menu_text(request), "download_range_menu")
         request.status = "awaiting_count"
         return (_count_menu_text(request), "download_count_menu")
-    if request.status in {"awaiting_count", "awaiting_selection"}:
+    if request.status == "awaiting_range":
+        # A range like «500 تا 600» may reach past what the first probe fetched
+        # (capped at PV_DOWNLOAD_MAX_ITEMS); enumerate enough of the channel
+        # before listing the window so the numbers are real, never invented.
+        need = _requested_end(text, len(entries))
+        if need > len(entries) and request.source_kind == "url" and request.source_ref:
+            kind = str((request.entries or {}).get("kind") or "any")
+            refreshed = await pv_downloader.probe_kind(
+                request.source_ref, kind=kind, limit=need
+            )
+            if refreshed.get("ok"):
+                grown = [
+                    e for e in (refreshed.get("entries") or []) if isinstance(e, dict)
+                ]
+                if len(grown) > len(entries):
+                    request.entries = dict(request.entries or {})
+                    request.entries["entries"] = grown
+                    entries = grown
+        window = _resolve_window(text, len(entries))
+        if not window:
+            total = max(1, len(entries))
+            return (
+                f"بازهٔ معتبری داده نشد. این کانال {total} پست دارد (۱ تا {total}). "
+                "مثلاً «500 تا 600» یا «20» (۲۰ پست آخر) یا «همه». برای لغو «لغو».",
+                "download_range_invalid",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["window"] = window
+        _record_stage(request)
+        request.status = "awaiting_selection"
+        return (_window_list_text(request, window), "download_selection_menu")
+    if request.status == "awaiting_selection":
+        window = _window_indices(request)
+        if not window:
+            request.status = "awaiting_range"
+            return (_range_menu_text(request), "download_range_menu")
+        window_set = set(window)
+        picked: List[int]
+        if _normalize_persian(text).casefold() in _ALL_WORDS:
+            picked = list(window)
+        else:
+            parsed = _parse_selection(text, len(entries))
+            if not parsed:
+                return (
+                    "انتخاب معتبری نشد. یک شماره (مثلاً «550»)، چند شماره/بازه "
+                    "(«500 تا 510») یا «همه» را بفرست. برای لغو «لغو».",
+                    "download_selection_invalid",
+                )
+            picked = [i for i in parsed if i in window_set]
+            if not picked:
+                lo, hi = min(window), max(window)
+                return (
+                    f"شماره‌ها باید داخل بازهٔ {lo} تا {hi} باشند. دوباره بفرست یا برای "
+                    "تغییر بازه «قبلی» را بزن. برای لغو «لغو».",
+                    "download_selection_out_of_range",
+                )
+        chosen = [entries[i - 1] for i in picked if 1 <= i <= len(entries)]
+        if not chosen:
+            return (
+                "پستی برای این انتخاب پیدا نشد؛ شماره‌ها را داخل بازه بفرست.",
+                "download_selection_invalid",
+            )
+        if remaining is not None and remaining >= 0 and len(chosen) > remaining:
+            return (
+                f"🔒 سقف پلن «{plan_title}»: فقط {remaining} پست دیگر می‌توانی دانلود کنی، "
+                f"اما {len(chosen)} پست انتخاب شد. تعداد کمتری از بازه انتخاب کن "
+                "(مثلاً «فقط 1») یا پلن بالاتری بگیر؛ برای لغو «لغو».",
+                "download_quota_exceeded_count",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["chosen"] = chosen
+        request.selected = list(range(1, len(chosen) + 1))
+        _record_stage(request)
+        request.status = "awaiting_quality"
+        # List the selected posts first, then continue to the quality step.
+        confirm = _selection_confirm_text(chosen)
+        quality_text = _quality_menu_text(plan_max_height)
+        reply = f"{confirm}\n\n{quality_text}" if confirm else quality_text
+        return (reply, "download_quality_menu")
+    if request.status == "awaiting_count":
         allow_ranges = bool(feats.get("posting_ranges", False))
         kind = _classify_count_input(text)
         if kind in ("all", "range") and not allow_ranges:
@@ -2375,6 +2685,23 @@ async def _handle_download_menu(
         tag = "" if raw_tag in {"بدون تگ", "بدونتگ", "no tag", "notag", "-", "هیچ"} else text.strip()[:500]
         request.entries = dict(request.entries or {})
         request.entries["tag"] = tag
+        if not tag:
+            # No tag -> nothing to space, so skip the gap question.
+            request.entries["tag_gap"] = 2
+            return _commit_items()
+        # The spacing between caption and tag is always chosen by the user.
+        _record_stage(request)
+        request.status = "awaiting_tag_gap"
+        return (_tag_gap_menu_text(), "download_tag_gap_menu")
+    if request.status == "awaiting_tag_gap":
+        blank = _resolve_blank_lines(text)
+        if blank is None:
+            return (
+                "یک عدد بین ۰ تا ۳ بفرست (تعداد خط خالی بین کپشن و تگ).",
+                "download_tag_gap_invalid",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["tag_gap"] = blank + 1
         return _commit_items()
     return ("این درخواست قابل ادامه نیست؛ دوباره لینک را بفرست.", "download_menu_unknown")
 

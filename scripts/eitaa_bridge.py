@@ -133,6 +133,9 @@ PV_RELOAD_INTERVAL = max(0.3, _env_float("EITAA_BRIDGE_PV_RELOAD_INTERVAL", 1.0)
 TICK_INTERVAL = max(0.1, _env_float("EITAA_BRIDGE_TICK_INTERVAL", 0.2))
 HISTORY_LIMIT = max(5, _env_int("EITAA_BRIDGE_HISTORY_LIMIT", 30))
 ADMINS_REFRESH = max(20.0, _env_float("EITAA_BRIDGE_ADMINS_REFRESH", 120.0))
+# When Herby's own account is a group admin, re-read the platform ban/restricted
+# lists at most this often (the first read happens on becoming admin).
+MODERATION_RESYNC = max(60.0, _env_float("EITAA_BRIDGE_MODERATION_RESYNC", 900.0))
 DIALOGS_REFRESH = max(15.0, _env_float("EITAA_BRIDGE_DIALOGS_REFRESH", 60.0))
 LOGIN_TIMEOUT = max(60.0, _env_float("EITAA_BRIDGE_LOGIN_TIMEOUT", 900.0))
 SESSION_CHECK_INTERVAL = 30.0
@@ -506,6 +509,43 @@ JS_INSTALL = r"""
       if (recent.length) recent.forEach(consider);
     }
     return { ids: Array.from(ids), roles };
+  };
+
+  // Read the platform's banned (kicked) and restricted (limited) participant
+  // lists so Herby can match its own ban/restriction lists to the group's.
+  // Best-effort: a filter the fork does not support simply returns an empty list.
+  bridge.getModerationLists = async (peerId) => {
+    const m = mgr();
+    const chatId = -peerId;
+    const collect = async (filter) => {
+      const users = {};
+      try {
+        const res = await Promise.race([
+          m.appProfileManager.getParticipants({ id: chatId, filter, limit: 200 }),
+          new Promise(resolve => setTimeout(() => resolve(null), 8000)),
+        ]);
+        for (const p of ((res && res.participants) || [])) {
+          const uid = p && (p.user_id != null ? p.user_id : (p.id != null ? p.id : p.userId));
+          if (uid === null || uid === undefined) continue;
+          users[String(uid)] = {
+            id: String(uid),
+            username: p.username || null,
+            name: [p.first_name, p.last_name].filter(Boolean).join(' ') || null,
+          };
+        }
+        return { ok: true, users: Object.values(users) };
+      } catch (e) {
+        return { ok: false, users: [], error: String((e && e.message) || e) };
+      }
+    };
+    const banned = await collect({ _: 'channelParticipantsKicked' });
+    const restricted = await collect({ _: 'channelParticipantsBanned' });
+    return {
+      ok: banned.ok || restricted.ok,
+      banned: banned.users,
+      restricted: restricted.users,
+      error: banned.error || restricted.error || null,
+    };
   };
 
   bridge.getMsg = async (peerId, rawMid) => {
@@ -1676,6 +1716,7 @@ JS_LOGIN = "() => window.__herbyBridge.loginState()"
 JS_DIALOGS = "(limit) => window.__herbyBridge.listDialogs(limit)"
 JS_CHAT = "(peerId) => window.__herbyBridge.getChat(peerId)"
 JS_ADMINS = "(peerId) => window.__herbyBridge.getAdmins(peerId)"
+JS_MODERATION_LISTS = "(peerId) => window.__herbyBridge.getModerationLists(peerId)"
 JS_POLL = "(arg) => window.__herbyBridge.pollPeer(arg)"
 JS_SEND = "(arg) => window.__herbyBridge.sendText(arg)"
 JS_PHOTO = "(arg) => window.__herbyBridge.sendPhoto(arg)"
@@ -1820,6 +1861,8 @@ class BridgeRunner:
                     str(value.get("last_heartbeat_at")),
                     str(value.get("heartbeat_ok")),
                     str(value.get("heartbeat_error")),
+                    str(value.get("self_is_admin")),
+                    str(value.get("moderation_lists_at")),
                 )
                 for key, value in (self.state.get("groups") or {}).items()
                 if isinstance(value, dict)
@@ -2852,6 +2895,44 @@ class BridgeRunner:
         gstate["chat_title"] = chat.get("title") or gstate.get("chat_title")
         gstate["admin_count"] = len(admin_ids)
         gstate["last_poll_at"] = _now_iso()
+
+        # Whenever Herby's own account is an admin of this group, read the
+        # platform's banned/restricted lists so the backend can match its own
+        # ban/restriction lists to the group's (first read on becoming admin,
+        # then refreshed at most every MODERATION_RESYNC seconds).
+        self_id = str(self.self_id or "")
+        was_admin = bool(gstate.get("self_is_admin"))
+        self_is_admin = bool(self_id) and self_id in admin_ids
+        gstate["self_is_admin"] = self_is_admin
+        if self_is_admin:
+            synced_at = gstate.get("moderation_lists_at")
+            stale = True
+            if isinstance(synced_at, str) and synced_at:
+                try:
+                    stale = (time.time() - datetime.fromisoformat(synced_at).timestamp()) >= MODERATION_RESYNC
+                except Exception:
+                    stale = True
+            if (not was_admin) or stale:
+                try:
+                    res = await self.js(JS_MODERATION_LISTS, peer_id)
+                except Exception as exc:
+                    res = {"ok": False, "error": str(exc)}
+                res = self._norm_js_result(res)
+                if isinstance(res, dict):
+                    gstate["moderation_lists"] = {
+                        "ok": bool(res.get("ok")),
+                        "banned": res.get("banned") or [],
+                        "restricted": res.get("restricted") or [],
+                        "error": res.get("error"),
+                    }
+                    gstate["moderation_lists_at"] = _now_iso()
+                    logger.info(
+                        "Moderation lists group=%s peer=%s banned=%d restricted=%d",
+                        group_id,
+                        peer_id,
+                        len(gstate["moderation_lists"]["banned"]),
+                        len(gstate["moderation_lists"]["restricted"]),
+                    )
 
         cursor_key = f"{group_id}:{peer_id}"
         cursor = to_int(self.cursors.get(cursor_key))

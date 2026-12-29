@@ -270,6 +270,23 @@
   <summary>🚨 امنیت، ضداسپم و پاک‌سازی</summary>
   <p class="muted" style="margin-top:10px;">تنظیمات امنیتی گروه و پاک‌سازی پیام‌های دسته‌ای با تأیید صریح.</p>
   <div class="grid" id="securitySettingsGrid"></div>
+  <div class="row" style="margin-top:12px; align-items:flex-end; flex-wrap:wrap;">
+    <div class="field" style="flex:1; min-width:160px;">
+      <label for="warnLimitInput">سقف اخطار (تعداد)</label>
+      <input id="warnLimitInput" type="number" min="1" value="3">
+    </div>
+    <div class="field" style="flex:1.4; min-width:210px;">
+      <label for="warnActionSelect">اقدام هنگام رسیدن به سقف اخطار</label>
+      <select id="warnActionSelect">
+        <option value="ban">⛔ بن (حذف کامل)</option>
+        <option value="kick">🚪 اخراج</option>
+        <option value="mute">🔇 سکوت موقت</option>
+        <option value="none">🚫 هیچ (فقط هشدار)</option>
+      </select>
+    </div>
+    <button class="btn" onclick="saveSecurity(this)">💾 ذخیره سقف اخطار</button>
+  </div>
+  <div id="warnAlert" class="alert"></div>
   <div class="actions" style="margin-top:12px; flex-wrap: wrap;">
     <button class="btn" onclick="saveSecurity(this)">💾 ذخیره تنظیمات امنیت</button>
     <button class="btn btn-outline" onclick="loadSecurity(this)">🔄 بروزرسانی</button>
@@ -424,6 +441,13 @@
     <div class="field" style="flex:1; min-width: 150px;">
       <label for="aiPrefix">پیشوند</label>
       <input id="aiPrefix" placeholder="هرمی">
+    </div>
+    <div class="field" style="flex:1.8; min-width: 200px;">
+      <label for="aiSelfProtect">🛡 محافظت از هربی</label>
+      <select id="aiSelfProtect">
+        <option value="true" {% if chatbot.self_protect %}selected{% endif %}>✅ بله (اخراج/سکوت/بن هربی ممنوع)</option>
+        <option value="false" {% if not chatbot.self_protect %}selected{% endif %}>⛔️ خیر</option>
+      </select>
     </div>
     <div class="actions" style="margin-top:2px;">
       <button class="btn" onclick="saveAiConfig(this)">💾 ذخیره</button>
@@ -1201,7 +1225,9 @@
   async function saveSecurity(btn) {
     if (btn) btn.disabled = true;
     try {
-      const res = await apiFetch(`/api/groups/{{ group.id }}/features/security`, { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({}) });
+      const warnLimit = parseInt(document.getElementById("warnLimitInput").value) || 3;
+      const warnAction = document.getElementById("warnActionSelect").value;
+      const res = await apiFetch(`/api/groups/{{ group.id }}/features/security`, { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ warn_limit: warnLimit, warn_action: warnAction }) });
       const data = await readJson(res);
       showAlert("securityAlert", "✅ تنظیمات ذخیره شد.", "ok");
     } catch (err) { showAlert("securityAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
@@ -1212,6 +1238,11 @@
     try {
       const res = await apiFetch(`/api/groups/{{ group.id }}/features/security`);
       const data = await readJson(res);
+      const sec = (data && data.settings) || {};
+      const li = document.getElementById("warnLimitInput");
+      const ac = document.getElementById("warnActionSelect");
+      if (li && sec.warn_limit !== undefined) li.value = sec.warn_limit;
+      if (ac && sec.warn_action) ac.value = sec.warn_action;
       document.getElementById("securitySettingsGrid").innerHTML = "<p class='muted'>تنظیمات безопасности بارگذاری شد.</p>";
     } catch (err) { showAlert("securityAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
   }
@@ -1274,9 +1305,11 @@
     const adminOnly = document.getElementById("aiAdminOnly").value === "true";
     const trigger = document.getElementById("aiTrigger").value;
     const prefix = document.getElementById("aiPrefix").value.trim();
+    const selfProtectEl = document.getElementById("aiSelfProtect");
+    const selfProtect = selfProtectEl ? selfProtectEl.value === "true" : true;
     if (btn) btn.disabled = true;
     try {
-      const res = await apiFetch(`/api/groups/{{ group.id }}/ai/config`, { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ enabled, ai_enabled: ai, commands_enabled: cmds, admin_only_commands: adminOnly, trigger, prefix }) });
+      const res = await apiFetch(`/api/groups/{{ group.id }}/ai/config`, { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ enabled, ai_enabled: ai, commands_enabled: cmds, admin_only_commands: adminOnly, trigger, prefix, self_protect: selfProtect }) });
       const data = await readJson(res);
       showAlert("aiAlert", "✅ تنظیمات AI ذخیره شد.", "ok");
     } catch (err) { showAlert("aiAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
