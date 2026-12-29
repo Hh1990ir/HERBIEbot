@@ -3408,8 +3408,8 @@ def test_pv_done_message_only_after_all_sent(tmp_path, monkeypatch, db_factory):
 
 
 def test_pv_topic_search_asks_kind_then_lists(tmp_path, monkeypatch, db_factory):
-    """A topic (no link) is searched on YouTube; the bot then asks shorts vs.
-    long and lists the matching posts for download."""
+    """A topic (no link) is searched on YouTube; the bot asks shorts vs. long,
+    then the range, searches for that many, and lists the matches to choose."""
 
     from app.bot.services import private_chat as pv
     from app.bot.services import pv_downloader
@@ -3434,6 +3434,7 @@ def test_pv_topic_search_asks_kind_then_lists(tmp_path, monkeypatch, db_factory)
             entries = [e for e in mixed if not e["is_short"]]
         else:
             entries = mixed
+        entries = entries[:limit]
         return {
             "ok": True, "kind": "playlist", "title": f"نتایج جستجو: {_query}",
             "extractor": "ytsearch", "entries": entries,
@@ -3463,14 +3464,91 @@ def test_pv_topic_search_asks_kind_then_lists(tmp_path, monkeypatch, db_factory)
             assert req.source_kind == "search"
             assert req.source_ref == "سرودهای حماسی"
             assert calls and calls[0]["query"] == "سرودهای حماسی"
+            calls.clear()
 
-            # Pick «فقط شورت» -> the search re-runs filtered to shorts and lists them.
+            # Pick «فقط شورت» -> the range is asked BEFORE the search runs.
             reply2, intent2 = await pv._handle_download_menu(db, contact, req, "1")
-            assert intent2 == "download_count_menu"
+            assert intent2 == "download_range_menu"
+            assert "نتایج یوتیوب" in reply2 and "سرودهای حماسی" in reply2
+            assert calls == []  # no search yet at the kind step
+
+            # Range «20» -> search runs for exactly that many (filtered to shorts),
+            # then the matching results are listed for selection.
+            reply3, intent3 = await pv._handle_download_menu(db, contact, req, "20")
+            assert intent3 == "download_selection_menu"
+            assert req.status == "awaiting_selection"
+            assert calls and calls[-1]["kind"] == "short" and calls[-1]["limit"] == 20
             entries = pv._request_entries(req)
             assert entries and all(e["is_short"] for e in entries)
-            assert calls[-1]["kind"] == "short"
-            assert len(entries) == 2
+            assert (req.entries or {}).get("window") == [1, 2]
+            assert "نتایج بازهٔ 1 تا 2" in reply3
+            assert "شورت یک" in reply3 and "شورت دو" in reply3
+
+            # Select all from the range -> quality menu; both shorts chosen.
+            _, intent4 = await pv._handle_download_menu(db, contact, req, "همه")
+            assert intent4 == "download_quality_menu"
+            chosen = (req.entries or {}).get("chosen") or []
+            assert [c["title"] for c in chosen] == ["شورت یک", "شورت دو"]
+
+    asyncio.run(scenario())
+
+
+def test_pv_topic_search_range_lists_requested_count(tmp_path, monkeypatch, db_factory):
+    """A topic search honours an explicit range: it searches for that many
+    results and lists exactly that window, capped at the real search limit."""
+
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    calls = []
+
+    async def _search(_query, *, limit=8, kind=None):
+        calls.append({"limit": limit, "kind": kind})
+        entries = [
+            {
+                "index": i, "id": f"v{i}", "url": f"https://youtu.be/v{i}",
+                "title": f"نتیجه {i}", "duration": 60, "is_short": False,
+            }
+            for i in range(1, limit + 1)
+        ]
+        return {"ok": True, "kind": "playlist", "title": f"نتایج: {_query}", "entries": entries}
+
+    monkeypatch.setattr(pv_downloader, "search", _search)
+    user = f"78{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            _, intent = await pv._start_download_request(
+                db, contact, "مستندهای فضایی", await pv.get_settings_row(db)
+            )
+            assert intent == "download_kind_menu"
+            req = await pv._active_download_request(db, contact)
+            calls.clear()
+
+            _, intent = await pv._handle_download_menu(db, contact, req, "2")  # long
+            assert intent == "download_range_menu"
+
+            # «10 تا 30» -> fetch 30 results; the window is exactly 10..30.
+            reply, intent = await pv._handle_download_menu(db, contact, req, "10 تا 30")
+            assert intent == "download_selection_menu"
+            assert calls and calls[-1]["limit"] == 30
+            assert (req.entries or {}).get("window") == list(range(10, 31))
+            assert "نتایج بازهٔ 10 تا 30" in reply
+
+            # A range past the search cap is capped honestly: search for 40 max.
+            await pv._handle_download_menu(db, contact, req, "قبلی")  # back to range
+            _, intent = await pv._handle_download_menu(db, contact, req, "500 تا 600")
+            assert intent == "download_selection_menu"
+            assert calls[-1]["limit"] == pv._SEARCH_MAX_RESULTS
+            window = (req.entries or {}).get("window") or []
+            assert window == list(range(1, pv._SEARCH_MAX_RESULTS + 1))
 
     asyncio.run(scenario())
 

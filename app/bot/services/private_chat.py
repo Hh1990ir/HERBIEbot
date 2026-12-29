@@ -1133,9 +1133,10 @@ def _download_intro_text() -> str:
         "🎬 راهنمای دانلود رسانه\n"
         "می‌توانی یکی از این دو کار را انجام دهی:\n"
         "۱) فقط «موضوع/نام» را بفرست (مثلاً «سرودهای حماسی») تا در یوتیوب برایت جست‌وجو کنم؛ "
-        "سپس می‌پرسم شورت می‌خواهی یا ویدیوی بلند و همان‌ها را لیست می‌کنم.\n"
+        "سپس می‌پرسم شورت می‌خواهی یا ویدیوی بلند، بعد بازهٔ نتایج را می‌پرسم، به همان "
+        "تعداد جست‌وجو می‌کنم و فهرست را نشانت می‌دهم.\n"
         "۲) یا «لینک کانال/پست» را همراه با پلتفرم بفرست (یوتیوب یا اینستاگرام) تا پست‌هایش را بیاورم.\n"
-        "سپس نوع محتوا (شورت/بلند)، تعداد پست‌ها، کیفیت و بقیهٔ گزینه‌ها را می‌پرسم."
+        "سپس نوع محتوا (شورت/بلند)، بازه/تعداد پست‌ها، کیفیت و بقیهٔ گزینه‌ها را می‌پرسم."
     )
 
 
@@ -1194,9 +1195,37 @@ def _count_menu_text(request: PvDownloadRequest) -> str:
 # user picks which ones to download (keeps the message under Eitaa's limit).
 _WINDOW_PREVIEW_LIMIT = 50
 
+# A topic search cannot return an unbounded number of posts; yt-dlp's flat
+# search is capped (see ``pv_downloader.search``).  The range step for a search
+# is therefore limited to this many results and says so honestly.
+_SEARCH_MAX_RESULTS = 40
+
+
+def _search_range_menu_text(request: PvDownloadRequest) -> str:
+    """Range step for a **topic search** (no channel link) — ask how many of the
+    matching results the user wants before the bot searches that many."""
+
+    topic = str(request.source_ref or "").strip()
+    entries = _request_entries(request)
+    found = len(entries)
+    kind = str((request.entries or {}).get("kind") or "")
+    kind_label = {"short": "شورت", "long": "ویدیوی بلند"}.get(kind, "همه")
+    lines = [
+        f"🎯 مرتبط‌ترین نتایج یوتیوب برای «{topic}» ({kind_label}):",
+        f"در جست‌وجوی اولیه {found} مورد پیدا کردم (هر جست‌وجو حداکثر {_SEARCH_MAX_RESULTS} نتیجه).",
+        "چند نتیجه یا کدام بازه را می‌خواهی؟ مثال: «20» یعنی ۲۰ نتیجهٔ اول؛ "
+        "«10 تا 30» یعنی نتایج ۱۰ تا ۳۰؛ «همه» یعنی همه.",
+        "به تعداد بازه‌ای که بدهی همان‌ها را از یوتیوب می‌آورم و فهرست می‌کنم تا انتخاب کنی. "
+        "برای لغو «لغو».",
+    ]
+    return "\n".join(lines)
+
 
 def _range_menu_text(request: PvDownloadRequest) -> str:
     """Ask the user to pick the post range (window) before the list is shown."""
+
+    if getattr(request, "source_kind", None) == "search":
+        return _search_range_menu_text(request)
 
     entries = _request_entries(request)
     total = len(entries)
@@ -1366,7 +1395,8 @@ def _window_list_text(request: PvDownloadRequest, window: List[int]) -> str:
     if not shown:
         return _range_menu_text(request)
     lo, hi = min(shown), max(shown)
-    lines = [f"📋 پست‌های بازهٔ {lo} تا {hi} ({len(shown)} مورد):"]
+    label = "نتایج بازهٔ" if getattr(request, "source_kind", None) == "search" else "پست‌های بازهٔ"
+    lines = [f"📋 {label} {lo} تا {hi} ({len(shown)} مورد):"]
     for abs_idx in shown[: _WINDOW_PREVIEW_LIMIT]:
         lines.append(_entry_line(abs_idx, entries[abs_idx - 1]))
     if len(shown) > _WINDOW_PREVIEW_LIMIT:
@@ -1891,7 +1921,8 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
     lines.append(
         "مثال دانلود: «پست‌های https://www.youtube.com/@Kanal رو دانلود کن، بخش Shorts» یا "
         "«دانلود https://youtu.be/XXXX» یا «پست‌های اینستاگرام https://instagram.com/Page». "
-        "برای لغو کار جاری «لغو» را بفرست."
+        "برای جست‌وجوی موضوعی فقط موضوع را بفرست (مثلاً «تریلرهای جدید») تا در یوتیوب "
+        "جست‌وجو کنم. برای لغو کار جاری «لغو» را بفرست."
     )
     if bool(getattr(settings_row, "downloader_enabled", False)) and bool(settings.PV_DOWNLOADER_ENABLED):
         lines.append(
@@ -2134,8 +2165,12 @@ async def _start_download_request(
         request.status = "awaiting_quality"
         return (_with_intro(_quality_menu_text(plan_max_height)), "download_quality_menu")
     if kind_hint:
-        if feats.get("posting_ranges") and url:
-            await _prepare_range_entries(request, kind_hint)
+        if feats.get("posting_ranges") and (url or request.source_kind == "search"):
+            # Range-first for a channel link *or* a topic search: for a link the
+            # whole channel is enumerated; for a topic the search itself runs at
+            # the range step for the exact number the user asks for.
+            if url:
+                await _prepare_range_entries(request, kind_hint)
             request.status = "awaiting_range"
             return (_with_intro(_range_menu_text(request)), "download_range_menu")
         request.status = "awaiting_count"
@@ -2578,6 +2613,13 @@ async def _handle_download_menu(
                 except (TypeError, ValueError):
                     pass
         elif request.source_kind == "search" and source_ref:
+            if feats.get("posting_ranges"):
+                # Range-first for a topic search: ask how many results the user
+                # wants, then run the search for exactly that many at the range
+                # step (nothing is fetched twice).
+                _record_stage(request)
+                request.status = "awaiting_range"
+                return (_range_menu_text(request), "download_range_menu")
             resolved = await pv_downloader.search(
                 source_ref,
                 kind=kind,
@@ -2616,6 +2658,57 @@ async def _handle_download_menu(
         request.status = "awaiting_count"
         return (_count_menu_text(request), "download_count_menu")
     if request.status == "awaiting_range":
+        if request.source_kind == "search" and request.source_ref:
+            # A topic search: fetch exactly as many matching results as the
+            # range asks for (capped at the real search limit), then list them.
+            topic = str(request.source_ref)
+            kind = str((request.entries or {}).get("kind") or "")
+            if kind not in ("short", "long"):
+                kind = ""
+            need = _requested_end(text, len(entries))
+            if need <= 0:
+                need = max(1, len(entries))
+            need = min(need, _SEARCH_MAX_RESULTS)
+            try:
+                resolved = await pv_downloader.search(topic, kind=kind or None, limit=need)
+            except Exception:  # noqa: BLE001 - never break the form on a search error
+                resolved = {"ok": False}
+            if not resolved.get("ok"):
+                return (
+                    "⚠️ "
+                    + str(resolved.get("message") or "جست‌وجوی موضوع ناموفق بود؛ دوباره تلاش کن."),
+                    "download_probe_failed",
+                )
+            found = [e for e in (resolved.get("entries") or []) if isinstance(e, dict)]
+            if not found:
+                label = "شورت" if kind == "short" else ("ویدیوی بلند" if kind == "long" else "این نوع")
+                return (
+                    f"⚠️ برای {label} نتیجه‌ای پیدا نشد؛ موضوع یا نوع دیگری را امتحان کن.",
+                    "download_kind_empty",
+                )
+            request.entries = dict(request.entries or {})
+            request.entries["entries"] = found
+            request.total_items = len(found)
+            if resolved.get("title"):
+                request.source_title = resolved.get("title")
+            entries = found
+            window = _resolve_window(text, len(entries))
+            if not window:
+                if need > 0:
+                    # The requested numbers reach past what a single search can
+                    # return; list every result we genuinely fetched (never
+                    # invent entries beyond the cap).
+                    window = list(range(1, len(entries) + 1))
+                else:
+                    return (
+                        f"بازهٔ معتبری داده نشد. برای این موضوع {len(entries)} نتیجه آمده "
+                        f"(حداکثر {_SEARCH_MAX_RESULTS}). مثلاً «20» یا «همه». برای لغو «لغو».",
+                        "download_range_invalid",
+                    )
+            request.entries["window"] = window
+            _record_stage(request)
+            request.status = "awaiting_selection"
+            return (_window_list_text(request, window), "download_selection_menu")
         # A range like «500 تا 600» may reach past what the first probe fetched
         # (capped at PV_DOWNLOAD_MAX_ITEMS); enumerate enough of the channel
         # before listing the window so the numbers are real, never invented.
