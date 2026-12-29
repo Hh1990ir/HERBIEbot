@@ -1962,6 +1962,63 @@ def test_pv_download_item_player_client_fallback(tmp_path, monkeypatch):
     assert "کوکی" in failed["message"] and "bot" in failed["raw_error"].casefold()
 
 
+def test_pv_subtitle_429_never_fails_media(tmp_path, monkeypatch):
+    """YouTube's auto-translated subtitle 429 (yt-dlp #13831) must not fail the
+    media download: ``--ignore-errors`` keeps yt-dlp going and, defensively, a
+    subtitle-only error with the media already on disk is treated as success."""
+
+    from app.bot.services import pv_downloader
+
+    sub_error = (
+        "ERROR: Unable to download video subtitles for 'fa': "
+        "HTTP Error 429: Too Many Requests"
+    )
+    # The subtitle failure is classified and explained honestly.
+    assert pv_downloader.is_subtitle_error(sub_error) is True
+    assert pv_downloader.classify_ytdlp_error(sub_error) == "subtitle"
+    explain = pv_downloader.explain_download_error(sub_error)
+    assert "زیرنویس" in explain and "ویدیو" in explain
+
+    # Subtitle requests carry --ignore-errors (and an optional --sleep-subtitles).
+    monkeypatch.setattr(pv_downloader.settings, "PV_DOWNLOAD_SLEEP_SUBTITLES", 0, raising=False)
+    plain = pv_downloader.download_command(
+        "https://youtu.be/abc", "o.%(ext)s", quality="best", subtitle_lang="fa"
+    )
+    assert "--ignore-errors" in plain
+    assert "--sleep-subtitles" not in plain
+    monkeypatch.setattr(pv_downloader.settings, "PV_DOWNLOAD_SLEEP_SUBTITLES", 60, raising=False)
+    slept = pv_downloader.download_command(
+        "https://youtu.be/abc", "o.%(ext)s", quality="best", subtitle_lang="fa"
+    )
+    idx = slept.index("--sleep-subtitles")
+    assert slept[idx + 1] == "60.0" or slept[idx + 1].startswith("60")
+    # No subtitle request -> no subtitle-only flags.
+    no_sub = pv_downloader.download_command(
+        "https://youtu.be/abc", "o.%(ext)s", quality="best"
+    )
+    assert "--ignore-errors" not in no_sub and "--write-auto-subs" not in no_sub
+
+    # A subtitle-only failure that left the media on disk is reported as success.
+    folder = tmp_path / "dl" / "req1"
+    monkeypatch.setattr(pv_downloader.settings, "PV_DOWNLOAD_DIR", str(tmp_path / "dl"), raising=False)
+
+    async def subtitle_fail(args, *, timeout, sleep=False, token=None):
+        folder.mkdir(parents=True, exist_ok=True)
+        (folder / "abc.mp4").write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+        return 1, "", sub_error
+
+    monkeypatch.setattr(pv_downloader, "_run", subtitle_fail)
+    res = asyncio.run(
+        pv_downloader.download_item(
+            {"url": "https://youtu.be/abc", "id": "abc", "title": "t"},
+            quality="best",
+            caption_lang="fa",
+            request_id="req1",
+        )
+    )
+    assert res["ok"] is True and Path(res["path"]).exists()
+
+
 # ---------------------------------------------------------------------------
 # Mid-flight download cancellation (chat + dashboard)
 # ---------------------------------------------------------------------------

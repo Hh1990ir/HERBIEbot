@@ -1181,6 +1181,18 @@ def download_command(
     args += ["-o", outtmpl, "--write-info-json"]
     if subtitle_lang in {"fa", "en"}:
         args += ["--write-auto-subs", "--write-subs", "--sub-langs", subtitle_lang]
+        # yt-dlp raises a *fatal* ``DownloadError`` when a subtitle request fails
+        # (see YoutubeDL._write_subtitles) — YouTube answers auto-*translated*
+        # captions with "HTTP Error 429: Too Many Requests" (yt-dlp issue
+        # #13831).  ``--ignore-errors`` downgrades that to a warning so the media
+        # still downloads; a genuine media error still exits non-zero because
+        # yt-dlp sets its download return code on real errors.
+        args += ["--ignore-errors"]
+        sleep_subs = float(getattr(settings, "PV_DOWNLOAD_SLEEP_SUBTITLES", 0) or 0)
+        if sleep_subs > 0:
+            # Maintainer-documented workaround for the auto-sub 429: wait before
+            # fetching the subtitles (fresh cookies are passed by ``_run``).
+            args += ["--sleep-subtitles", str(sleep_subs)]
     ffmpeg = ffmpeg_path()
     if ffmpeg:
         args += ["--ffmpeg-location", ffmpeg]
@@ -1335,6 +1347,16 @@ _COOKIE_COPY_MARKERS = (
     "could not copy the cookie database",
     "could not copy cookie database",
 )
+# yt-dlp issue #13831: YouTube rate-limits auto-*translated* subtitle requests
+# with "HTTP Error 429: Too Many Requests".  A subtitle-only failure must never
+# fail the media download.
+_SUBTITLE_MARKERS = (
+    "unable to download video subtitles",
+    "unable to download subtitles",
+    "unable to download automatic captions",
+    "unable to download video automatic captions",
+    "unable to download closed captions",
+)
 
 
 def _matches(text: str, markers: Tuple[str, ...]) -> bool:
@@ -1358,6 +1380,12 @@ def is_cookie_copy_error(text: Any) -> bool:
     """True for yt-dlp's "Could not copy <browser> cookie database" (issue #7271)."""
 
     return _matches(str(text or ""), _COOKIE_COPY_MARKERS)
+
+
+def is_subtitle_error(text: Any) -> bool:
+    """True for a subtitle-only download failure (e.g. the auto-sub HTTP 429)."""
+
+    return _matches(str(text or ""), _SUBTITLE_MARKERS)
 
 
 def is_retryable_download_error(text: Any) -> bool:
@@ -1384,6 +1412,8 @@ def classify_ytdlp_error(text: Any) -> str:
         return "forbidden"
     if is_format_error(raw):
         return "format_unavailable"
+    if is_subtitle_error(raw):
+        return "subtitle"
     if _matches(raw, _GEO_MARKERS):
         return "geo_restricted"
     if _matches(raw, _UNAVAILABLE_MARKERS):
@@ -1438,6 +1468,12 @@ def explain_download_error(text: Any) -> str:
         return (
             "⚠️ کیفیت درخواستی برای این ویدیو در دسترس نبود (حتی با فرمت جایگزین). "
             "کیفیت پایین‌تری انتخاب کن یا کوکی‌ها را تنظیم کن."
+        )
+    if category == "subtitle":
+        return (
+            "ℹ️ زیرنویس این ویدیو دانلود نشد (یوتیوب برای زیرنویس‌های خودکارِ ترجمه‌شده "
+            "محدودیت ۴۲۹ می‌گذارد؛ yt-dlp issue #13831). خودِ ویدیو بدون مشکل دانلود "
+            "می‌شود و ادامه می‌دهم؛ فقط متن زیرنویس برای کپشن هوشمند در دسترس نیست."
         )
     if category == "geo_restricted":
         return "⚠️ این محتوا در منطقه/کشور سرور در دسترس نیست (محدودیت جغرافیایی)."
@@ -1543,6 +1579,10 @@ async def download_item(
         raw_text = (err or out or "").strip()
         if raw_text == "cancelled" or (key and key in _CANCELLED_TOKENS):
             return {"ok": False, "error": "cancelled", "message": "دانلود لغو شد."}
+        if is_subtitle_error(raw_text):
+            # Subtitle-only failure (YouTube auto-sub 429); another player client
+            # would not help, and the media itself is unaffected.
+            break
         # Only bot-check/403/format failures are worth another player client.
         if not is_retryable_download_error(raw_text) and not is_rate_limit_error(raw_text):
             break
@@ -1574,6 +1614,19 @@ async def download_item(
                 entry = {**entry, "title": custom.get("title")}
         else:
             custom_note = str(custom.get("message") or "").strip()
+    if code != 0 and custom_path is None and is_subtitle_error(raw_text):
+        # A subtitle-only failure must never fail the media download: the video
+        # may already be on disk (yt-dlp issue #13831).  ``--ignore-errors`` in
+        # ``download_command`` normally keeps the exit code 0 in this case, but
+        # keep the guarantee even if yt-dlp's behaviour changes.
+        present = _find_downloaded_file(folder, source_id)
+        if present is not None:
+            logger.info(
+                "Subtitle download failed for %s but the media file is present; continuing.",
+                url,
+            )
+            raw_text = ""
+            code = 0
     if code != 0 and custom_path is None:
         if is_rate_limit_error(raw_text):
             # Keep the raw provider text so the rate-limit retry scheduler works.

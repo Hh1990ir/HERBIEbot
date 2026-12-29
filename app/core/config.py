@@ -239,6 +239,13 @@ class Settings(BaseSettings):
     # retried inside yt-dlp before the download is given up.
     PV_DOWNLOAD_SLEEP_REQUESTS: float = Field(1.0, ge=0, le=60)
     PV_DOWNLOAD_SLEEP_INTERVAL: float = Field(1.0, ge=0, le=120)
+    # Subtitle requests — especially YouTube auto-*translated* captions — are
+    # frequently rate-limited with "HTTP Error 429: Too Many Requests".  The
+    # yt-dlp maintainers' documented fixes are fresh cookies (already passed by
+    # ``_common_args``) and/or sleeping ~60 s before fetching the auto-subs.
+    # A subtitle failure never fails the media download regardless (see
+    # ``pv_downloader.download_item``); this only controls the optional wait.
+    PV_DOWNLOAD_SLEEP_SUBTITLES: float = Field(0.0, ge=0, le=600)
     PV_DOWNLOAD_RETRIES: int = Field(10, ge=0, le=50)
     PV_DOWNLOAD_FRAGMENT_RETRIES: int = Field(10, ge=0, le=50)
     # Optional extra yt-dlp remote components (e.g. "ejs:github") fetched when a
