@@ -10,7 +10,7 @@
     padding: 12px 14px; margin: 8px 0 14px; border-radius: 14px;
     background: rgba(124, 108, 255, 0.08); border: 1px solid rgba(124, 108, 255, 0.18);
   }
-  .sub-bulk select, .sub-bulk input, .sub-search, .data-cell-select {
+  .sub-bulk select, .sub-bulk input, .sub-search, .data-cell-select, .pv-token-edit input {
     background: #0d1330; color: var(--text); border: 1px solid rgba(124, 108, 255, 0.3);
     border-radius: 10px; padding: 8px 10px; font: inherit; font-size: 0.85rem;
   }
@@ -90,6 +90,12 @@
 <!-- ================================ PV TAB ================================ -->
 <div class="card sub-panel" id="subPanelPv" style="display:none;">
   <h2>🎬 پلن دانلودر و چت‌بات (یوزربه‌یوزر)</h2>
+  <p class="muted">
+    سقف دانلود (توکن) هر کاربر را همین‌جا مدیریت کن: «توکن باقی‌مانده» یعنی چند دانلود
+    تا سقف فعلی مانده، و در ستون «ویرایش توکن» می‌توانی عدد توکن را دستی ثبت کنی
+    (۰ = نامحدود)، با ➖/➕ کم و زیاد کنی، با ↺ به سقف پلن برگردانی یا با ۰ مصرف این ماه را صفر کنی.
+    ستون «سقف مصرف» نشان می‌دهد سقف فعلی از پلن می‌آید یا «مخصوص» این کاربر است.
+  </p>
   <div class="sub-bulk">
     <label class="muted" style="display:flex; align-items:center; gap:8px;">
       <input type="checkbox" id="subPvAll" onchange="subToggleAll('pv', this.checked)">
@@ -109,8 +115,11 @@
           <th>کاربر پیوی</th>
           <th>@یوزرنیم</th>
           <th>مصرف ماه</th>
+          <th>توکن باقی‌مانده</th>
+          <th>سقف مصرف</th>
           <th>پلن فعلی</th>
           <th>وضعیت</th>
+          <th>ویرایش توکن</th>
         </tr>
       </thead>
       <tbody id="subPvBody"></tbody>
@@ -145,6 +154,11 @@
   function planLabel(p) { return p ? (p.emoji + " " + p.name_fa + " — «" + p.title_fa + "»") : "—"; }
 
   function fillPlanSelects() {
+    // Preserve the active filter/selection so changing a plan never blanks or
+    // resets the list the admin is working with (the reported "list breaks when
+    // changing a plan" bug: rebuilding the filter <select> dropped its value).
+    var groupFilter = $("subGroupFilter") ? $("subGroupFilter").value : "";
+    var pvFilter = $("subPvFilter") ? $("subPvFilter").value : "";
     function options() {
       return GROUP_PLANS.map(function (p) {
         return "<option value='" + p.code + "'>" + escapeHtml(planLabel(p)) + "</option>";
@@ -155,6 +169,7 @@
       $("subGroupFilter").innerHTML = "<option value=''>همهٔ پلن‌ها</option>" + GROUP_PLANS.map(function (p) {
         return "<option value='" + p.code + "'>فقط " + escapeHtml(p.name_fa) + "</option>";
       }).join("");
+      if (groupFilter) $("subGroupFilter").value = groupFilter;
     }
     if ($("subPvBulkPlan")) $("subPvBulkPlan").innerHTML = PV_PLANS.map(function (p) {
       return "<option value='" + p.code + "'>" + escapeHtml(planLabel(p)) + "</option>";
@@ -163,6 +178,7 @@
       $("subPvFilter").innerHTML = "<option value=''>همهٔ پلن‌ها</option>" + PV_PLANS.map(function (p) {
         return "<option value='" + p.code + "'>فقط " + escapeHtml(p.name_fa) + "</option>";
       }).join("");
+      if (pvFilter) $("subPvFilter").value = pvFilter;
     }
   }
 
@@ -176,6 +192,35 @@
   function typeLabel(t) {
     var map = { supergroup: "👥 گروه", group: "👥 گروه", channel: "📢 کانال", private: "👤 خصوصی" };
     return map[t] || (t || "—");
+  }
+
+  function pvRemainingCell(c) {
+    var eff = c.effective_limit;
+    if (!eff) return "<span class='badge on'>♾ نامحدود</span>";
+    var rem = (typeof c.token_remaining === "number")
+      ? c.token_remaining : Math.max(0, eff - (c.posts_used || 0));
+    var cls = rem === 0 ? "off" : "info";
+    return "<span class='badge " + cls + "'>" + escapeHtml(String(rem) + " از " + String(eff)) + "</span>";
+  }
+
+  function pvCapCell(c) {
+    var eff = c.effective_limit;
+    var override = (c.download_limit_override === 0 || c.download_limit_override)
+      ? " <span class='badge info'>مخصوص</span>" : "";
+    return "<span dir='ltr'>" + escapeHtml(eff ? String(eff) : "♾") + "</span>" + override;
+  }
+
+  function pvTokenEditCell(c) {
+    var val = (c.effective_limit === 0 || c.effective_limit) ? String(c.effective_limit) : "";
+    var id = escapeHtml(c.id);
+    return "<div class='pv-token-edit' style='white-space:nowrap;'>" +
+      "<button type='button' class='btn btn-sm' data-pv-limit='" + id + "' data-pv-limit-action='decrease' title='کم کردن'>➖</button> " +
+      "<input type='number' min='0' value='" + escapeHtml(val) + "' data-pv-limit-input='" + id + "' title='عدد توکن (۰ = نامحدود)' style='width:68px;'> " +
+      "<button type='button' class='btn btn-sm' data-pv-limit='" + id + "' data-pv-limit-action='set' title='ثبت عدد'>✔</button> " +
+      "<button type='button' class='btn btn-sm' data-pv-limit='" + id + "' data-pv-limit-action='increase' title='زیاد کردن'>➕</button> " +
+      "<button type='button' class='btn btn-sm btn-outline' data-pv-limit='" + id + "' data-pv-limit-action='reset' title='بازگشت به سقف پلن'>↺</button> " +
+      "<button type='button' class='btn btn-sm btn-outline' data-pv-limit='" + id + "' data-pv-limit-action='reset_usage' title='صفرکردن مصرف این ماه'>۰</button>" +
+      "</div>";
   }
 
   function subRender(kind) {
@@ -213,17 +258,19 @@
       $("subPvBody").innerHTML = visible2.map(function (c) {
         var checked = selectedPv[c.id] ? " checked" : "";
         var used = c.posts_used || 0;
-        var limit = c.posts_limit || 0;
         return "<tr>" +
           "<td><input type='checkbox' data-cid='" + c.id + "'" + checked + " onchange=\"subToggleOne('pv','" + c.id + "', this.checked)\"></td>" +
           "<td><strong>" + escapeHtml(c.full_name || c.first_name || "—") + "</strong>" +
             "<div class='muted' style='font-size:.75rem;'>" + escapeHtml(String(c.user_id || "")) + "</div></td>" +
           "<td>" + (c.username ? "@" + escapeHtml(c.username) : "—") + "</td>" +
-          "<td>" + escapeHtml(String(used) + " / " + String(limit)) + "</td>" +
+          "<td dir='ltr'>" + escapeHtml(String(used)) + "</td>" +
+          "<td>" + pvRemainingCell(c) + "</td>" +
+          "<td>" + pvCapCell(c) + "</td>" +
           "<td>" + rowPlanSelect(PV_PLANS, c.plan, "subAssignPv('" + c.id + "', this.value)") + "</td>" +
           "<td>" + (c.blocked ? "<span class='badge off'>مسدود</span>" :
             (c.enabled ? "<span class='badge on'>فعال</span>" : "<span class='badge warn'>غیرفعال</span>")) +
             (c.plan_explicit ? "" : "<div class='muted' style='font-size:.75rem;'>پیش‌فرض</div>") + "</td>" +
+          "<td>" + pvTokenEditCell(c) + "</td>" +
           "</tr>";
       }).join("");
       $("subPvCount").textContent = "(" + CONTACTS.length + ")";
@@ -273,7 +320,7 @@
         body: JSON.stringify({ plan: plan, ids: [id] }),
       }));
       subShow("✅ " + (data.message || "پلن ثبت شد."), "ok");
-      await subReload();
+      await subReload(true);
     } catch (err) { subShow("❌ " + err.message, "err"); }
   }
 
@@ -285,8 +332,35 @@
         body: JSON.stringify({ plan: plan, ids: [id] }),
       }));
       subShow("✅ " + (data.message || "پلن ثبت شد."), "ok");
-      await subReload();
+      await subReload(true);
     } catch (err) { subShow("❌ " + err.message, "err"); }
+  }
+
+  async function subPvLimit(id, action, btn) {
+    var body = { action: action };
+    if (action === "set") {
+      var input = document.querySelector("input[data-pv-limit-input=\"" + id + "\"]");
+      var value = input ? parseInt(input.value, 10) : NaN;
+      if (isNaN(value) || value < 0) {
+        subShow("عدد توکن را درست وارد کن (۰ = نامحدود).", "err");
+        return;
+      }
+      body.value = value;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      await readJson(await apiFetch("/api/private/contacts/" + encodeURIComponent(id) + "/limit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }));
+      subShow(action === "set" ? "✅ عدد توکن این کاربر ثبت شد."
+        : (action === "reset" ? "✅ سقف توکن به سقف پلن بازگشت."
+          : (action === "reset_usage" ? "✅ مصرف این ماه صفر شد." : "✅ سقف توکن به‌روزرسانی شد.")), "ok");
+      await subReload(true);
+    } catch (err) {
+      subShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
   }
 
   async function subApplyBulk(kind, btn) {
@@ -339,6 +413,25 @@
   async function subRefresh(btn) {
     if (btn) btn.disabled = true;
     try { await subReload(); } finally { if (btn) btn.disabled = false; }
+  }
+
+  /* Per-user token controls (moved here from the PV page). */
+  var pvBody = $("subPvBody");
+  if (pvBody) {
+    pvBody.addEventListener("click", function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var id = target.getAttribute("data-pv-limit");
+      var action = target.getAttribute("data-pv-limit-action");
+      if (id && action) subPvLimit(id, action, target);
+    });
+    pvBody.addEventListener("keydown", function (event) {
+      if (event.key !== "Enter") return;
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var id = target.getAttribute("data-pv-limit-input");
+      if (id) { event.preventDefault(); subPvLimit(id, "set", target); }
+    });
   }
 
   fillPlanSelects();

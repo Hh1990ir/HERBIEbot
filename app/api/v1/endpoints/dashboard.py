@@ -3537,6 +3537,15 @@ async def _subscriptions_overview(db: AsyncSession) -> Dict[str, Any]:
         code = subscriptions_service.normalize_pv_plan(getattr(c, "subscription_plan", None))
         limit = subscriptions_service.pv_monthly_limit(c)
         used = int(usage.get(str(c.user_id), 0))
+        # A per-user quota reset must be honoured here too (same as the PV page)
+        # so the remaining-token figure never disagrees with enforcement.
+        reset_at = subscriptions_service.download_quota_reset_at(c)
+        if reset_at is not None:
+            used = await subscriptions_service.pv_posts_used_this_month(
+                db, c.user_id, since=reset_at
+            )
+        effective = subscriptions_service.effective_pv_monthly_limit(c)
+        remaining = None if not effective else max(0, int(effective) - used)
         contact_rows.append(
             {
                 "id": c.id,
@@ -3554,6 +3563,9 @@ async def _subscriptions_overview(db: AsyncSession) -> Dict[str, Any]:
                 "plan_title": subscriptions_service.PV_PLANS[code]["title_fa"],
                 "posts_used": used,
                 "posts_limit": limit,
+                "effective_limit": effective,
+                "download_limit_override": getattr(c, "download_limit_override", None),
+                "token_remaining": remaining,
             }
         )
 

@@ -205,6 +205,13 @@
       <button type="submit" class="btn">➕ افزودن به لیست سفید</button>
     </div>
   </form>
+  <div class="row" style="margin-top:12px; align-items:flex-end;">
+    <div class="field" style="flex:2; min-width:240px;">
+      <label for="pvContactSearch">جست‌وجوی کاربر پیوی</label>
+      <input type="search" id="pvContactSearch" placeholder="نام، @یوزرنیم یا شناسهٔ عددی…" oninput="pvFilterContacts()">
+    </div>
+    <span id="pvContactCount" class="muted" style="font-size:0.82rem;"></span>
+  </div>
   <div id="pvContactsWrap" class="table-wrap" style="margin-top:14px;">در حال بارگذاری…</div>
 </div>
 
@@ -336,6 +343,7 @@
 <script>
   var $ = function (id) { return document.getElementById(id); };
   var PV_LIMITS = (INITIAL && INITIAL.limits) || {};
+  var PV_CONTACTS = [];
 
   function pvShow(message, kind) { showAlert("pvAlert", message, kind); }
 
@@ -516,7 +524,6 @@
     var name = c.display_name || c.user_id;
     var uname = c.username ? ("@" + c.username) : "—";
     var tag = c.auto_discovered ? " <span class='badge info'>خودکار</span>" : "";
-    var limitNote = pvLimitCell(c);
     var actions =
       "<button class='btn btn-sm btn-outline' data-pv-toggle='" + escapeHtml(c.id) + "'>" +
       (c.enabled ? "⏸️ غیرفعال" : "▶️ فعال") + "</button> " +
@@ -528,42 +535,42 @@
       "<td dir='ltr'>" + escapeHtml(c.user_id) + "</td>" +
       "<td dir='ltr'>" + escapeHtml(uname) + "</td>" +
       "<td>" + status + "</td>" +
-      "<td>" + limitNote + "</td>" +
       "<td>" + escapeHtml(c.note || "—") + "</td>" +
       "<td>" + escapeHtml(pvFmt(c.last_message_at)) + "</td>" +
       "<td>" + actions + "</td></tr>";
   }
 
-  function pvLimitCell(c) {
-    var lim = c.effective_download_limit;
-    var used = (typeof c.used_this_month === "number") ? c.used_this_month : 0;
-    var label;
-    if (!lim) {
-      label = "♾ نامحدود";
-    } else {
-      label = used + " از " + lim;
-    }
-    var override = (c.download_limit_override === 0 || c.download_limit_override)
-      ? "<span class='badge info'>مخصوص</span>" : "";
-    return "<div dir='ltr' style='white-space:nowrap;'>" + escapeHtml(label) + " " + override + "</div>" +
-      "<div style='white-space:nowrap;margin-top:4px;'>" +
-      "<button class='btn btn-sm' data-pv-limit='" + escapeHtml(c.id) + "' data-pv-limit-action='decrease' title='کم کردن'>➖</button> " +
-      "<button class='btn btn-sm' data-pv-limit='" + escapeHtml(c.id) + "' data-pv-limit-action='increase' title='زیاد کردن'>➕</button> " +
-      "<button class='btn btn-sm btn-outline' data-pv-limit='" + escapeHtml(c.id) + "' data-pv-limit-action='reset' title='بازگشت به سقف پلن'>↺ سقف</button> " +
-      "<button class='btn btn-sm btn-outline' data-pv-limit='" + escapeHtml(c.id) + "' data-pv-limit-action='reset_usage' title='صفرکردن مصرف این ماه'>۰ مصرف</button>" +
-      "</div>";
-  }
-
   function pvRenderContacts(contacts) {
     contacts = contacts || [];
     var wrap = $("pvContactsWrap");
+    if (!wrap) return;
+    var q = ($("pvContactSearch") ? ($("pvContactSearch").value || "") : "").trim().toLowerCase();
+    var visible = q
+      ? contacts.filter(function (c) {
+          var hay = (String(c.display_name || "") + " " + String(c.username || "") + " " + String(c.user_id || "")).toLowerCase();
+          return hay.indexOf(q) >= 0;
+        })
+      : contacts;
+    if ($("pvContactCount")) {
+      $("pvContactCount").textContent = q
+        ? (visible.length + " از " + contacts.length + " کاربر")
+        : (contacts.length + " کاربر");
+    }
     if (!contacts.length) {
       wrap.innerHTML = "<p class='muted'>هنوز کاربری در لیست سفید نیست.</p>";
       return;
     }
-    var html = "<table><thead><tr><th>نام</th><th>شناسه</th><th>یوزرنیم</th><th>وضعیت</th><th>سقف دانلود</th><th>یادداشت</th><th>آخرین پیام</th><th>عملیات</th></tr></thead><tbody>";
-    contacts.forEach(function (c) { html += pvContactRow(c); });
+    if (!visible.length) {
+      wrap.innerHTML = "<p class='muted'>کاربری با این جست‌وجو پیدا نشد.</p>";
+      return;
+    }
+    var html = "<table><thead><tr><th>نام</th><th>شناسه</th><th>یوزرنیم</th><th>وضعیت</th><th>یادداشت</th><th>آخرین پیام</th><th>عملیات</th></tr></thead><tbody>";
+    visible.forEach(function (c) { html += pvContactRow(c); });
     wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  function pvFilterContacts() {
+    pvRenderContacts(PV_CONTACTS);
   }
 
   function pvRenderMessages(data) {
@@ -638,7 +645,8 @@
     INITIAL = data;
     pvRenderSettings(data.settings, data.limits);
     pvRenderDownloaderStatus(data.downloader);
-    pvRenderContacts(data.contacts);
+    PV_CONTACTS = data.contacts || [];
+    pvRenderContacts(PV_CONTACTS);
     pvRenderDownloads(data);
     pvRenderMessages(data);
     pvRenderBridge(data.bridge);
@@ -789,21 +797,6 @@
       var data = await readJson(await apiFetch("/api/private/plugins"));
       pvRenderPlugins(data);
     } catch (err) { /* keep old */ }
-  }
-
-  async function pvSetLimit(contactId, action, btn) {
-    if (btn) btn.disabled = true;
-    try {
-      await readJson(await apiFetch("/api/private/contacts/" + encodeURIComponent(contactId) + "/limit", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action: action }),
-      }));
-      pvShow("✅ سقف دانلود این کاربر به‌روزرسانی شد.", "ok");
-      await pvRefresh();
-    } catch (err) {
-      pvShow("❌ " + err.message, "err");
-    } finally { if (btn) btn.disabled = false; }
   }
 
   async function pvRefresh(btn) {
@@ -968,13 +961,7 @@
       var toggleId = target.getAttribute("data-pv-toggle");
       var blockId = target.getAttribute("data-pv-block");
       var deleteId = target.getAttribute("data-pv-delete");
-      var limitId = target.getAttribute("data-pv-limit");
-      var limitAction = target.getAttribute("data-pv-limit-action");
       var tr = target.closest ? target.closest("tr") : null;
-      if (limitId && limitAction) {
-        pvSetLimit(limitId, limitAction, target);
-        return;
-      }
       if (toggleId) {
         var currentlyOn = tr && tr.querySelector(".badge.on");
         target.disabled = true;

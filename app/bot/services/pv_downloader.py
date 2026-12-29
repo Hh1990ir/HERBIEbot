@@ -2681,12 +2681,42 @@ async def _notify(db: AsyncSession, request: PvDownloadRequest, text: str) -> No
         logger.debug("PV download notify failed: %s", exc)
 
 
+async def _remaining_quota_note(db: AsyncSession, request: PvDownloadRequest) -> str:
+    """A short Persian line with the user's remaining download tokens (videos).
+
+    Computed from the real per-user cap (plan or override) and the real month
+    usage, so the number the user is told matches what is enforced next time.
+    """
+
+    try:
+        from app.models.private_chat import PrivateChatContact
+
+        contact = None
+        if request.contact_id:
+            contact = await db.get(PrivateChatContact, request.contact_id)
+        if contact is None:
+            return ""
+        limit = subscriptions.effective_pv_monthly_limit(contact)
+        if not limit:
+            return "♾ توکن دانلود شما نامحدود است."
+        used = await subscriptions.pv_posts_used_this_month(
+            db, contact.user_id, since=subscriptions.download_quota_reset_at(contact)
+        )
+        remaining = max(0, int(limit) - int(used))
+        return f"🔢 توکن دانلود باقی\u200cماندهٔ شما: {remaining} از {limit}"
+    except Exception as exc:  # pragma: no cover - never break the done notice
+        logger.debug("Remaining-quota note failed: %s", exc)
+        return ""
+
+
 async def _maybe_notify_done(db: AsyncSession, request: PvDownloadRequest) -> None:
     """Announce «all posts sent» exactly once, only when every item is really sent.
 
     This is the *only* place that claims the process finished; queued/pending
     items never trigger it, which is the user's "do not send the finish message
-    until all requested posts have been sent" requirement.
+    until all requested posts have been sent" requirement.  The user's remaining
+    download tokens/videos are appended so they always know their allowance
+    after a download finishes.
     """
 
     meta = dict(request.entries or {})
@@ -2709,12 +2739,14 @@ async def _maybe_notify_done(db: AsyncSession, request: PvDownloadRequest) -> No
     request.entries = meta
     target = _request_destination(request)
     target_note = "به گروه/کانال مقصد" if target else "به همین پیوی"
-    await _notify(
-        db,
-        request,
+    text = (
         f"✅ پایان فرایند ارسال: هر {len(items)} پست دانلود و با نتیجهٔ واقعی پل "
-        f"{target_note} ارسال شد.",
+        f"{target_note} ارسال شد."
     )
+    quota_note = await _remaining_quota_note(db, request)
+    if quota_note:
+        text += "\n" + quota_note
+    await _notify(db, request, text)
 
 
 

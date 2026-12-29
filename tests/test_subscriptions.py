@@ -115,6 +115,8 @@ def test_subscriptions_api_and_page(tmp_path, monkeypatch):
         page = client.get("/dashboard/subscriptions")
         assert page.status_code == 200
         assert "اشتراک" in page.text
+        # Token controls now live on the subscriptions page.
+        assert "توکن باقی" in page.text and "ویرایش توکن" in page.text
 
         data = client.get("/api/subscriptions").json()
         assert "group_plans" in data and "pv_plans" in data
@@ -216,6 +218,64 @@ def test_pv_assign_plan_and_quality_cap(tmp_path, monkeypatch):
         overview = client.get("/api/subscriptions").json()
         row = next(c for c in overview["contacts"] if c["id"] == contact["id"])
         assert row["plan"] == "free" and row["posts_limit"] == 5
+
+
+def test_subscriptions_overview_reports_tokens(tmp_path, monkeypatch):
+    """The subscriptions page exposes remaining tokens / cap and edits them.
+
+    The per-user token controls moved here from the PV page; the token numbers
+    are the same real plan/override values enforced at the download choke point.
+    """
+
+    monkeypatch.setenv("EITAA_BRIDGE_OUTBOX_DIR", str(tmp_path / "outbox"))
+    peer = f"75{uuid.uuid4().int % 1000000:06d}"
+    headers = {"X-Herby-Secret": "test-secret"}
+    with TestClient(app) as client:
+        _login(client)
+        client.patch("/api/private/settings", json={"enabled": True, "open_access": True})
+        client.post(
+            f"/api/v1/webhook/eitaa/pv/{peer}",
+            json={"event": "message", "private_chat": True, "peer_id": peer, "text": "سلام"},
+            headers=headers,
+        )
+        contact = next(
+            c for c in client.get("/api/private/contacts").json()["contacts"]
+            if str(c["user_id"]) == peer
+        )
+        client.post("/api/subscriptions/pv", json={"plan": "free", "ids": [contact["id"]]})
+
+        row = next(
+            c for c in client.get("/api/subscriptions").json()["contacts"]
+            if c["id"] == contact["id"]
+        )
+        assert row["effective_limit"] == 5
+        assert row["token_remaining"] == 5
+        assert row["download_limit_override"] is None
+
+        # Explicit token number via the dashboard limit API (used by the page).
+        setr = client.post(
+            f"/api/private/contacts/{contact['id']}/limit",
+            json={"action": "set", "value": 9},
+        )
+        assert setr.status_code == 200
+        assert setr.json()["contact"]["download_limit_override"] == 9
+        row2 = next(
+            c for c in client.get("/api/subscriptions").json()["contacts"]
+            if c["id"] == contact["id"]
+        )
+        assert row2["effective_limit"] == 9 and row2["token_remaining"] == 9
+        assert row2["download_limit_override"] == 9
+
+        # 0 = unlimited -> no remaining number.
+        client.post(
+            f"/api/private/contacts/{contact['id']}/limit",
+            json={"action": "set", "value": 0},
+        )
+        row3 = next(
+            c for c in client.get("/api/subscriptions").json()["contacts"]
+            if c["id"] == contact["id"]
+        )
+        assert row3["effective_limit"] == 0 and row3["token_remaining"] is None
 
 
 def test_pv_download_quota_blocks_when_exhausted(tmp_path, monkeypatch, db_factory):

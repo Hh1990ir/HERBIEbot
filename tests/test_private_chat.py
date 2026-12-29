@@ -3397,6 +3397,9 @@ def test_pv_done_message_only_after_all_sent(tmp_path, monkeypatch, db_factory):
             assert req.status == "queued" or req.status == "complete"
             dones = _done_texts()
             assert len(dones) == 1
+            # The finish message now also tells the user their remaining tokens.
+            assert "توکن دانلود باقی" in dones[0]
+            assert "از 300" in dones[0]
             # Idempotent: a further reconcile does not send it again.
             await pv_downloader.reconcile_download_items(db, commit=True)
             assert len(_done_texts()) == 1
