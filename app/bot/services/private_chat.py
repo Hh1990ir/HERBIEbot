@@ -1090,8 +1090,16 @@ def _language_menu_text() -> str:
     return "\n".join(lines)
 
 
-def _kind_menu_text() -> str:
+def _kind_menu_text(request: Optional[PvDownloadRequest] = None) -> str:
     lines = ["🎞 چه نوع محتوایی می‌خواهی؟"]
+    count = None
+    if request is not None and isinstance(request.entries, dict):
+        try:
+            count = int(request.entries.get("header_count") or 0) or None
+        except (TypeError, ValueError):
+            count = None
+    if count:
+        lines.append(f"📊 این کانال {count} پست دارد.")
     for i, (_, label) in enumerate(pv_downloader.KIND_OPTIONS, start=1):
         lines.append(f"{i}) {label}")
     lines.append("شماره را بفرست (مثال: «1»). برای لغو «لغو».")
@@ -1126,7 +1134,17 @@ def _count_menu_text(request: PvDownloadRequest) -> str:
     allow_ranges = bool(subscriptions.pv_features(plan_code).get("posting_ranges", False))
     plan_title = subscriptions.PV_PLANS[plan_code]["title_fa"]
     total = max(1, len(entries))
-    lines = [f"🔢 چند پست آخر را می‌خواهی؟ (۱ تا {total})"]
+    header_count = meta.get("header_count")
+    try:
+        header_count = int(header_count) if header_count else None
+    except (TypeError, ValueError):
+        header_count = None
+    shown_total = header_count or total
+    lines = [f"🔢 چند پست آخر را می‌خواهی؟ (۱ تا {shown_total})"]
+    if header_count and header_count != total:
+        lines.append(
+            f"📊 این کانال {header_count} پست دارد؛ در حال حاضر {total} مورد فهرست شده."
+        )
     # Subscription reminder: show the plan and how many posts the user may still
     # download this month, so an over-limit request is caught before it starts.
     remaining = meta.get("quota_remaining")
@@ -1218,20 +1236,47 @@ async def _prepare_range_entries(request: PvDownloadRequest, kind: str) -> bool:
             request.source_ref, kind=kind or "any", limit=0
         )
     except Exception:  # noqa: BLE001 - never break the form on a probe error
-        return False
-    if not resolved.get("ok"):
-        return False
-    entries = [e for e in (resolved.get("entries") or []) if isinstance(e, dict)]
+        resolved = {"ok": False}
+    entries = (
+        [e for e in (resolved.get("entries") or []) if isinstance(e, dict)]
+        if resolved.get("ok")
+        else []
+    )
+    if not entries and str(kind or "any") != "any":
+        # The requested tab may not exist (e.g. a shorts-only channel asked for
+        # long videos).  Enumerate the base channel so the user still sees the
+        # real total and can choose; nothing is invented.
+        try:
+            resolved = await pv_downloader.probe_kind(request.source_ref, kind="any", limit=0)
+        except Exception:  # noqa: BLE001
+            resolved = {"ok": False}
+        entries = (
+            [e for e in (resolved.get("entries") or []) if isinstance(e, dict)]
+            if resolved.get("ok")
+            else []
+        )
     if not entries:
+        # Last resort: at least report the channel's real total so the range
+        # menu stays honest even when the entry list could not be read.
+        try:
+            total = await pv_downloader.channel_post_count(request.source_ref)
+        except Exception:  # noqa: BLE001
+            total = {"ok": False}
+        if total.get("ok"):
+            meta = dict(request.entries or {})
+            meta["header_count"] = int(total["count"])
+            request.entries = meta
         return False
     meta = dict(request.entries or {})
     meta["entries"] = entries
     meta["enum_all"] = bool(resolved.get("capped") is False)
-    if resolved.get("header_count"):
-        try:
-            meta["header_count"] = int(resolved["header_count"])
-        except (TypeError, ValueError):
-            pass
+    header_count = resolved.get("header_count")
+    if not header_count:
+        header_count = len(entries)
+    try:
+        meta["header_count"] = int(header_count)
+    except (TypeError, ValueError):
+        pass
     request.entries = meta
     if resolved.get("title"):
         request.source_title = resolved.get("title")
@@ -2032,6 +2077,11 @@ async def _start_download_request(
         "caption_style": str(feats.get("smart_caption") or "smart"),
         "quota_remaining": remaining,
     }
+    if probe.get("header_count"):
+        try:
+            request.entries["header_count"] = int(probe["header_count"])
+        except (TypeError, ValueError):
+            pass
     if kind_hint:
         request.entries["kind"] = kind_hint
     if platform:
@@ -2058,7 +2108,7 @@ async def _start_download_request(
         request.status = "awaiting_count"
         return (_with_intro(_count_menu_text(request)), "download_count_menu")
     request.status = "awaiting_kind"
-    return (_with_intro(_kind_menu_text()), "download_kind_menu")
+    return (_with_intro(_kind_menu_text(request)), "download_kind_menu")
 
 
 def _commit_items_for_request(
@@ -2380,7 +2430,7 @@ async def _handle_download_menu(
         """Re-render the menu text for a status (used by «قبلی»/back)."""
 
         if status == "awaiting_kind":
-            return (_kind_menu_text(), "download_kind_menu")
+            return (_kind_menu_text(request), "download_kind_menu")
         if status == "awaiting_range":
             return (_range_menu_text(request), "download_range_menu")
         if status == "awaiting_count":
@@ -2468,12 +2518,32 @@ async def _handle_download_menu(
         source_ref = str(request.source_ref or "").strip()
         if request.source_kind == "url" and source_ref:
             resolved = await pv_downloader.probe_kind(source_ref, kind=kind)
-            if resolved.get("ok"):
-                request.entries["entries"] = [
-                    e for e in (resolved.get("entries") or []) if isinstance(e, dict)
-                ]
+            resolved_entries = (
+                [e for e in (resolved.get("entries") or []) if isinstance(e, dict)]
+                if resolved.get("ok")
+                else []
+            )
+            if not resolved_entries and kind != "any":
+                # The requested tab may not exist (e.g. a shorts-only channel
+                # asked for long videos); fall back to the channel's other
+                # content so the user still gets a list to choose from.
+                fallback = await pv_downloader.probe_kind(source_ref, kind="any")
+                if fallback.get("ok"):
+                    fb_entries = [
+                        e for e in (fallback.get("entries") or []) if isinstance(e, dict)
+                    ]
+                    if fb_entries:
+                        resolved, resolved_entries = fallback, fb_entries
+            if resolved_entries:
+                request.entries["entries"] = resolved_entries
+                request.total_items = len(resolved_entries)
                 if resolved.get("title"):
                     request.source_title = resolved.get("title")
+            if resolved.get("header_count"):
+                try:
+                    request.entries["header_count"] = int(resolved["header_count"])
+                except (TypeError, ValueError):
+                    pass
         elif request.source_kind == "search" and source_ref:
             resolved = await pv_downloader.search(
                 source_ref,

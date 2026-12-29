@@ -138,6 +138,47 @@ def test_probe_kind_browser_failure_falls_back(monkeypatch):
     assert "header_count" not in out
 
 
+def test_probe_kind_missing_tab_falls_back_to_base(monkeypatch):
+    async def _browse(_target, *, key, cap):
+        return None  # no browser available
+
+    async def _probe(target, *, limit=None):
+        if target.rstrip("/").endswith("/videos"):
+            return {"ok": False, "error": "probe_failed", "message": "no videos tab"}
+        return {"ok": True, "kind": "playlist", "title": "کانال", "entries": _entries(3, short=False)}
+
+    monkeypatch.setattr(pv_downloader, "_browse_channel", _browse)
+    monkeypatch.setattr(pv_downloader, "probe", _probe)
+
+    # A shorts-only channel asked for long videos: the /videos tab fails, so the
+    # base channel is enumerated instead of returning an error.
+    out = asyncio.run(pv_downloader.probe_kind("https://www.youtube.com/@X", kind="long", limit=0))
+    assert out["ok"] is True
+    assert len(out["entries"]) == 3
+    assert out["header_count"] == 3
+
+
+def test_channel_post_count_full_enumeration(monkeypatch):
+    async def _probe(_target, *, limit=None):
+        assert limit == 0  # must enumerate the whole channel
+        return {"ok": True, "kind": "playlist", "entries": _entries(5)}
+
+    monkeypatch.setattr(pv_downloader, "channel_browser_enabled", lambda: False)
+    monkeypatch.setattr(pv_downloader, "probe", _probe)
+
+    res = asyncio.run(pv_downloader.channel_post_count("https://www.youtube.com/@X"))
+    assert res["ok"] is True and res["count"] == 5 and res["source"] == "ytdlp"
+    # Non-channel URLs are refused (never launches a browser / enumeration).
+    assert asyncio.run(pv_downloader.channel_post_count("https://youtu.be/abc"))["ok"] is False
+
+
+def test_kind_menu_shows_total_count():
+    from app.bot.services import private_chat as pv
+
+    assert "3032" in pv._kind_menu_text(SimpleNamespace(entries={"header_count": 3032}))
+    assert "3032" not in pv._kind_menu_text(SimpleNamespace(entries={}))
+
+
 def test_looks_like_channel_url():
     assert pv_downloader._looks_like_channel_url("https://www.youtube.com/@SinshinTV")
     assert pv_downloader._looks_like_channel_url("https://www.youtube.com/@SinshinTV/shorts")

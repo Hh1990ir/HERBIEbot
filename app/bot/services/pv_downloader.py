@@ -884,6 +884,41 @@ async def _browse_channel(target: str, *, key: str, cap: int) -> Optional[Dict[s
         return None
 
 
+async def channel_post_count(url: str) -> Dict[str, Any]:
+    """Best-effort total post count of a YouTube channel.
+
+    The browser header count is used first (it is the single number YouTube
+    prints next to the channel name, e.g. «۳٬۰۳۲ ویدیو»); when the browser
+    cannot read the page the whole channel is enumerated with yt-dlp
+    (``limit=0``) and the entry count is returned.  Returns an honest
+    ``{"ok": False}`` when neither source could be read — the caller then keeps
+    whatever count it already had.
+    """
+
+    base = channel_tab_url(url, "any")
+    if not _looks_like_channel_url(base):
+        return {"ok": False, "error": "not_channel"}
+    if channel_browser_enabled():
+        try:
+            from app.bot.services import yt_channel
+
+            if yt_channel.available():
+                res = await yt_channel.probe_channel(base, kind="any", limit=0)
+                if res.get("ok") and res.get("header_count"):
+                    return {
+                        "ok": True,
+                        "count": int(res["header_count"]),
+                        "source": "browser",
+                    }
+        except Exception as exc:  # noqa: BLE001 - never break on a browser error
+            logger.debug("channel count browser read failed: %s", exc)
+    res = await probe(base, limit=0)
+    if res.get("ok"):
+        entries = [e for e in (res.get("entries") or []) if isinstance(e, dict)]
+        return {"ok": True, "count": len(entries), "source": "ytdlp"}
+    return {"ok": False, "error": "count_failed"}
+
+
 async def probe_kind(
     url: str, *, kind: str = "any", limit: Optional[int] = None
 ) -> Dict[str, Any]:
@@ -906,6 +941,7 @@ async def probe_kind(
     key = str(kind or "any").strip().casefold()
     if key not in KIND_KEYS:
         key = "any"
+    base = channel_tab_url(url, "any")
     target = channel_tab_url(url, key)
 
     header_count: Optional[int] = None
@@ -926,14 +962,24 @@ async def probe_kind(
         }
     else:
         res = await probe(target, limit=cap)
+        if not res.get("ok") and target != base:
+            # The requested tab does not exist (e.g. a shorts-only channel asked
+            # for long videos); fall back to the base channel so posts are still
+            # listed rather than the probe failing outright.
+            base_res = await probe(base, limit=cap)
+            if base_res.get("ok"):
+                res = base_res
     if not res.get("ok"):
-        return res
+        out = dict(res)
+        if header_count:
+            out["header_count"] = int(header_count)
+        return out
     entries = [e for e in (res.get("entries") or []) if isinstance(e, dict)]
     filtered = filter_entries_by_kind(entries, key)
-    # If the shorts tab returned nothing usable, fall back to filtering the
-    # base URL so honest "nothing found" wins over a silent empty result.
-    if not filtered and key != "any" and target != str(url or "").strip():
-        base_res = await probe(url, limit=cap)
+    # If the requested tab returned nothing usable, fall back to the base
+    # channel so honest "nothing found" wins over a silent empty result.
+    if not filtered and key != "any" and target != base:
+        base_res = await probe(base, limit=cap)
         if base_res.get("ok"):
             filtered = filter_entries_by_kind(
                 [e for e in (base_res.get("entries") or []) if isinstance(e, dict)], key
@@ -943,8 +989,12 @@ async def probe_kind(
     out["entries"] = filtered if cap <= 0 else filtered[:cap]
     out["kind_filter"] = key
     out["capped"] = cap > 0
+    # Report a real total: the browser header count wins, otherwise the number
+    # of entries the full enumeration returned (limit=0).
     if header_count:
         out["header_count"] = int(header_count)
+    elif cap <= 0 and (filtered or entries):
+        out["header_count"] = len(filtered or entries)
     return out
 
 
