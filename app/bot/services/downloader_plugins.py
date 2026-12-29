@@ -214,9 +214,32 @@ def pot_server_status() -> Dict[str, Any]:
 
 
 def _node_executable() -> Optional[str]:
+    import os
     import shutil
 
-    return shutil.which("node") or shutil.which("node.exe")
+    found = shutil.which("node") or shutil.which("node.exe")
+    if found:
+        return found
+    # Node is often installed but not on the service process PATH (common on
+    # Windows when only the interactive shell has it).  Probe the usual spots.
+    candidates: List[str] = []
+    if os.name == "nt":
+        for base in (
+            os.getenv("PROGRAMFILES") or r"C:\Program Files",
+            os.getenv("PROGRAMFILES(X86)") or r"C:\Program Files (x86)",
+            os.getenv("LOCALAPPDATA") or "",
+            os.getenv("APPDATA") or "",
+        ):
+            if base:
+                candidates.append(os.path.join(base, "nodejs", "node.exe"))
+                candidates.append(os.path.join(base, "Programs", "nodejs", "node.exe"))
+                candidates.append(os.path.join(base, "nvm", "node.exe"))
+    else:
+        candidates += ["/usr/bin/node", "/usr/local/bin/node"]
+    for candidate in candidates:
+        if candidate and Path(candidate).is_file():
+            return candidate
+    return None
 
 
 async def start_pot_server(*, wait_seconds: float = 12.0) -> Dict[str, Any]:
