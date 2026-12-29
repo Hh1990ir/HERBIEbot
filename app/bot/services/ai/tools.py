@@ -95,6 +95,41 @@ TOOL_DEFINITIONS: List[Dict[str, Any]] = [
     {
         "type": "function",
         "function": {
+            "name": "generate_image",
+            "description": (
+                "Create an image from a text description and send it to the group. "
+                "Call this whenever the user asks you to create/make/draw/generate an "
+                "image, picture, photo, painting, drawing, illustration, poster or "
+                "artwork — in Persian, English or ANY other language. First understand "
+                "the request, then write ONE clear, detailed ENGLISH image prompt "
+                "(subject, characters, style, colours, mood, lighting, composition); put "
+                "it in prompt. Never say an image was created without calling this tool."
+            ),
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "prompt": {
+                        "type": "string",
+                        "description": (
+                            "A single detailed ENGLISH description of the image to draw "
+                            "(what it shows, its style, colours, mood and composition)."
+                        ),
+                    },
+                    "caption": {
+                        "type": "string",
+                        "description": (
+                            "Optional short Persian caption to attach to the image. "
+                            "Leave empty to use the default caption."
+                        ),
+                    },
+                },
+                "required": ["prompt"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "write_group_rules",
             "description": (
                 "Write and save the group's rules in Persian (numbered list) and "
@@ -345,6 +380,58 @@ async def execute_tool(
                 "count": len(items),
             },
             "actions": [],
+        }
+
+    if tool == "generate_image":
+        prompt = " ".join(
+            str(args.get("prompt") or args.get("description") or "").split()
+        ).strip()
+        if not prompt:
+            return {
+                "ok": False,
+                "message": "برای ساخت تصویر یک توضیح مشخص لازم است؛ از کاربر بپرس چه تصویری می‌خواهد.",
+                "detail": {"error": "empty_prompt"},
+                "actions": [],
+            }
+        from app.bot.services import subscriptions as subscriptions_service
+
+        if not subscriptions_service.group_feature(config, "image_gen"):
+            return {
+                "ok": False,
+                "message": (
+                    "🔒 ساخت تصویر با هوش مصنوعی از پرامپت کاربر در پلن نقره‌ای و "
+                    "طلایی فعال است."
+                ),
+                "detail": {"error": "image_gen_locked"},
+                "actions": [],
+            }
+        from app.bot.services import media as media_service
+
+        caption = str(args.get("caption") or "").strip() or None
+        result = await media_service.generate_image(
+            db,
+            group,
+            config,
+            prompt,
+            caption=caption,
+            from_reply=False,
+            commit=True,
+        )
+        action = result.get("action")
+        if not result.get("ok") or not action:
+            return {
+                "ok": False,
+                "message": str(result.get("caption") or "🎨 ساخت تصویر ناموفق بود."),
+                "detail": dict(result.get("detail") or {}),
+                "actions": [],
+            }
+        return {
+            "ok": True,
+            "message": str(
+                result.get("caption") or "🎨 تصویر ساخته شد و برای ارسال آماده است."
+            ),
+            "detail": dict(result.get("detail") or {}),
+            "actions": [action],
         }
 
     if tool == "write_group_rules":

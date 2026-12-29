@@ -1593,6 +1593,25 @@ async def handle_text_command(
                 reply=f"📅 تبدیل تاریخ ممکن نشد: {exc}", intent=intent
             )
 
+    if intent == "fun_image" and not has_group_db:
+        # Without a selected group (e.g. a dashboard quick-chat) there is no
+        # per-group plan to gate on: use the isolated image service directly and
+        # let the global IMAGE_GENERATION_ENABLED / NVIDIA_* settings decide.
+        from app.bot.services import image_gen as image_service
+
+        prompt = (parsed.text_arg or clean_reply_to or "").strip()
+        if not prompt:
+            return CommandResult(reply=image_service.IMAGE_USAGE, intent=intent)
+        outcome = await image_service.generate_image_for_command(prompt, gateway=ollama)
+        action = outcome.action
+        return CommandResult(
+            reply=outcome.caption,
+            intent=intent,
+            applied=bool(outcome.ok),
+            actions=[action] if action else [],
+            detail={"ok": bool(outcome.ok), **(outcome.detail or {})},
+        )
+
     if group is None:
         reply = await _ai_reply(
             ollama, None, text, history, reply_to=clean_reply_to

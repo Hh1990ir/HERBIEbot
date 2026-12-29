@@ -10,6 +10,11 @@ The assistant can create an image from a text prompt and hand the group engine
 a ``send_photo`` action.  The Eitaa Web bridge uploads the image through the
 signed-in account (with a bold native caption), while the dashboard outbox does
 the same via its ``photo`` item kind.
+
+A user's request may arrive in any language.  :func:`refine_image_prompt`
+optionally uses a *chat-capable local engine* (Ollama + Gemma 4) to rewrite it
+into a detailed English prompt for FLUX — it only ever rewords text and never
+generates the image itself; with no such engine the prompt is used as-is.
 """
 
 from __future__ import annotations
@@ -19,6 +24,7 @@ import base64
 import binascii
 import json
 import logging
+import re
 import struct
 from dataclasses import dataclass, field
 from typing import Any, Dict, Optional, Tuple
@@ -122,6 +128,91 @@ def build_image_caption(prompt: str) -> str:
     if len(clean) > 600:
         clean = clean[:599].rstrip() + "…"
     return f"🎨 **تصویر ساخته‌شده توسط هربی**\n✍️ پرامپت: {clean}"
+
+
+# ---------------------------------------------------------------------------
+# Any-language prompt understanding (local Ollama, best-effort)
+# ---------------------------------------------------------------------------
+
+_PROMPT_REFINE_SYSTEM = (
+    "You are an expert prompt engineer for a text-to-image diffusion model (FLUX). "
+    "Rewrite the user's request into ONE vivid, concrete ENGLISH image prompt. "
+    "Preserve the user's intent and any names/objects exactly; add helpful visual "
+    "detail (subject & appearance, art style, colours, lighting, mood, background, "
+    "composition, quality). Do not add text, logos or watermarks unless asked. "
+    "Reply with ONLY the English prompt — no quotes, no labels, no explanation, "
+    "and never in Persian or any other language."
+)
+
+_REFUSAL_MARKERS = (
+    "i cannot",
+    "i can't",
+    "i'm sorry",
+    "i am sorry",
+    "as an ai",
+    "sorry,",
+    "نمی‌توانم",
+    "نمی توانم",
+    "متأسفم",
+    "متاسفم",
+)
+
+
+def _clean_refined(text: str) -> str:
+    value = " ".join(str(text or "").split()).strip()
+    if not value:
+        return ""
+    label = re.compile(
+        r"^(?:english\s+)?(?:image\s+)?prompt\s*[:：\-]\s*", re.IGNORECASE
+    )
+    value = label.sub("", value)
+    if len(value) >= 2 and value[0] in "\"'«“”" and value[-1] in "\"'»“”":
+        value = value[1:-1].strip()
+    value = label.sub("", value)
+    return value.strip()
+
+
+async def refine_image_prompt(prompt: str, gateway: Any = None) -> str:
+    """Turn a user's request (any language) into a detailed English image prompt.
+
+    Best-effort: when no chat-capable local engine is available, or the model
+    fails/refuses, the original prompt is returned unchanged so image generation
+    is never blocked.  This is what lets a Persian/Arabic/Turkish/etc. request be
+    *understood* and rendered faithfully instead of being passed verbatim.
+    """
+
+    clean = " ".join(str(prompt or "").split()).strip()
+    if not clean:
+        return clean
+    chat = getattr(gateway, "chat", None) if gateway is not None else None
+    if not callable(chat):
+        return clean
+    try:
+        text = await chat(
+            [
+                {"role": "system", "content": _PROMPT_REFINE_SYSTEM},
+                {"role": "user", "content": clean},
+            ],
+            temperature=0.4,
+            max_tokens=240,
+        )
+    except Exception as exc:  # pragma: no cover - refinement is best-effort
+        logger.debug("Image prompt refinement failed: %s", exc)
+        return clean
+    refined = _clean_refined(text) if isinstance(text, str) else ""
+    if len(refined) < 3:
+        return clean
+    # We asked for an English prompt; a real answer contains Latin letters. This
+    # also rejects a Persian "engine disabled/unavailable" notice so it can never
+    # become the image prompt.
+    if not re.search(r"[A-Za-z]", refined):
+        return clean
+    lowered = refined.casefold()
+    if any(marker in lowered for marker in _REFUSAL_MARKERS):
+        return clean
+    max_chars = max(80, int(settings.NVIDIA_IMAGE_MAX_PROMPT_CHARS or 800))
+    return refined[:max_chars].rstrip()
+
 
 
 @dataclass
@@ -382,8 +473,12 @@ async def generate_image_for_command(
     owns_gateway = gw is None
     if gw is None:
         gw = ImageGenerator()
+    # Understand the request first: a chat-capable local engine (Ollama) turns
+    # the user's prompt — Persian, English or any other language — into a
+    # detailed English image prompt so the picture really matches what was asked.
+    final_prompt = await refine_image_prompt(clean, gateway)
     try:
-        result: ImageResult = await gw.generate_image(clean)
+        result: ImageResult = await gw.generate_image(final_prompt)
     except ImageGenerationError as exc:
         return ImageCommandResult(
             ok=False, caption=f"🎨 **ساخت تصویر ناموفق بود.**\n\n{exc}"
@@ -424,7 +519,7 @@ async def generate_image_for_command(
         "filename": f"herby-image.{ext}",
         "caption": final_caption,
         "caption_from_reply": bool(from_reply),
-        "prompt": clean,
+        "prompt": final_prompt,
         "provider": result.provider or "nvidia",
         "model": result.model or "",
         "width": width,
@@ -437,7 +532,9 @@ async def generate_image_for_command(
         "bytes": len(result.image_bytes),
         "width": width,
         "height": height,
-        "prompt": clean,
+        "prompt": final_prompt,
+        "original_prompt": clean,
+        "refined": final_prompt != clean,
     }
     return ImageCommandResult(
         ok=True, caption=final_caption, action=action, detail=detail

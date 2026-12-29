@@ -343,6 +343,113 @@ def test_generate_image_for_command_handles_filter_error():
     assert "ناموفق" in outcome.caption and "فیلتر" in outcome.caption
 
 
+class _FakeChatAndImageGateway:
+    """Chat-capable engine that also generates images (Ollama + image service)."""
+
+    def __init__(self, reply: str, result: ImageResult):
+        self.reply = reply
+        self.result = result
+        self.prompts = []
+        self.chat_calls = []
+
+    async def chat(self, messages, temperature=0.3, max_tokens=None):
+        self.chat_calls.append(messages)
+        return self.reply
+
+    async def generate_image(self, prompt):
+        self.prompts.append(prompt)
+        return self.result
+
+
+def test_refine_image_prompt_translates_request_to_english():
+    gateway = _FakeChatAndImageGateway(
+        reply="  \"Prompt: a lone astronaut cat drifting over a neon city, cinematic\" ",
+        result=ImageResult(
+            image_bytes=_png_bytes(),
+            mime_type="image/png",
+            provider="nvidia",
+            model="flux.2-klein-4b",
+            prompt="x",
+            extension="png",
+        ),
+    )
+    outcome = asyncio.run(
+        image_gen.generate_image_for_command("یه گربه فضانورد بساز", gateway=gateway)
+    )
+    assert outcome.ok is True
+    # The engine understood the Persian request and produced an English prompt.
+    assert gateway.chat_calls and gateway.chat_calls[0][0]["role"] == "system"
+    assert gateway.prompts == [
+        "a lone astronaut cat drifting over a neon city, cinematic"
+    ]
+    assert outcome.action["prompt"] == gateway.prompts[0]
+    assert outcome.detail["original_prompt"] == "یه گربه فضانورد بساز"
+    assert outcome.detail["refined"] is True
+    # The user still sees their own prompt in the caption.
+    assert "یه گربه فضانورد بساز" in outcome.caption
+
+
+def test_refine_image_prompt_falls_back_when_no_chat_engine():
+    # A gateway without a ``chat`` method keeps the original prompt untouched.
+    gateway = _FakeImageGateway(
+        ImageResult(
+            image_bytes=_png_bytes(),
+            mime_type="image/png",
+            provider="nvidia",
+            model="flux.2-klein-4b",
+            prompt="a cat",
+            extension="png",
+        )
+    )
+    outcome = asyncio.run(
+        image_gen.generate_image_for_command("a cat", gateway=gateway)
+    )
+    assert gateway.prompts == ["a cat"]
+    assert outcome.detail["refined"] is False
+    assert outcome.detail["original_prompt"] == "a cat"
+
+
+def test_refine_image_prompt_ignores_refusal():
+    gateway = _FakeChatAndImageGateway(
+        reply="Sorry, I cannot help with that request.",
+        result=ImageResult(
+            image_bytes=_png_bytes(),
+            mime_type="image/png",
+            provider="nvidia",
+            model="flux.2-klein-4b",
+            prompt="x",
+            extension="png",
+        ),
+    )
+    outcome = asyncio.run(
+        image_gen.generate_image_for_command("cat", gateway=gateway)
+    )
+    # A refusal must never become the prompt; the original request is used.
+    assert gateway.prompts == ["cat"]
+    assert outcome.detail["refined"] is False
+
+
+def test_refine_image_prompt_rejects_non_english_output():
+    # An engine "disabled/unavailable" notice (Persian, no Latin letters) must
+    # never become the image prompt.
+    gateway = _FakeChatAndImageGateway(
+        reply="ساخت تصویر در حال حاضر فعال نیست.",
+        result=ImageResult(
+            image_bytes=_png_bytes(),
+            mime_type="image/png",
+            provider="nvidia",
+            model="flux.2-klein-4b",
+            prompt="x",
+            extension="png",
+        ),
+    )
+    outcome = asyncio.run(
+        image_gen.generate_image_for_command("یک گربه", gateway=gateway)
+    )
+    assert gateway.prompts == ["یک گربه"]
+    assert outcome.detail["refined"] is False
+
+
 def test_handle_text_command_dispatches_fun_image_without_group():
     from app.bot.services.herby_commands import handle_text_command
 
@@ -727,6 +834,7 @@ def test_agent_generate_image_tool_returns_photo_action(db_factory, monkeypatch)
     from app.bot.services.herby_agent import _execute_tool
 
     calls = []
+    raw = _png_bytes(512, 384)
 
     async def fake_generate(prompt, *, caption=None, from_reply=True, gateway=None):
         calls.append(
@@ -737,9 +845,9 @@ def test_agent_generate_image_tool_returns_photo_action(db_factory, monkeypatch)
             caption=caption or "🎨 تصویر ساخته شد",
             action={
                 "action": "send_photo",
-                "image_b64": "aGVsbG8=",
-                "mime": "image/jpeg",
-                "filename": "herby.jpg",
+                "image_b64": base64.b64encode(raw).decode("ascii"),
+                "mime": "image/png",
+                "filename": "herby.png",
                 "caption": caption or "🎨 تصویر ساخته شد",
                 "caption_from_reply": from_reply,
             },
@@ -775,6 +883,9 @@ def test_agent_generate_image_tool_returns_photo_action(db_factory, monkeypatch)
     assert ok["ok"] is True
     assert ok["actions"][0]["action"] == "send_photo"
     assert ok["actions"][0]["caption_from_reply"] is False
+    # The generated image is really stored on disk and its metadata returned.
+    assert ok["detail"]["generation_id"]
+    assert ok["detail"]["bytes"] == len(raw)
     assert calls == [
         {"prompt": "a cat astronaut", "caption": "گربه فضانورد", "from_reply": False}
     ]
