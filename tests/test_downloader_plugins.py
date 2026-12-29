@@ -166,6 +166,7 @@ def test_plugins_api_roundtrip(monkeypatch):
         keys = [p["key"] for p in body["plugins"]]
         assert "ytdlp" in keys and "pot_provider" in keys
         assert "harvest" in body and "cookies" in body
+        assert "pot_server" in body
 
         saved = client.post(
             "/api/private/plugins/pot-provider",
@@ -185,3 +186,67 @@ def test_plugins_api_roundtrip(monkeypatch):
 
     # Clean up the override so other tests start from a clean slate.
     dp.write_overrides({})
+
+
+# ---------------------------------------------------------------------------
+# Local bgutil provider server (pure, no real Node process)
+# ---------------------------------------------------------------------------
+
+
+def test_pot_server_status_and_start_without_build(tmp_path, monkeypatch):
+    import asyncio
+
+    from app.bot.services import downloader_plugins as dp
+
+    monkeypatch.setattr(dp, "pot_server_dir", lambda: tmp_path / "no-server")
+    monkeypatch.setattr(dp, "pot_server_running", lambda port=None: False)
+    # No build/main.js in a fresh dir -> honest "not built".
+    dp.stop_pot_server()  # make sure nothing managed lingers
+    status = dp.pot_server_status()
+    assert status["built"] is False
+    assert status["running"] is False
+    result = asyncio.run(dp.start_pot_server(wait_seconds=1.0))
+    assert result["ok"] is False
+    assert "ساخته نشده" in result["message"]
+
+
+def test_ensure_pot_server_respects_autostart(monkeypatch):
+    import asyncio
+
+    from app.bot.services import downloader_plugins as dp
+
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_POT_AUTOSTART", False, raising=False)
+    result = asyncio.run(dp.ensure_pot_server())
+    assert result["ok"] is True
+    assert result.get("skipped") is True
+
+
+def test_pot_debug_port_and_cdp_probe(monkeypatch):
+    from app.bot.services import downloader_plugins as dp
+
+    port = dp._pick_debug_port()
+    assert isinstance(port, int) and 1024 < port < 65536
+    # A port with nothing listening is reported not-ready quickly.
+    assert dp._cdp_ready(1, timeout=0.4) is False
+    browser = dp._find_browser()
+    assert browser is None or isinstance(browser, str)
+
+
+def test_pot_server_api_roundtrip(tmp_path, monkeypatch):
+    from app.bot.services import downloader_plugins as dp
+
+    monkeypatch.setattr(dp, "pot_server_dir", lambda: tmp_path / "no-server")
+    monkeypatch.setattr(dp, "pot_server_running", lambda port=None: False)
+
+    with TestClient(app) as client:
+        _login(client)
+        started = client.post("/api/private/plugins/pot-server/start")
+        assert started.status_code == 200, started.text
+        body = started.json()
+        assert body["ok"] is False  # nothing built in the temp dir
+        assert "server" in body and body["server"]["built"] is False
+
+        stopped = client.post("/api/private/plugins/pot-server/stop")
+        assert stopped.status_code == 200, stopped.text
+        assert stopped.json()["server"]["running"] is False
+

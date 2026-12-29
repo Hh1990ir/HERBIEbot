@@ -156,8 +156,22 @@ async def lifespan(app: FastAPI):
         logger.warning("PV downloader worker start failed: %s", exc)
 
     try:
+        from app.bot.services.downloader_plugins import ensure_pot_server
+
+        pot = await ensure_pot_server()
+        logger.info("bgutil PO-token provider: %s", pot.get("message") or pot)
+    except Exception as exc:  # pragma: no cover - startup guard
+        logger.warning("bgutil PO-token provider autostart failed: %s", exc)
+
+    try:
         yield
     finally:
+        try:
+            from app.bot.services.downloader_plugins import stop_pot_server
+
+            stop_pot_server()
+        except Exception as exc:  # pragma: no cover - shutdown guard
+            logger.warning("bgutil PO-token provider stop failed: %s", exc)
         try:
             from app.bot.services.pv_downloader import stop_download_worker
 

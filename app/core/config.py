@@ -239,6 +239,15 @@ class Settings(BaseSettings):
     # without a running provider the plugin reports "not configured".
     PV_DOWNLOAD_POT_PROVIDER_URL: str = ""
     PV_DOWNLOAD_POT_PROVIDER_SCRIPT: str = ""
+    # The bgutil provider can also be run locally as a Node HTTP server (the
+    # documented "native" option).  HERBY builds/ships it under
+    # ``tools/bgutil-pot-provider/server`` (git-ignored); when it is built and
+    # ``PV_DOWNLOAD_POT_AUTOSTART`` is true the app starts it on
+    # ``PV_DOWNLOAD_POT_PORT`` (default 4416, the plugin's own default) so the
+    # bgutil:http provider answers without any extra flag.
+    PV_DOWNLOAD_POT_SERVER_DIR: str = ""
+    PV_DOWNLOAD_POT_PORT: int = Field(4416, ge=1, le=65535)
+    PV_DOWNLOAD_POT_AUTOSTART: bool = True
 
     # --- Subscription plans (group management + PV/downloader) ---------------
     # Two plan families are assignable per group (``group_configs``) and per PV

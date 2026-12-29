@@ -23,6 +23,8 @@ os.environ["RATE_LIMIT_CHAT_PER_MINUTE"] = "1000"
 os.environ["RATE_LIMIT_MUTATION_PER_MINUTE"] = "2000"
 os.environ["RATE_LIMIT_COMMAND_PER_MINUTE"] = "1000"
 os.environ["SCHEDULER_ENABLED"] = "false"
+# Never spawn the local bgutil PO-token provider (Node) during tests.
+os.environ["PV_DOWNLOAD_POT_AUTOSTART"] = "false"
 
 # Never write test rows into the live database: always use a fresh temp DB.
 _TEST_DIR = Path(tempfile.mkdtemp(prefix="herby_test_runtime_"))

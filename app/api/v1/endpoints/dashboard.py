@@ -3323,6 +3323,7 @@ async def api_private_plugins(request: Request):
         "priority": downloader_plugins_service.plugin_keys(),
         "harvest": downloader_plugins_service.harvest_status(),
         "cookies": downloader_plugins_service.managed_cookies_verified(),
+        "pot_server": downloader_plugins_service.pot_server_status(),
         "note": "افزونه‌ها به ترتیب اولویت اجرا می‌شوند؛ خطای «ربات» با کوکیِ ورود یا provider توکن PO رفع می‌شود.",
     }
 
@@ -3405,6 +3406,53 @@ async def api_private_harvest_cookies(request: Request):
 async def api_private_harvest_status(request: Request):
     _require_global_pv(request)
     return {"ok": True, "harvest": downloader_plugins_service.harvest_status()}
+
+
+@router.post(
+    "/api/private/plugins/pot-server/start",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_pot_server_start(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Start the bundled bgutil PO-token provider server (real Node process)."""
+
+    principal = _require_global_pv(request)
+    result = await downloader_plugins_service.start_pot_server()
+    if result.get("ok"):
+        await audit_event(
+            db,
+            "private.pot_server_started",
+            actor=principal,
+            detail={"already": bool(result.get("already")), "port": downloader_plugins_service.pot_server_port()},
+            source="dashboard_private",
+        )
+        await db.commit()
+    return {**result, "server": downloader_plugins_service.pot_server_status()}
+
+
+@router.post(
+    "/api/private/plugins/pot-server/stop",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_pot_server_stop(
+    request: Request,
+    db: AsyncSession = Depends(get_db),
+):
+    """Stop the managed bgutil PO-token provider server."""
+
+    principal = _require_global_pv(request)
+    result = downloader_plugins_service.stop_pot_server()
+    await audit_event(
+        db,
+        "private.pot_server_stopped",
+        actor=principal,
+        detail={"running": bool(result.get("running"))},
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {**result, "server": downloader_plugins_service.pot_server_status()}
 
 
 # ---------------------------------------------------------------------------

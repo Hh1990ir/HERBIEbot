@@ -329,6 +329,7 @@ def tool_status() -> Dict[str, Any]:
         "pot_provider_configured": plugins.pot_provider_configured(),
         "pot_provider_url": plugins.pot_provider_url() or None,
         "pot_provider_script": plugins.pot_provider_script() or None,
+        "pot_server": plugins.pot_server_status(),
         "plugins": plugins.plugin_status(),
     }
 
@@ -1163,17 +1164,20 @@ def explain_download_error(text: Any) -> str:
         verified = plugins.managed_cookies_verified()
         pot_ok = plugins.pot_plugin_installed()
         pot_cfg = plugins.pot_provider_configured()
+        server = plugins.pot_server_status()
         steps: List[str] = []
         if verified.get("logged_in"):
             steps.append("کوکی ذخیره‌شده مربوط به یک اکانت واردشده است ولی یوتیوب باز هم رد کرد؛ چند دقیقه بعد دوباره امتحان کن.")
         else:
             steps.append("۱) از داشبورد کارت «افزونه‌های دانلودر» دکمهٔ «ورود به یوتیوب» را بزن و یک‌بار در پنجرهٔ بازشده وارد اکانت یوتیوب شو تا کوکی‌های ورود ذخیره شوند (قطعی‌ترین راه).")
-        if pot_ok and not pot_cfg:
-            steps.append("۲) افزونهٔ POT نصب است ولی provider تنظیم نشده؛ آدرس سرور bgutil را در همان کارت وارد کن.")
-        elif not pot_ok:
-            steps.append("۲) افزونهٔ POT را از همان کارت نصب کن و آدرس provider (bgutil) را وارد کن تا توکن PO ساخته شود.")
+        if pot_ok and (pot_cfg or server.get("running")):
+            steps.append("۲) provider توکن PO فعال است؛ مطمئن شو سرور در حال اجراست و طرف یوتیوب باز هم مقاومت می‌کند (توکن PO دیوار IP را نمی‌شکند، پس کوکی لازم است).")
+        elif pot_ok and server.get("built"):
+            steps.append("۲) افزونهٔ POT نصب و سرور محلی ساخته شده ولی اجرا نیست؛ در همان کارت دکمهٔ «روشن کردن سرور provider» را بزن.")
+        elif pot_ok:
+            steps.append("۲) افزونهٔ POT نصب است ولی provider تنظیم/اجرا نشده؛ در همان کارت دکمهٔ «نصب افزونهٔ POT» و سپس «روشن کردن سرور provider» را بزن یا آدرس/اسکریپت bgutil را وارد کن.")
         else:
-            steps.append("۲) provider توکن PO تنظیم است؛ مطمئن شو سرورش در حال اجراست.")
+            steps.append("۲) افزونهٔ POT را از همان کارت نصب کن (bgutil) تا توکن PO ساخته شود.")
         steps.append(
             "۳) یا یک فایل cookies.txt از مرورگرِ واردشده بساز و در کارت «کوکی یوتیوب» بچسبان"
             + (f" (مرورگر پیدا شد: {auto})." if auto else ".")

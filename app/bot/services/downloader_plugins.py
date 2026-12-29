@@ -24,6 +24,8 @@ import asyncio
 import importlib.util
 import json
 import logging
+import socket
+import subprocess
 import sys
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -149,6 +151,137 @@ def pot_extractor_args() -> List[str]:
 
 
 # ---------------------------------------------------------------------------
+# Local bgutil provider server (the documented "native" HTTP option)
+# ---------------------------------------------------------------------------
+#
+# The plugin (``yt_dlp_plugins``) is only the *client*: to actually get a PO
+# token it must reach a running provider.  The plugin's own default is
+# ``http://127.0.0.1:4416``, so when HERBY starts the bundled Node server on that
+# port the ``bgutil:http`` provider answers automatically with no extra flag.
+# The server lives under ``tools/bgutil-pot-provider/server`` (git-ignored) and
+# is built with ``npm ci && npx tsc``; nothing here fakes a token.
+
+_pot_server_proc: Optional[subprocess.Popen] = None
+
+
+def pot_server_dir() -> Path:
+    configured = str(getattr(settings, "PV_DOWNLOAD_POT_SERVER_DIR", "") or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    repo_root = Path(__file__).resolve().parents[3]
+    return repo_root / "tools" / "bgutil-pot-provider" / "server"
+
+
+def pot_server_port() -> int:
+    try:
+        return int(getattr(settings, "PV_DOWNLOAD_POT_PORT", 4416) or 4416)
+    except (TypeError, ValueError):  # pragma: no cover - defensive
+        return 4416
+
+
+def pot_server_entry() -> Path:
+    return pot_server_dir() / "build" / "main.js"
+
+
+def pot_server_built() -> bool:
+    try:
+        return pot_server_entry().is_file()
+    except OSError:  # pragma: no cover - guard
+        return False
+
+
+def pot_server_running(port: Optional[int] = None) -> bool:
+    """Cheap TCP probe (no HTTP round-trip) for the local provider."""
+
+    target = int(port or pot_server_port())
+    try:
+        with socket.create_connection(("127.0.0.1", target), timeout=0.5):
+            return True
+    except OSError:
+        return False
+
+
+def pot_server_status() -> Dict[str, Any]:
+    running = pot_server_running()
+    return {
+        "dir": str(pot_server_dir()),
+        "built": pot_server_built(),
+        "running": running,
+        "port": pot_server_port(),
+        "managed": bool(_pot_server_proc is not None and _pot_server_proc.poll() is None),
+        "autostart": bool(getattr(settings, "PV_DOWNLOAD_POT_AUTOSTART", True)),
+    }
+
+
+def _node_executable() -> Optional[str]:
+    import shutil
+
+    return shutil.which("node") or shutil.which("node.exe")
+
+
+async def start_pot_server(*, wait_seconds: float = 12.0) -> Dict[str, Any]:
+    """Start the bundled bgutil provider server on ``PV_DOWNLOAD_POT_PORT``.
+
+    Honest: reports exactly what happened; a server already answering on the
+    port is reported as running rather than started again.
+    """
+
+    global _pot_server_proc
+
+    if pot_server_running():
+        return {"ok": True, "running": True, "already": True, "message": "سرور provider در حال اجراست."}
+    if not pot_server_built():
+        return {
+            "ok": False,
+            "running": False,
+            "message": "سرور provider ساخته نشده؛ ابتدا npm ci و npx tsc را در پوشهٔ آن اجرا کن.",
+            "dir": str(pot_server_dir()),
+        }
+    node = _node_executable()
+    if not node:
+        return {"ok": False, "running": False, "message": "Node.js روی PATH پیدا نشد."}
+    try:
+        _pot_server_proc = subprocess.Popen(
+            [node, str(pot_server_entry()), "--port", str(pot_server_port())],
+            cwd=str(pot_server_dir()),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+        )
+    except Exception as exc:  # pragma: no cover - spawn guard
+        return {"ok": False, "running": False, "message": f"اجرای سرور provider ناموفق بود: {str(exc)[:200]}"}
+    # Give it a moment to bind the port.
+    waited = 0.0
+    while waited < wait_seconds:
+        if pot_server_running():
+            return {"ok": True, "running": True, "message": "سرور provider اجرا شد."}
+        await asyncio.sleep(0.5)
+        waited += 0.5
+    return {"ok": False, "running": False, "message": "سرور اجرا شد ولی پورت پاسخ نداد؛ لاگ را بررسی کن."}
+
+
+def stop_pot_server() -> Dict[str, Any]:
+    global _pot_server_proc
+
+    proc = _pot_server_proc
+    _pot_server_proc = None
+    if proc is None or proc.poll() is not None:
+        return {"ok": True, "running": pot_server_running(), "message": "سرور مدیریت‌شدهٔ provider اجرا نبود."}
+    try:
+        proc.terminate()
+    except Exception:  # pragma: no cover - kill guard
+        pass
+    return {"ok": True, "running": False, "message": "سرور provider متوقف شد."}
+
+
+async def ensure_pot_server() -> Dict[str, Any]:
+    """Autostart hook used by the app lifespan (no-op when disabled)."""
+
+    if not bool(getattr(settings, "PV_DOWNLOAD_POT_AUTOSTART", True)):
+        return {"ok": True, "running": pot_server_running(), "skipped": True}
+    return await start_pot_server()
+
+
+# ---------------------------------------------------------------------------
 # Plugin registry / status
 # ---------------------------------------------------------------------------
 
@@ -197,18 +330,26 @@ def _plugin_entry(spec: Dict[str, str]) -> Dict[str, Any]:
         entry.update(available=bool(version), detail=version or "نصب نشده", kind="engine")
     elif key == "pot_provider":
         installed = pot_plugin_installed()
+        server = pot_server_status()
         configured = pot_provider_configured()
+        ready = installed and (configured or server["running"])
         entry.update(
             available=installed,
-            configured=configured,
+            configured=configured or server["running"],
             kind="pot",
             detail=(
-                "نصب و تنظیم‌شده"
-                if installed and configured
-                else ("نصب است؛ provider تنظیم نشده" if installed else "افزونهٔ bgutil نصب نیست")
+                "نصب؛ سرور محلی در حال اجراست"
+                if installed and server["running"]
+                else (
+                    "نصب و به provider خارجی وصل است"
+                    if installed and configured
+                    else ("نصب است؛ provider اجرا نیست" if installed else "افزونهٔ bgutil نصب نیست")
+                )
             ),
             provider_url=pot_provider_url() or None,
             provider_script=pot_provider_script() or None,
+            server=server,
+            ready=ready,
         )
     elif key == "custom":
         entry.update(
@@ -355,6 +496,10 @@ def managed_cookies_verified() -> Dict[str, Any]:
 # ---------------------------------------------------------------------------
 
 _YT_HOME = "https://www.youtube.com/"
+_LOGIN_URL = (
+    "https://accounts.google.com/ServiceLogin"
+    "?service=youtube&continue=https%3A%2F%2Fwww.youtube.com%2F"
+)
 _harvest_state: Dict[str, Any] = {"running": False, "ok": None, "message": "", "auth_keys": []}
 
 
@@ -394,6 +539,134 @@ def _find_browser() -> Optional[str]:
     return None
 
 
+def _pick_debug_port() -> int:
+    import random
+
+    for _ in range(12):
+        port = random.randint(9100, 9899)
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.2):
+                continue  # busy; try another
+        except OSError:
+            return port
+    return 9222
+
+
+def _cdp_ready(port: int, timeout: float) -> bool:
+    import urllib.request
+
+    deadline = timeout
+    waited = 0.0
+    while waited < deadline:
+        try:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/json/version", timeout=1.0) as resp:
+                if resp.status == 200:
+                    return True
+        except Exception:
+            pass
+        import time as _time
+
+        _time.sleep(0.5)
+        waited += 0.5
+    return False
+
+
+async def _harvest_real_browser(
+    *,
+    folder: Path,
+    timeout: int,
+    poll_seconds: float,
+) -> Optional[Dict[str, Any]]:
+    """Launch the *real* system browser (normal window, no automation flags).
+
+    Google/Gmail refuse to sign in inside sandboxed/automation-controlled
+    webviews, so this opens a genuine Chrome/Edge window and reads the cookies
+    back over the DevTools protocol (a plain, non-flagged browser is allowed to
+    sign in).  Returns ``None`` when no usable browser is present so the caller
+    can fall back to the Playwright context.
+    """
+
+    browser_path = _find_browser()
+    if not browser_path:
+        return None
+    try:
+        from playwright.async_api import async_playwright
+    except Exception:  # pragma: no cover - import guard
+        return None
+
+    from app.bot.services.pv_downloader import write_managed_cookies
+
+    port = _pick_debug_port()
+    args = [
+        browser_path,
+        f"--user-data-dir={folder}",
+        f"--remote-debugging-port={port}",
+        "--no-first-run",
+        "--no-default-browser-check",
+        "--start-maximized",
+        _LOGIN_URL,
+    ]
+    try:
+        subprocess.Popen(args, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except Exception as exc:  # pragma: no cover - spawn guard
+        logger.warning("real-browser launch failed: %s", exc)
+        return None
+
+    if not _cdp_ready(port, timeout=30.0):
+        return {
+            "ok": False,
+            "error": "cdp_unavailable",
+            "message": "مرورگر باز شد ولی اتصال دیباگ برقرار نشد؛ دوباره تلاش کن.",
+        }
+
+    pw_cm = async_playwright()
+    pw = await pw_cm.__aenter__()
+    try:
+        browser = await pw.chromium.connect_over_cdp(f"http://127.0.0.1:{port}")
+        contexts = browser.contexts
+        context = contexts[0] if contexts else await browser.new_context()
+        waited = 0.0
+        cookies: List[Dict[str, Any]] = []
+        while waited < timeout:
+            try:
+                cookies = await context.cookies()
+            except Exception:  # pragma: no cover - transient CDP guard
+                cookies = []
+            if verify_youtube_cookies(cookies_to_netscape(cookies))["logged_in"]:
+                break
+            await asyncio.sleep(poll_seconds)
+            waited += poll_seconds
+        text = cookies_to_netscape(cookies)
+        result = verify_youtube_cookies(text)
+        # For a connect_over_cdp browser, close() only disconnects (the real
+        # window stays open so the operator keeps their session).
+        try:
+            await browser.close()
+        except Exception:  # pragma: no cover - disconnect guard
+            pass
+        if not result["logged_in"]:
+            return {
+                "ok": False,
+                "error": "not_signed_in",
+                "message": "تا پایان زمان انتظار وارد نشدی؛ در همان پنجرهٔ بازشده وارد شو و دوباره تلاش کن.",
+            }
+        saved = write_managed_cookies(text)
+        if not saved.get("ok"):
+            return {"ok": False, "error": "save_failed", "message": saved.get("message") or "ذخیرهٔ کوکی ناموفق بود."}
+        return {
+            "ok": True,
+            "path": saved.get("path"),
+            "auth_keys": result["auth_keys"],
+            "count": result["count"],
+            "message": "کوکی‌های ورود یوتیوب ذخیره شد.",
+        }
+    finally:
+        try:
+            await pw_cm.__aexit__(None, None, None)
+        except Exception:  # pragma: no cover - shutdown guard
+            pass
+
+
 async def harvest_youtube_cookies(
     *,
     profile_dir: Optional[Path] = None,
@@ -402,10 +675,12 @@ async def harvest_youtube_cookies(
 ) -> Dict[str, Any]:
     """Open YouTube in a real browser and save cookies after the user signs in.
 
-    Honest and interactive: this launches a visible browser, waits (bounded by
-    ``timeout``) until a signed-in cookie appears, then writes the managed
-    Netscape ``cookies.txt``.  It does not fabricate cookies; if the operator
-    never signs in it times out and reports so.
+    Honest and interactive: this launches a genuine system browser window (not a
+    sandboxed webview), waits (bounded by ``timeout``) until a signed-in cookie
+    appears, then writes the managed Netscape ``cookies.txt``.  It does not
+    fabricate cookies; if the operator never signs in it times out and reports
+    so.  A Playwright persistent context is used only as a fallback when no
+    system browser is available.
     """
 
     if not playwright_available():
@@ -417,6 +692,14 @@ async def harvest_youtube_cookies(
         folder.mkdir(parents=True, exist_ok=True)
     except OSError as exc:  # pragma: no cover - disk guard
         return {"ok": False, "error": "profile_dir_failed", "message": f"ساخت پروفایل ناموفق بود: {exc}"}
+
+    # Preferred path: a real, non-automation browser window (Google allows it).
+    try:
+        real = await _harvest_real_browser(folder=folder, timeout=timeout, poll_seconds=poll_seconds)
+        if real is not None:
+            return real
+    except Exception as exc:  # pragma: no cover - guard
+        logger.warning("real-browser harvest failed, falling back: %s", exc)
 
     try:
         from playwright.async_api import async_playwright
@@ -438,7 +721,7 @@ async def harvest_youtube_cookies(
         context = await pw.chromium.launch_persistent_context(**launch_kwargs)
         page = context.pages[0] if context.pages else await context.new_page()
         try:
-            await page.goto(_YT_HOME, wait_until="domcontentloaded", timeout=90000)
+            await page.goto(_LOGIN_URL, wait_until="domcontentloaded", timeout=90000)
         except Exception as exc:  # pragma: no cover - navigation guard
             logger.warning("youtube goto warning: %s", exc)
         deadline = timeout
