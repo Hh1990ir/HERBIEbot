@@ -454,6 +454,36 @@ def pv_monthly_limit(contact: Any) -> int:
         return 0
 
 
+def effective_pv_monthly_limit(contact: Any) -> int:
+    """Per-user monthly download cap actually enforced (0 = unlimited).
+
+    A dashboard override (``download_limit_override``) wins over the plan
+    limit; ``None`` means "use the plan".  When enforcement is globally off the
+    cap is unlimited.
+    """
+
+    override = None
+    if contact is not None:
+        if isinstance(contact, dict):
+            override = contact.get("download_limit_override")
+        else:
+            override = getattr(contact, "download_limit_override", None)
+    if override is not None:
+        try:
+            return int(override)
+        except (TypeError, ValueError):
+            pass
+    return pv_monthly_limit(contact)
+
+
+def download_quota_reset_at(contact: Any) -> Optional[datetime]:
+    if contact is None:
+        return None
+    if isinstance(contact, dict):
+        return contact.get("download_quota_reset_at")
+    return getattr(contact, "download_quota_reset_at", None)
+
+
 def pv_chat_daily_limit(contact: Any) -> int:
     if not enforcement_on():
         return 1_000_000
@@ -490,11 +520,15 @@ async def pv_chat_used_today(db: Any, user_id: str) -> int:
         return 0
 
 
-async def pv_posts_used_this_month(db: Any, user_id: str) -> int:
+async def pv_posts_used_this_month(
+    db: Any, user_id: str, *, since: Optional[datetime] = None
+) -> int:
     """Count downloaded posts created for ``user_id`` in the current month.
 
-    Only real download items count; cancelled items are excluded.  A missing
-    ``pv_download_items`` table (older DB) yields 0 rather than an error.
+    Only real download items count; cancelled items are excluded.  When
+    ``since`` (a per-user quota reset timestamp) is later than the month start,
+    counting restarts from it so an admin "reset" truly frees the quota.  A
+    missing ``pv_download_items`` table (older DB) yields 0 rather than an error.
     """
 
     from sqlalchemy import func, select
@@ -503,6 +537,10 @@ async def pv_posts_used_this_month(db: Any, user_id: str) -> int:
 
     try:
         start = month_start()
+        if isinstance(since, datetime):
+            moment = since if since.tzinfo is not None else since.replace(tzinfo=timezone.utc)
+            if moment > start:
+                start = moment
         stmt = select(func.count(PvDownloadItem.id)).where(
             PvDownloadItem.user_id == str(user_id),
             PvDownloadItem.created_at >= start,

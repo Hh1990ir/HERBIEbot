@@ -42,6 +42,7 @@ from app.bot.handlers.natural import HELP_SECTIONS, HELP_TEXT
 from app.bot.services import eitaa_bridge as bridge_service
 from app.bot.services import private_chat as private_chat_service
 from app.bot.services import pv_downloader
+from app.bot.services import pv_presets as pv_presets_service
 from app.bot.services import rules as rules_service
 from app.bot.services import subscriptions as subscriptions_service
 from app.core.operations import reconcile_outbox_results, scrub_text
@@ -71,7 +72,12 @@ from app.models.invite import InviteLink
 from app.models.member import Member
 from app.models.message import DeletedMessage, MessageStat
 from app.models.moderation import Ban, ModerationLog, Restriction
-from app.models.private_chat import PrivateChatContact, PvDownloadItem, PvDownloadRequest
+from app.models.private_chat import (
+    PrivateChatContact,
+    PvDownloadItem,
+    PvDownloadPreset,
+    PvDownloadRequest,
+)
 from app.models.stats import GroupStat
 from app.models.wordfilter import WordFilter
 from app.schemas.base import MessageResponse
@@ -89,6 +95,10 @@ from app.schemas.chatbot import (
     PrivateChatSettingsUpdate,
     PvCannedMessageCreate,
     PvCannedMessageUpdate,
+    PvCookiesUpload,
+    PvDownloadLimitUpdate,
+    PvDownloadPresetCreate,
+    PvDownloadPresetUpdate,
     SubscriptionAssign,
 )
 from app.schemas.dashboard import (
@@ -2681,8 +2691,13 @@ async def api_private_contacts(request: Request, db: AsyncSession = Depends(get_
             select(PrivateChatContact).order_by(PrivateChatContact.created_at.desc())
         )
     ).scalars().all()
+    contacts = [private_chat_service.contact_dict(c) for c in rows]
+    for contact, row in zip(contacts, rows):
+        contact["used_this_month"] = await subscriptions_service.pv_posts_used_this_month(
+            db, row.user_id, since=subscriptions_service.download_quota_reset_at(row)
+        )
     return {
-        "contacts": [private_chat_service.contact_dict(c) for c in rows],
+        "contacts": contacts,
         "count": len(rows),
         "enabled": sum(1 for c in rows if c.enabled),
     }
@@ -3065,6 +3080,223 @@ async def api_private_cancel_download_item(
         "item_id": item_id,
         "removed_outbox": int(outcome.get("removed_outbox") or 0),
         "was_downloading": bool(outcome.get("was_downloading")),
+    }
+
+
+@router.post(
+    "/api/private/contacts/{contact_id}/limit",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_set_download_limit(
+    request: Request,
+    contact_id: str,
+    payload: PvDownloadLimitUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """«کم/زیاد/ریست» a PV user's monthly download cap (per-user override)."""
+
+    principal = _require_global_pv(request)
+    result = await private_chat_service.set_download_limit(
+        db,
+        contact_id,
+        action=payload.action,
+        value=payload.value,
+        step=payload.step,
+        commit=True,
+    )
+    if not result.get("ok"):
+        raise HTTPException(
+            status_code=404 if result.get("error") == "not_found" else 400,
+            detail=result.get("message") or "تنظیم سقف دانلود ناموفق بود.",
+        )
+    contact = result.get("contact") or {}
+    await audit_event(
+        db,
+        "private.download_limit_updated",
+        actor=principal,
+        detail={
+            "user_id": contact.get("user_id"),
+            "action": payload.action,
+            "override": contact.get("download_limit_override"),
+            "effective": contact.get("effective_download_limit"),
+        },
+        source="dashboard_private",
+    )
+    await db.commit()
+    return result
+
+
+@router.get(
+    "/api/private/presets",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_presets(
+    request: Request, user_id: Optional[str] = None, db: AsyncSession = Depends(get_db)
+):
+    """Saved download recipes / default profiles (the "ready list")."""
+
+    _require_global_pv(request)
+    if user_id is not None:
+        rows = await pv_presets_service.list_presets(db, user_id, include_global=True)
+    else:
+        rows = (
+            await db.execute(
+                select(PvDownloadPreset).order_by(
+                    PvDownloadPreset.is_default.desc(), PvDownloadPreset.created_at.desc()
+                )
+            )
+        ).scalars().all()
+    return {
+        "presets": [pv_presets_service.preset_dict(r) for r in rows],
+        "count": len(rows),
+    }
+
+
+@router.post(
+    "/api/private/presets",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_preset_create(
+    request: Request,
+    payload: PvDownloadPresetCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    principal = _require_global_pv(request)
+    result = await pv_presets_service.save_preset(
+        db,
+        name=payload.name,
+        owner_user_id=payload.owner_user_id,
+        source_ref=payload.source_ref,
+        count_spec=payload.count_spec,
+        kind=payload.kind,
+        settings=payload.settings,
+        is_default=payload.is_default,
+        enabled=payload.enabled,
+        created_by=(principal.username if principal else None),
+        note=payload.note,
+        commit=True,
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("message") or "ثبت پریست ناموفق بود.")
+    await audit_event(
+        db,
+        "private.preset_saved",
+        actor=principal,
+        detail={"preset_id": (result.get("preset") or {}).get("id"), "created": True},
+        source="dashboard_private",
+    )
+    await db.commit()
+    return result
+
+
+@router.patch(
+    "/api/private/presets/{preset_id}",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_preset_update(
+    request: Request,
+    preset_id: str,
+    payload: PvDownloadPresetUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    principal = _require_global_pv(request)
+    result = await pv_presets_service.save_preset(
+        db,
+        preset_id=preset_id,
+        name=payload.name,
+        owner_user_id=payload.owner_user_id,
+        source_ref=payload.source_ref,
+        count_spec=payload.count_spec,
+        kind=payload.kind,
+        settings=payload.settings,
+        is_default=payload.is_default,
+        enabled=payload.enabled,
+        note=payload.note,
+        commit=True,
+    )
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("message") or "این پریست پیدا نشد.")
+    await audit_event(
+        db,
+        "private.preset_updated",
+        actor=principal,
+        detail={"preset_id": preset_id},
+        source="dashboard_private",
+    )
+    await db.commit()
+    return result
+
+
+@router.delete(
+    "/api/private/presets/{preset_id}",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_preset_delete(
+    request: Request, preset_id: str, db: AsyncSession = Depends(get_db)
+):
+    principal = _require_global_pv(request)
+    result = await pv_presets_service.delete_preset(db, preset_id, commit=True)
+    if not result.get("ok"):
+        raise HTTPException(status_code=404, detail=result.get("message") or "این پریست پیدا نشد.")
+    await audit_event(
+        db,
+        "private.preset_removed",
+        actor=principal,
+        detail={"preset_id": preset_id},
+        source="dashboard_private",
+    )
+    await db.commit()
+    return result
+
+
+@router.get(
+    "/api/private/cookies",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_cookies_status(request: Request):
+    """Show which real cookies source the downloader currently uses."""
+
+    _require_global_pv(request)
+    status = pv_downloader.tool_status()
+    return {
+        "ok": True,
+        "source": status.get("cookies_source"),
+        "configured": bool(status.get("cookies_configured")),
+        "browser": status.get("cookies_browser"),
+        "auto_browser": bool(status.get("cookies_auto_browser")),
+        "managed_file": status.get("cookies_file"),
+        "note": "کوکی واقعی یوتیوب، خطای «تأیید ربات»/۴۰۳ را حل می‌کند.",
+    }
+
+
+@router.post(
+    "/api/private/cookies",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_cookies_upload(
+    request: Request,
+    payload: PvCookiesUpload,
+    db: AsyncSession = Depends(get_db),
+):
+    """Persist an admin-submitted cookies.txt (real file, no secret echoed)."""
+
+    principal = _require_global_pv(request)
+    result = pv_downloader.write_managed_cookies(payload.content)
+    if not result.get("ok"):
+        raise HTTPException(status_code=400, detail=result.get("message") or "ثبت کوکی ناموفق بود.")
+    await audit_event(
+        db,
+        "private.cookies_updated",
+        actor=principal,
+        detail={"path": result.get("path"), "lines": result.get("lines"), "sha": result.get("sha")},
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "path": result.get("path"),
+        "lines": result.get("lines"),
+        "sha": result.get("sha"),
     }
 
 

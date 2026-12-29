@@ -14,6 +14,7 @@ are missing the functions return honest ``*_unavailable`` errors.
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import importlib.util
 import json
 import logging
@@ -32,6 +33,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.services import eitaa_bridge as bridge_service
 from app.bot.services import subscriptions
+from app.bot.services import pv_custom
 from app.core.config import settings
 from app.models.private_chat import PvDownloadItem, PvDownloadRequest
 
@@ -317,6 +319,9 @@ def tool_status() -> Dict[str, Any]:
         "cookies_auto_browser": bool(
             getattr(settings, "PV_DOWNLOAD_COOKIES_AUTO_BROWSER", True)
         ),
+        "cookies_source": cookies_source(),
+        "cookies_file": str(managed_cookies_path()),
+        "custom_extractor": True,
     }
 
 
@@ -349,6 +354,21 @@ def extract_url(text: str) -> Optional[str]:
     return None
 
 
+def extract_urls(text: str) -> List[str]:
+    """Every distinct http(s) URL in ``text`` (used for the multi-link queue)."""
+
+    out: List[str] = []
+    for match in _URL_RE.findall(str(text or "")):
+        cleaned = match.rstrip(".,،؛;)}]")
+        if cleaned and cleaned not in out:
+            out.append(cleaned)
+    for match in _WWW_RE.findall(str(text or "")):
+        cleaned = ("https://" + match).rstrip(".,،؛;)}]")
+        if cleaned not in out:
+            out.append(cleaned)
+    return out
+
+
 _DOWNLOAD_VERBS = ("دانلود", "داونلود", "download", "بگیر", "بریز")
 _DOWNLOAD_NOUNS = (
     "کانال", "channel", "پست", "shorts", "شورت", "ویدیو", "video", "یوتیوب",
@@ -374,14 +394,78 @@ def _base_cmd() -> List[str]:
     return [sys.executable, "-X", "utf8", "-m", "yt_dlp", "--no-warnings", "--no-color"]
 
 
+def managed_cookies_path() -> Path:
+    """The cookies.txt the dashboard writes when an admin uploads/pastes one.
+
+    Honest: nothing is written unless the admin submits real cookie content;
+    the path defaults to ``<PV_DOWNLOAD_DIR>/pv_cookies.txt`` so the fix works
+    without editing ``.env``.
+    """
+
+    configured = str(settings.PV_DOWNLOAD_COOKIES_FILE or "").strip()
+    if configured:
+        return Path(configured).expanduser()
+    return download_root() / "pv_cookies.txt"
+
+
+def write_managed_cookies(text: str) -> Dict[str, Any]:
+    """Persist a Netscape ``cookies.txt`` uploaded from the dashboard (real file)."""
+
+    content = str(text or "").strip()
+    if not content:
+        return {"ok": False, "message": "محتوای کوکی خالی است."}
+    path = managed_cookies_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content if content.endswith("\n") else content + "\n", encoding="utf-8")
+    except OSError as exc:  # pragma: no cover - disk guard
+        return {"ok": False, "message": f"نوشتن فایل کوکی ناموفق بود: {exc}"}
+    digest = hashlib.sha256(content.encode("utf-8")).hexdigest()[:12]
+    return {
+        "ok": True,
+        "path": str(path),
+        "lines": content.count("\n") + 1,
+        "sha": digest,
+        "size": len(content),
+    }
+
+
+def cookies_source() -> Optional[str]:
+    """Describe the cookies source actually used (for honest status display)."""
+
+    path = str(settings.PV_DOWNLOAD_COOKIES_FILE or "").strip()
+    candidates = [Path(path).expanduser()] if path else []
+    candidates.append(managed_cookies_path())
+    for resolved in candidates:
+        try:
+            if resolved.is_file() and resolved.stat().st_size > 0:
+                return str(resolved)
+        except OSError:
+            continue
+    browser = str(settings.PV_DOWNLOAD_COOKIES_FROM_BROWSER or "").strip()
+    if browser:
+        return f"browser:{browser}"
+    if bool(getattr(settings, "PV_DOWNLOAD_COOKIES_AUTO_BROWSER", True)):
+        auto = detect_cookie_browser()
+        if auto:
+            return f"browser:{auto}"
+    return None
+
+
 def _cookies_args() -> List[str]:
     """Cookies are the recommended fix for bot-checks/403s (yt-dlp FAQ)."""
 
     path = str(settings.PV_DOWNLOAD_COOKIES_FILE or "").strip()
+    candidates: List[Path] = []
     if path:
-        resolved = Path(path).expanduser()
-        if resolved.is_file():
-            return ["--cookies", str(resolved)]
+        candidates.append(Path(path).expanduser())
+    candidates.append(managed_cookies_path())
+    for resolved in candidates:
+        try:
+            if resolved.is_file() and resolved.stat().st_size > 0:
+                return ["--cookies", str(resolved)]
+        except OSError:
+            continue
     browser = str(settings.PV_DOWNLOAD_COOKIES_FROM_BROWSER or "").strip()
     if browser:
         return ["--cookies-from-browser", browser]
@@ -1094,11 +1178,13 @@ async def download_item(
 ) -> Dict[str, Any]:
     """Download one entry to disk and return its metadata (no caption yet)."""
 
-    if not ytdlp_available():
-        return {"ok": False, "error": "yt_dlp_unavailable", "message": "ابزار yt-dlp نصب نیست."}
+    ytdlp_ok = ytdlp_available()
     url = str(entry.get("url") or "").strip()
     if not url:
         return {"ok": False, "error": "missing_url", "message": "لینک این پست مشخص نیست."}
+    custom_ok = bool(getattr(settings, "PV_DOWNLOAD_CUSTOM_EXTRACTOR", True)) and pv_custom.is_supported(url)
+    if not ytdlp_ok and not custom_ok:
+        return {"ok": False, "error": "yt_dlp_unavailable", "message": "ابزار yt-dlp نصب نیست."}
     key = str(token or "").strip()
     if key and key in _CANCELLED_TOKENS:
         return {"ok": False, "error": "cancelled", "message": "دانلود لغو شد."}
@@ -1113,7 +1199,7 @@ async def download_item(
     )
     code, out, err = 1, "", ""
     raw_text = ""
-    for index, args in enumerate(attempts):
+    for index, args in enumerate(attempts if ytdlp_ok else []):
         if key and key in _CANCELLED_TOKENS:
             return {"ok": False, "error": "cancelled", "message": "دانلود لغو شد."}
         code, out, err = await _run(args, timeout=timeout, sleep=True, token=key or None)
@@ -1133,7 +1219,28 @@ async def download_item(
                 len(attempts),
                 classify_ytdlp_error(raw_text),
             )
-    if code != 0:
+    source_id = str(entry.get("id") or "") or None
+    custom_path: Optional[Path] = None
+    custom_note = ""
+    if (
+        code != 0
+        and custom_ok
+        and (not ytdlp_ok or is_retryable_download_error(raw_text))
+    ):
+        # Hand-made dependency-light fallback: try a progressive (muxed) direct
+        # URL without yt-dlp.  Honest: it only helps the subset of videos that
+        # expose a progressive URL; a real bot wall still fails here.
+        logger.info("yt-dlp failed (%s); trying the custom extractor fallback", classify_ytdlp_error(raw_text))
+        custom = await pv_custom.try_download(
+            url, folder, quality=quality, max_height=max_height, token=key or None
+        )
+        if custom.get("ok") and custom.get("path"):
+            custom_path = Path(str(custom["path"]))
+            if custom.get("title") and not entry.get("title"):
+                entry = {**entry, "title": custom.get("title")}
+        else:
+            custom_note = str(custom.get("message") or "").strip()
+    if code != 0 and custom_path is None:
         if is_rate_limit_error(raw_text):
             # Keep the raw provider text so the rate-limit retry scheduler works.
             return {
@@ -1142,14 +1249,16 @@ async def download_item(
                 "message": raw_text[-400:],
                 "raw_error": raw_text[-400:],
             }
+        message = explain_download_error(raw_text)
+        if custom_note:
+            message = message + "\n" + custom_note
         return {
             "ok": False,
             "error": classify_ytdlp_error(raw_text),
-            "message": explain_download_error(raw_text),
+            "message": message,
             "raw_error": raw_text[-400:],
         }
-    source_id = str(entry.get("id") or "") or None
-    path = _find_downloaded_file(folder, source_id)
+    path = custom_path or _find_downloaded_file(folder, source_id)
     if path is None:
         return {"ok": False, "error": "file_missing", "message": "فایل دانلودشده روی دیسک پیدا نشد."}
     size = path.stat().st_size

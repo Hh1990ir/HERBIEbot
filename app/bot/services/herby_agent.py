@@ -27,6 +27,11 @@ from app.bot.services.ai.context import (  # noqa: F401
     save_history,
 )
 from app.bot.services.ai.identity import IDENTITY_PROMPT
+from app.bot.services.ai.style import (
+    ANTI_REFUSAL_PROMPT,
+    SEARCH_RETRY_NUDGE,
+    looks_like_knowledge_refusal,
+)
 from app.bot.services.ai.tools import (  # noqa: F401
     TOOL_DEFINITIONS,
     _MANAGEMENT_TOOLS,
@@ -70,6 +75,7 @@ async def run_agent(
             "تو «هربی» هستی؛ دستیار فارسی‌زبان، خوش‌اخلاق و دقیق. "
             "همیشه فارسی روان و کوتاه جواب بده.\n"
             + IDENTITY_PROMPT
+            + ANTI_REFUSAL_PROMPT
         )
     else:
         system = build_agent_system_prompt(group, config)
@@ -253,6 +259,92 @@ async def run_agent(
             reply = "درخواست اجرا شد. ✅"
         else:
             reply = "متأسفانه پاسخی دریافت نشد. لطفاً دوباره تلاش کن. 🙏"
+
+    # Anti-refusal: a dead-end *knowledge* reply (never a real management
+    # denial) gets one extra round that forces a web_search + analysis attempt.
+    if not applied and looks_like_knowledge_refusal(reply):
+        try:
+            retry_messages = list(messages) + [
+                {"role": "user", "content": SEARCH_RETRY_NUDGE}
+            ]
+            retry_resp = await gateway.chat_with_tools(
+                retry_messages,
+                TOOL_DEFINITIONS,
+                temperature=0.15,
+            )
+            retry_calls = getattr(retry_resp, "tool_calls", None) or []
+            retry_text = str(getattr(retry_resp, "text", "") or "").strip()
+            if retry_calls:
+                retry_messages.append(
+                    {
+                        "role": "assistant",
+                        "content": getattr(retry_resp, "text", "") or "",
+                        "tool_calls": [
+                            {
+                                "id": call.get("id") or f"rt_{i + 1}",
+                                "type": "function",
+                                "function": {
+                                    "name": call.get("name") or "",
+                                    "arguments": json.dumps(
+                                        call.get("arguments") or {}, ensure_ascii=False
+                                    ),
+                                },
+                            }
+                            for i, call in enumerate(retry_calls)
+                        ],
+                    }
+                )
+                for call in retry_calls:
+                    tool_name = call.get("name") or ""
+                    tool_args = (
+                        call.get("arguments")
+                        if isinstance(call.get("arguments"), dict)
+                        else {}
+                    )
+                    try:
+                        outcome = await execute_tool(
+                            db,
+                            group,
+                            config,
+                            tool_name,
+                            tool_args,
+                            allow_management=allow_management,
+                        )
+                    except Exception as exc:  # pragma: no cover - defensive
+                        logger.warning("anti-refusal tool %s failed: %s", tool_name, exc)
+                        outcome = {"ok": False, "message": "", "detail": {}, "actions": []}
+                    retry_messages.append(
+                        {
+                            "role": "tool",
+                            "tool_call_id": call.get("id") or "",
+                            "name": tool_name,
+                            "content": json.dumps(
+                                {
+                                    "ok": bool(outcome.get("ok")),
+                                    "message": outcome.get("message") or "",
+                                    "detail": outcome.get("detail") or {},
+                                },
+                                ensure_ascii=False,
+                            ),
+                        }
+                    )
+                    if outcome.get("ok"):
+                        applied = True
+                        for action in outcome.get("actions") or []:
+                            marker = json.dumps(
+                                action, sort_keys=True, ensure_ascii=False, default=str
+                            )
+                            if marker not in seen_actions:
+                                seen_actions.add(marker)
+                                collected_actions.append(action)
+                follow = await gateway.chat_with_tools(
+                    retry_messages, TOOL_DEFINITIONS, temperature=0.15
+                )
+                retry_text = str(getattr(follow, "text", "") or "").strip() or retry_text
+            if retry_text and not looks_like_knowledge_refusal(retry_text):
+                reply = retry_text
+        except Exception as exc:  # pragma: no cover - retry must never break replies
+            logger.warning("anti-refusal retry failed: %s", exc)
 
     return AgentResult(
         reply=reply,

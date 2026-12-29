@@ -209,7 +209,7 @@
 </div>
 
 <!-- Downloads / archive -->
-<div class="card">
+<div class="card" data-jump="📥 دانلودهای پیوی (آرشیو)">
   <h2>📥 دانلودهای پیوی (آرشیو)</h2>
   <p class="muted">
     دانلود از یوتیوب، اینستاگرام و هر سایتی که yt-dlp پشتیبانی می‌کند. کاربر در چت یک «فرم
@@ -222,6 +222,74 @@
   </div>
   <div id="pvDownloaderInfo" class="muted" style="margin-bottom:10px;"></div>
   <div id="pvDownloadsWrap" class="table-wrap">در حال بارگذاری…</div>
+</div>
+
+<!-- Ready list: saved presets -->
+<div class="card" data-jump="⭐ لیست آماده و پریست‌های دانلود">
+  <h2>⭐ لیست آماده و پریست‌های دانلود</h2>
+  <p class="muted">
+    یک «دستور آماده» بساز (منبع + تعداد + کیفیت + زبان + تگ). کاربر فقط نام پریست را در چت
+    می‌فرستد (یا «دانلود ۱») و ربات بدون پرسیدن منو، همه را با همان تنظیمات دانلود می‌کند.
+    اگر یک پریست را «پیش‌فرض» کنی، وقتی کاربر چند لینک را یک‌جا بفرستد همه با تنظیمات آن دانلود می‌شوند.
+  </p>
+  <form id="pvPresetForm" class="form-row" style="flex-wrap:wrap;gap:10px;">
+    <div class="field" style="flex:1.4;">
+      <label for="pvPresetName">نام پریست</label>
+      <input id="pvPresetName" placeholder="مثلاً: شورت‌های کانال من" required>
+    </div>
+    <div class="field" style="flex:2;">
+      <label for="pvPresetSource">منبع (لینک/نام کانال — برای پریست «تنظیمات» خالی بگذار)</label>
+      <input id="pvPresetSource" dir="ltr" placeholder="https://youtube.com/@channel">
+    </div>
+    <div class="field" style="flex:0.8;">
+      <label for="pvPresetCount">تعداد/بازه</label>
+      <input id="pvPresetCount" placeholder="5 یا همه">
+    </div>
+    <div class="field" style="flex:1;">
+      <label for="pvPresetQuality">کیفیت</label>
+      <input id="pvPresetQuality" placeholder="best / 1080 / 720 / audio">
+    </div>
+    <div class="field" style="flex:1;">
+      <label for="pvPresetLang">زبان کپشن</label>
+      <input id="pvPresetLang" placeholder="fa / en / off">
+    </div>
+    <div class="field" style="flex:1;">
+      <label for="pvPresetTag">تگ (اختیاری)</label>
+      <input id="pvPresetTag" placeholder="متن تگ">
+    </div>
+    <div class="field" style="flex:0.9;">
+      <label for="pvPresetParts">پارت (اختیاری)</label>
+      <input id="pvPresetParts" placeholder="auto / 15m / 18mb">
+    </div>
+    <div class="field" style="flex:1.4;">
+      <label for="pvPresetOwner">برای کاربر (اختیاری)</label>
+      <input id="pvPresetOwner" dir="ltr" placeholder="user_id — خالی = عمومی">
+    </div>
+    <div class="field" style="flex:0.7;align-self:flex-end;">
+      <label><input type="checkbox" id="pvPresetDefault"> پیش‌فرض</label>
+    </div>
+    <button type="submit" class="btn" style="align-self:flex-end;">➕ ثبت پریست</button>
+  </form>
+  <div id="pvPresetsWrap" class="table-wrap" style="margin-top:14px;">در حال بارگذاری…</div>
+</div>
+
+<!-- YouTube cookies -->
+<div class="card" data-jump="🍪 کوکی یوتیوب">
+  <h2>🍪 کوکی یوتیوب (رفع خطای «تأیید ربات»)</h2>
+  <p class="muted">
+    اگر یوتیوب پیام «Sign in to confirm you're not a bot» یا خطای ۴۰۳ می‌دهد، یک فایل
+    <code>cookies.txt</code> (فرمت Netscape) از یک مرورگرِ وارد‌شده استخراج و این‌جا بچسبان.
+    این واقعی‌ترین راه عبور از محدودیت سمت یوتیوب است؛ بدون آن، ربات هم می‌تواند از مرورگر
+    نصب‌شده روی سرور به‌صورت خودکار کوکی بردارد.
+  </p>
+  <div id="pvCookiesStatus" class="muted" style="margin-bottom:10px;">در حال بررسی…</div>
+  <form id="pvCookiesForm">
+    <div class="field">
+      <label for="pvCookiesContent">محتوای cookies.txt</label>
+      <textarea id="pvCookiesContent" rows="5" dir="ltr" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com	TRUE	/	TRUE	...	NAME	VALUE"></textarea>
+    </div>
+    <button type="submit" class="btn">💾 ذخیرهٔ کوکی</button>
+  </form>
 </div>
 
 <!-- Messages -->
@@ -418,6 +486,7 @@
     var name = c.display_name || c.user_id;
     var uname = c.username ? ("@" + c.username) : "—";
     var tag = c.auto_discovered ? " <span class='badge info'>خودکار</span>" : "";
+    var limitNote = pvLimitCell(c);
     var actions =
       "<button class='btn btn-sm btn-outline' data-pv-toggle='" + escapeHtml(c.id) + "'>" +
       (c.enabled ? "⏸️ غیرفعال" : "▶️ فعال") + "</button> " +
@@ -429,9 +498,30 @@
       "<td dir='ltr'>" + escapeHtml(c.user_id) + "</td>" +
       "<td dir='ltr'>" + escapeHtml(uname) + "</td>" +
       "<td>" + status + "</td>" +
+      "<td>" + limitNote + "</td>" +
       "<td>" + escapeHtml(c.note || "—") + "</td>" +
       "<td>" + escapeHtml(pvFmt(c.last_message_at)) + "</td>" +
       "<td>" + actions + "</td></tr>";
+  }
+
+  function pvLimitCell(c) {
+    var lim = c.effective_download_limit;
+    var used = (typeof c.used_this_month === "number") ? c.used_this_month : 0;
+    var label;
+    if (!lim) {
+      label = "♾ نامحدود";
+    } else {
+      label = used + " از " + lim;
+    }
+    var override = (c.download_limit_override === 0 || c.download_limit_override)
+      ? "<span class='badge info'>مخصوص</span>" : "";
+    return "<div dir='ltr' style='white-space:nowrap;'>" + escapeHtml(label) + " " + override + "</div>" +
+      "<div style='white-space:nowrap;margin-top:4px;'>" +
+      "<button class='btn btn-sm' data-pv-limit='" + escapeHtml(c.id) + "' data-pv-limit-action='decrease' title='کم کردن'>➖</button> " +
+      "<button class='btn btn-sm' data-pv-limit='" + escapeHtml(c.id) + "' data-pv-limit-action='increase' title='زیاد کردن'>➕</button> " +
+      "<button class='btn btn-sm btn-outline' data-pv-limit='" + escapeHtml(c.id) + "' data-pv-limit-action='reset' title='بازگشت به سقف پلن'>↺ سقف</button> " +
+      "<button class='btn btn-sm btn-outline' data-pv-limit='" + escapeHtml(c.id) + "' data-pv-limit-action='reset_usage' title='صفرکردن مصرف این ماه'>۰ مصرف</button>" +
+      "</div>";
   }
 
   function pvRenderContacts(contacts) {
@@ -441,7 +531,7 @@
       wrap.innerHTML = "<p class='muted'>هنوز کاربری در لیست سفید نیست.</p>";
       return;
     }
-    var html = "<table><thead><tr><th>نام</th><th>شناسه</th><th>یوزرنیم</th><th>وضعیت</th><th>یادداشت</th><th>آخرین پیام</th><th>عملیات</th></tr></thead><tbody>";
+    var html = "<table><thead><tr><th>نام</th><th>شناسه</th><th>یوزرنیم</th><th>وضعیت</th><th>سقف دانلود</th><th>یادداشت</th><th>آخرین پیام</th><th>عملیات</th></tr></thead><tbody>";
     contacts.forEach(function (c) { html += pvContactRow(c); });
     wrap.innerHTML = html + "</tbody></table>";
   }
@@ -520,6 +610,96 @@
     pvRenderBridge(data.bridge);
     pvRenderGate(data.gate_pending_contacts);
     pvRenderCanned(data.canned_messages);
+  }
+
+  function pvPresetSettingsText(settings) {
+    settings = settings || {};
+    var parts = [];
+    var map = {
+      quality: "کیفیت", caption_lang: "زبان", part_mode: "پارت",
+      header: "پیام لینک", destination: "مقصد", tag: "تگ",
+    };
+    Object.keys(map).forEach(function (key) {
+      var value = settings[key];
+      if (value === undefined || value === null || value === "") return;
+      if (key === "header") value = value ? "بله" : "نه";
+      if (key === "destination" && typeof value === "object") value = value.title || value.peer_id;
+      parts.push(map[key] + ": " + value);
+    });
+    return parts.length ? parts.join(" • ") : "—";
+  }
+
+  function pvRenderPresets(presets) {
+    presets = presets || [];
+    var wrap = $("pvPresetsWrap");
+    if (!wrap) return;
+    if (!presets.length) {
+      wrap.innerHTML = "<p class='muted'>هنوز پریستی ثبت نشده است.</p>";
+      return;
+    }
+    var html = "<table><thead><tr><th>نام</th><th>منبع</th><th>تعداد</th><th>تنظیمات</th><th>مالک</th><th>پیش‌فرض</th><th>وضعیت</th><th>اجرا</th><th>عملیات</th></tr></thead><tbody>";
+    presets.forEach(function (p) {
+      var owner = p.global ? "<span class='badge info'>عمومی</span>" : escapeHtml(p.owner_user_id);
+      var def = p.is_default ? "<span class='badge on'>⭐ پیش‌فرض</span>" : "—";
+      var enabled = p.enabled ? "<span class='badge on'>فعال</span>" : "<span class='badge off'>غیرفعال</span>";
+      html += "<tr>" +
+        "<td>" + escapeHtml(p.name) + "</td>" +
+        "<td dir='ltr'>" + escapeHtml(p.source_ref || "—") + "</td>" +
+        "<td>" + escapeHtml(p.count_spec || "—") + "</td>" +
+        "<td>" + escapeHtml(pvPresetSettingsText(p.settings)) + "</td>" +
+        "<td dir='ltr'>" + owner + "</td>" +
+        "<td>" + def + "</td>" +
+        "<td>" + enabled + "</td>" +
+        "<td>" + escapeHtml(String(p.run_count || 0)) + "</td>" +
+        "<td style='white-space:nowrap;'>" +
+        "<button class='btn btn-sm btn-outline' data-pv-preset-default='" + escapeHtml(p.id) + "'>⭐</button> " +
+        "<button class='btn btn-sm btn-outline' data-pv-preset-toggle='" + escapeHtml(p.id) + "'>" + (p.enabled ? "⏸️" : "▶️") + "</button> " +
+        "<button class='btn btn-sm btn-danger' data-pv-preset-delete='" + escapeHtml(p.id) + "'>🗑️</button>" +
+        "</td></tr>";
+    });
+    wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  async function pvLoadPresets() {
+    try {
+      var data = await readJson(await apiFetch("/api/private/presets"));
+      pvRenderPresets(data.presets || []);
+    } catch (err) { /* keep old table */ }
+  }
+
+  function pvRenderCookiesStatus(data) {
+    var el = $("pvCookiesStatus");
+    if (!el) return;
+    data = data || {};
+    if (data.configured && data.source) {
+      el.textContent = "کوکی فعال: " + data.source;
+    } else if (data.auto_browser && data.browser) {
+      el.textContent = "کوکی از مرورگر به‌صورت خودکار برداشته می‌شود: " + data.browser;
+    } else {
+      el.textContent = "⚠️ هیچ کوکی‌ای تنظیم نشده؛ در صورت خطای «ربات» یک cookies.txt بچسبان.";
+    }
+  }
+
+  async function pvLoadCookies() {
+    try {
+      var data = await readJson(await apiFetch("/api/private/cookies"));
+      pvRenderCookiesStatus(data);
+    } catch (err) { /* ignore */ }
+  }
+
+  async function pvSetLimit(contactId, action, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      await readJson(await apiFetch("/api/private/contacts/" + encodeURIComponent(contactId) + "/limit", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ action: action }),
+      }));
+      pvShow("✅ سقف دانلود این کاربر به‌روزرسانی شد.", "ok");
+      await pvRefresh();
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
   }
 
   async function pvRefresh(btn) {
@@ -684,7 +864,13 @@
       var toggleId = target.getAttribute("data-pv-toggle");
       var blockId = target.getAttribute("data-pv-block");
       var deleteId = target.getAttribute("data-pv-delete");
+      var limitId = target.getAttribute("data-pv-limit");
+      var limitAction = target.getAttribute("data-pv-limit-action");
       var tr = target.closest ? target.closest("tr") : null;
+      if (limitId && limitAction) {
+        pvSetLimit(limitId, limitAction, target);
+        return;
+      }
       if (toggleId) {
         var currentlyOn = tr && tr.querySelector(".badge.on");
         target.disabled = true;
@@ -848,7 +1034,121 @@
     });
   }
 
+  /* Saved presets ("ready list") */
+  var presetForm = $("pvPresetForm");
+  if (presetForm) {
+    presetForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var name = ($("pvPresetName").value || "").trim();
+      if (!name) { pvShow("نام پریست را وارد کنید.", "err"); return; }
+      var settings = {};
+      var quality = ($("pvPresetQuality").value || "").trim();
+      var lang = ($("pvPresetLang").value || "").trim();
+      var tag = ($("pvPresetTag").value || "").trim();
+      var parts = ($("pvPresetParts").value || "").trim();
+      if (quality) settings.quality = quality;
+      if (lang) settings.caption_lang = lang;
+      if (tag) settings.tag = tag;
+      if (parts) {
+        var mb = parts.match(/^(\d+)\s*(m|mb|مگ)$/i);
+        var minute = parts.match(/^(\d+)\s*(min|m|دقیقه)$/i);
+        if (mb) { settings.part_mode = "mb"; settings.part_mb = parseInt(mb[1], 10); }
+        else if (minute) { settings.part_mode = "minutes"; settings.part_minutes = parseInt(minute[1], 10); }
+        else { settings.part_mode = parts; }
+      }
+      var btn = presetForm.querySelector("button[type='submit']");
+      if (btn) btn.disabled = true;
+      try {
+        await readJson(await apiFetch("/api/private/presets", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: name,
+            source_ref: ($("pvPresetSource").value || "").trim() || null,
+            count_spec: ($("pvPresetCount").value || "").trim() || null,
+            settings: settings,
+            owner_user_id: ($("pvPresetOwner").value || "").trim() || null,
+            is_default: $("pvPresetDefault").checked,
+            enabled: true,
+          }),
+        }));
+        presetForm.reset();
+        pvShow("✅ پریست ذخیره شد.", "ok");
+        await pvLoadPresets();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { if (btn) btn.disabled = false; }
+    });
+  }
+
+  var presetsWrap = $("pvPresetsWrap");
+  if (presetsWrap) {
+    presetsWrap.addEventListener("click", async function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var defId = target.getAttribute("data-pv-preset-default");
+      var toggleId = target.getAttribute("data-pv-preset-toggle");
+      var deleteId = target.getAttribute("data-pv-preset-delete");
+      var tr = target.closest ? target.closest("tr") : null;
+      target.disabled = true;
+      try {
+        if (defId) {
+          var isDefault = tr && tr.textContent.indexOf("پیش‌فرض") !== -1;
+          await readJson(await apiFetch("/api/private/presets/" + encodeURIComponent(defId), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ is_default: !isDefault }),
+          }));
+          pvShow("✅ پریست پیش‌فرض به‌روزرسانی شد.", "ok");
+        } else if (toggleId) {
+          var on = tr && tr.querySelector(".badge.on");
+          await readJson(await apiFetch("/api/private/presets/" + encodeURIComponent(toggleId), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: !on }),
+          }));
+          pvShow("✅ وضعیت پریست به‌روزرسانی شد.", "ok");
+        } else if (deleteId) {
+          if (!window.confirm("این پریست حذف شود؟")) { target.disabled = false; return; }
+          await readJson(await apiFetch("/api/private/presets/" + encodeURIComponent(deleteId), { method: "DELETE" }));
+          pvShow("✅ پریست حذف شد.", "ok");
+        } else {
+          target.disabled = false;
+          return;
+        }
+        await pvLoadPresets();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { target.disabled = false; }
+    });
+  }
+
+  var cookiesForm = $("pvCookiesForm");
+  if (cookiesForm) {
+    cookiesForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var content = ($("pvCookiesContent").value || "").trim();
+      if (!content) { pvShow("محتوای کوکی را بچسبانید.", "err"); return; }
+      var btn = cookiesForm.querySelector("button[type='submit']");
+      if (btn) btn.disabled = true;
+      try {
+        var data = await readJson(await apiFetch("/api/private/cookies", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: content }),
+        }));
+        pvShow("✅ کوکی ذخیره شد (" + (data.lines || "?") + " خط).", "ok");
+        cookiesForm.reset();
+        await pvLoadCookies();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { if (btn) btn.disabled = false; }
+    });
+  }
+
   /* Initial render from the server-rendered snapshot. */
   pvRenderAll(INITIAL);
+  pvLoadPresets();
+  pvLoadCookies();
 </script>
 {% endblock %}

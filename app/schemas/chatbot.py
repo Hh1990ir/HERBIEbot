@@ -152,6 +152,52 @@ class PrivateChatContactUpdate(BaseModel):
     username: Optional[str] = Field(default=None, max_length=120)
 
 
+class PvDownloadLimitUpdate(BaseModel):
+    """Dashboard «کم/زیاد/ریست» control for one PV user's monthly cap.
+
+    ``action`` is ``increase``/``decrease`` (move the override by ``step``),
+    ``reset`` (drop the override so the plan limit applies again),
+    ``reset_usage`` (restart this month's counter from now) or ``set`` (an
+    explicit ``value``; ``0`` = unlimited).
+    """
+
+    action: Literal["increase", "decrease", "reset", "reset_usage", "set"] = "set"
+    value: Optional[int] = Field(default=None, ge=0, le=1_000_000)
+    step: int = Field(default=5, ge=1, le=1000)
+
+
+class PvDownloadPresetCreate(BaseModel):
+    """A saved "ready" download recipe or a user's default profile."""
+
+    name: str = Field(..., min_length=1, max_length=200)
+    owner_user_id: Optional[str] = Field(default=None, max_length=100)
+    source_ref: Optional[str] = Field(default=None, max_length=2000)
+    count_spec: Optional[str] = Field(default=None, max_length=40)
+    kind: Optional[str] = Field(default=None, max_length=20)
+    settings: Dict[str, Any] = Field(default_factory=dict)
+    is_default: bool = False
+    enabled: bool = True
+    note: Optional[str] = Field(default=None, max_length=2000)
+
+
+class PvDownloadPresetUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, max_length=200)
+    owner_user_id: Optional[str] = Field(default=None, max_length=100)
+    source_ref: Optional[str] = Field(default=None, max_length=2000)
+    count_spec: Optional[str] = Field(default=None, max_length=40)
+    kind: Optional[str] = Field(default=None, max_length=20)
+    settings: Optional[Dict[str, Any]] = None
+    is_default: Optional[bool] = None
+    enabled: Optional[bool] = None
+    note: Optional[str] = Field(default=None, max_length=2000)
+
+
+class PvCookiesUpload(BaseModel):
+    """Admin-submitted Netscape cookies.txt content (fixes YouTube bot-checks)."""
+
+    content: str = Field(..., min_length=1, max_length=2_000_000)
+
+
 class SubscriptionAssign(BaseModel):
     """Assign a subscription plan to groups (per group) or PV users (per user).
 

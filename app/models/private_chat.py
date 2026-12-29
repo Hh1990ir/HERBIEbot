@@ -101,6 +101,14 @@ class PrivateChatContact(Base, TimestampMixin):
     # Subscription plan assigned to this PV user (free|bronze|silver|gold).
     # Nullable: an unset value resolves to SUBSCRIPTION_DEFAULT_PV_PLAN.
     subscription_plan: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    # Optional per-user monthly-download override set from the dashboard
+    # («کم/زیاد/ریست»).  NULL means "use the plan limit"; a value (including 0 =
+    # unlimited) overrides it for this user only.  ``download_quota_reset_at``
+    # lets an admin zero the month's usage so the counter restarts from it.
+    download_limit_override: Mapped[Optional[int]] = mapped_column(Integer, nullable=True)
+    download_quota_reset_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     last_message_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -250,3 +258,37 @@ class PvCannedMessage(Base, TimestampMixin):
     sent_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
     last_error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
     created_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+
+
+class PvDownloadPreset(Base, TimestampMixin):
+    """A dashboard-managed "ready" download recipe or a per-user default.
+
+    A preset removes the repeated quality/count/part/language/tag questions: the
+    user triggers it (by name/number in the chat) and Herby runs the whole
+    download with the saved settings.  ``owner_user_id`` NULL means the preset
+    is global (available to everyone); otherwise it belongs to one Eitaa user.
+    ``is_default`` marks a recipe as the user's automatic default profile applied
+    to a plain link so no menu is shown.
+    """
+
+    __tablename__ = "pv_download_presets"
+
+    id: Mapped[str] = mapped_column(
+        UUID(as_uuid=False), primary_key=True, default=lambda: str(uuid4())
+    )
+    name: Mapped[str] = mapped_column(String(200), nullable=False)
+    owner_user_id: Mapped[Optional[str]] = mapped_column(
+        String(100), index=True, nullable=True
+    )
+    source_ref: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    count_spec: Mapped[Optional[str]] = mapped_column(String(40), nullable=True)
+    kind: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    settings: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    is_default: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
+    enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    created_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)
+    run_count: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    last_run_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)

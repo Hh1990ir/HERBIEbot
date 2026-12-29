@@ -2432,5 +2432,336 @@ def test_pv_process_queue_filters_request_ids(tmp_path, monkeypatch, db_factory)
     asyncio.run(scenario())
 
 
+# ---------------------------------------------------------------------------
+# Per-user download limit + saved presets/queue + custom extractor + cookies
+# ---------------------------------------------------------------------------
+
+
+def test_pv_set_download_limit_override(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import private_chat as pv
+    from app.bot.services import subscriptions
+
+    _isolate_bridge(monkeypatch, tmp_path)
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, "68" + uuid.uuid4().hex[:6],
+                type("P", (), {"first_name": "ت", "last_name": None, "username": None})(),
+            )
+            await db.commit()
+            plan_limit = subscriptions.pv_monthly_limit(contact)
+
+            # A dashboard override wins over the plan limit.
+            res = await pv.set_download_limit(db, contact.id, action="set", value=12)
+            assert res["ok"]
+            assert res["contact"]["download_limit_override"] == 12
+            assert subscriptions.effective_pv_monthly_limit(contact) == 12
+
+            # increase/decrease move by the step.
+            await pv.set_download_limit(db, contact.id, action="increase", step=5)
+            assert contact.download_limit_override == 17
+            await pv.set_download_limit(db, contact.id, action="decrease", step=5)
+            assert contact.download_limit_override == 12
+
+            # decrease never goes below zero.
+            await pv.set_download_limit(db, contact.id, action="decrease", step=999)
+            assert contact.download_limit_override == 0
+            # 0 = unlimited (not a hard zero).
+            assert subscriptions.effective_pv_monthly_limit(contact) == 0
+
+            # reset drops the override so the plan limit applies again.
+            await pv.set_download_limit(db, contact.id, action="reset")
+            assert contact.download_limit_override is None
+            assert subscriptions.effective_pv_monthly_limit(contact) == plan_limit
+
+            # reset_usage restarts the month's counter from now.
+            await pv.set_download_limit(db, contact.id, action="reset_usage")
+            assert contact.download_quota_reset_at is not None
+
+    asyncio.run(scenario())
+
+
+def test_pv_presets_save_match_and_default(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import pv_presets
+    from app.bot.services import private_chat as pv
+
+    _isolate_bridge(monkeypatch, tmp_path)
+
+    async def scenario():
+        async with db_factory() as db:
+            user = "69" + uuid.uuid4().hex[:6]
+            saved = await pv_presets.save_preset(
+                db,
+                name="شورت‌های من",
+                source_ref="https://youtu.be/chan",
+                count_spec="3",
+                settings={"quality": "720", "caption_lang": "fa", "tag": "🔸 @Kanal"},
+            )
+            assert saved["ok"]
+            # A default profile for this user.
+            await pv_presets.save_preset(
+                db,
+                name="پیش‌فرض کاربر",
+                owner_user_id=user,
+                is_default=True,
+                settings={"quality": "480"},
+            )
+
+            rows = await pv_presets.list_presets(db, user)
+            assert len(rows) == 2
+
+            # Match by exact name and by «دانلود ۱» numbering.
+            by_name = await pv_presets.match_preset(db, user, "شورت‌های من")
+            assert by_name is not None and by_name.name == "شورت‌های من"
+            by_number = await pv_presets.match_preset(db, user, "دانلود 1")
+            assert by_number is not None
+            assert await pv_presets.match_preset(db, user, "سلام خوبی؟") is None
+
+            default = await pv_presets.default_preset_for(db, user)
+            assert default is not None and default.name == "پیش‌فرض کاربر"
+
+            # Renaming keeps a single default per owner.
+            await pv_presets.save_preset(
+                db, name="پیش‌فرض دوم", owner_user_id=user, is_default=True
+            )
+            rows = await pv_presets.list_presets(db, user)
+            defaults = [r for r in rows if r.is_default]
+            assert len(defaults) == 1
+
+            # Delete.
+            removed = await pv_presets.delete_preset(db, by_name.id)
+            assert removed["ok"]
+
+    asyncio.run(scenario())
+
+
+def test_pv_run_preset_without_menu(tmp_path, monkeypatch, db_factory):
+    from sqlalchemy import select as _select
+
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader, pv_presets
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, "70" + uuid.uuid4().hex[:6],
+                type("P", (), {"first_name": "ت", "last_name": None, "username": None})(),
+            )
+            await db.commit()
+            saved = await pv_presets.save_preset(
+                db,
+                name="پریست دو پست",
+                source_ref="https://youtu.be/chan",
+                count_spec="2",
+                settings={"quality": "720", "caption_lang": "off"},
+            )
+            preset = await pv_presets.get_preset(db, saved["preset"]["id"])
+            settings_row = await pv.get_settings_row(db)
+
+            reply, intent = await pv._run_preset(db, contact, settings_row, preset, "پریست دو پست")
+            await db.commit()
+            assert intent == "download_started", reply
+            assert "دانلود" in reply
+
+            req = (
+                await db.execute(
+                    _select(PvDownloadRequest).where(PvDownloadRequest.contact_id == contact.id)
+                )
+            ).scalars().first()
+            assert req is not None and req.status == "downloading"
+            assert req.quality == "720"
+            assert req.caption_lang == "off"
+
+            items = (
+                await db.execute(_select(PvDownloadItem).where(PvDownloadItem.request_id == req.id))
+            ).scalars().all()
+            assert len(items) == 2
+            await db.refresh(preset)
+            assert preset.run_count == 1
+
+    asyncio.run(scenario())
+
+
+def test_pv_link_queue_uses_default_profile(tmp_path, monkeypatch, db_factory):
+    from sqlalchemy import select as _select
+
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader, pv_presets
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    monkeypatch.setattr(pv_downloader, "probe", _probe_stub("https://youtu.be/chan"))
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, "71" + uuid.uuid4().hex[:6],
+                type("P", (), {"first_name": "ت", "last_name": None, "username": None})(),
+            )
+            await db.commit()
+            await pv_presets.save_preset(
+                db,
+                name="پروفایل پیش‌فرض",
+                owner_user_id=contact.user_id,
+                is_default=True,
+                count_spec="1",
+                settings={"quality": "480"},
+            )
+            default = await pv_presets.default_preset_for(db, contact.user_id)
+            profile = dict(default.settings)
+            profile["count_spec"] = default.count_spec
+            settings_row = await pv.get_settings_row(db)
+
+            reply, intent = await pv._run_link_queue(
+                db,
+                contact,
+                settings_row,
+                ["https://youtu.be/one", "https://youtu.be/two"],
+                profile,
+            )
+            await db.commit()
+            assert intent == "download_started", reply
+
+            req = (
+                await db.execute(
+                    _select(PvDownloadRequest).where(PvDownloadRequest.contact_id == contact.id)
+                )
+            ).scalars().first()
+            assert req is not None
+            assert (req.entries or {}).get("queue") is True
+            items = (
+                await db.execute(_select(PvDownloadItem).where(PvDownloadItem.request_id == req.id))
+            ).scalars().all()
+            assert len(items) == 2
+            assert all(i.quality == "480" for i in items)
+
+    asyncio.run(scenario())
+
+
+def test_pv_custom_extractor_parse_and_pick(monkeypatch, tmp_path):
+    import json as _json
+
+    from app.bot.services import pv_custom
+
+    assert pv_custom.is_supported("https://www.youtube.com/watch?v=abc")
+    assert pv_custom.is_supported("https://youtu.be/abc")
+    assert not pv_custom.is_supported("https://instagram.com/p/x")
+
+    player = {
+        "playabilityStatus": {"status": "OK"},
+        "videoDetails": {"title": "ویدیوی تست"},
+        "streamingData": {
+            "formats": [
+                {"mimeType": "video/mp4", "height": 360, "url": "https://x/360", "audioQuality": "AUDIO_QUALITY_LOW"},
+                {"mimeType": "video/mp4", "height": 720, "url": "https://x/720", "audioQuality": "AUDIO_QUALITY_MEDIUM"},
+            ],
+            "adaptiveFormats": [
+                {"mimeType": "video/webm", "height": 1080, "url": "https://x/1080video"},
+            ],
+        },
+    }
+    html = "<script>var ytInitialPlayerResponse = " + _json.dumps(player) + ";</script>"
+    info = pv_custom.extract_info(html, max_height=720)
+    assert info["ok"]
+    assert info["url"] == "https://x/720"
+    assert info["title"] == "ویدیوی تست"
+
+    # Adaptive-only videos honestly return no progressive URL.
+    adaptive_only = {
+        "playabilityStatus": {"status": "OK"},
+        "streamingData": {
+            "adaptiveFormats": [
+                {"mimeType": "video/webm", "height": 1080, "url": "https://x/v"},
+            ]
+        },
+    }
+    html2 = "<script>ytInitialPlayerResponse = " + _json.dumps(adaptive_only) + ";</script>"
+    assert pv_custom.extract_info(html2)["ok"] is False
+
+    # A bot wall is reported, not bypassed.
+    bot = {
+        "playabilityStatus": {"status": "LOGIN_REQUIRED", "reason": "Sign in to confirm you're not a bot"},
+    }
+    html3 = "<script>ytInitialPlayerResponse = " + _json.dumps(bot) + ";</script>"
+    blocked = pv_custom.extract_info(html3)
+    assert blocked["ok"] is False
+    assert blocked["error"] == "unplayable"
+
+
+def test_pv_write_and_detect_managed_cookies(tmp_path, monkeypatch):
+    from app.bot.services import pv_downloader
+    from app.core.config import settings
+
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_FILE", "", raising=False)
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_FROM_BROWSER", "", raising=False)
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_DIR", str(tmp_path / "dl"), raising=False)
+    monkeypatch.setattr(pv_downloader, "detect_cookie_browser", lambda: None)
+
+    assert pv_downloader.cookies_source() is None
+    saved = pv_downloader.write_managed_cookies("# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tX\tY\n")
+    assert saved["ok"]
+    assert Path(saved["path"]).is_file()
+    assert saved["lines"] == 2
+    assert pv_downloader._cookies_args() == ["--cookies", saved["path"]]
+    assert pv_downloader.cookies_source() == saved["path"]
+    assert pv_downloader.tool_status()["cookies_source"] == saved["path"]
+
+    # Empty content is refused honestly.
+    assert pv_downloader.write_managed_cookies("   ")["ok"] is False
+
+
+def test_pv_limit_presets_cookies_api_roundtrip(tmp_path, monkeypatch):
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    with TestClient(app) as client:
+        _login(client)
+        added = client.post("/api/private/contacts", json={"user_id": "777777", "note": "تست"})
+        assert added.status_code == 200, added.text
+        cid = added.json()["contact"]["id"]
+
+        # Limit priority: increase/decrease/reset via the dashboard control.
+        inc = client.post(f"/api/private/contacts/{cid}/limit", json={"action": "increase", "step": 7})
+        assert inc.status_code == 200, inc.text
+        assert inc.json()["contact"]["download_limit_override"] is not None
+        reset = client.post(f"/api/private/contacts/{cid}/limit", json={"action": "reset"})
+        assert reset.status_code == 200
+        assert reset.json()["contact"]["download_limit_override"] is None
+
+        # Presets CRUD.
+        created = client.post(
+            "/api/private/presets",
+            json={"name": "آمادهٔ من", "source_ref": "https://youtu.be/x", "count_spec": "3",
+                  "settings": {"quality": "720"}},
+        )
+        assert created.status_code == 200, created.text
+        pid = created.json()["preset"]["id"]
+        listed = client.get("/api/private/presets").json()
+        assert listed["count"] == 1
+        patched = client.patch(f"/api/private/presets/{pid}", json={"is_default": True})
+        assert patched.status_code == 200
+        assert patched.json()["preset"]["is_default"] is True
+        removed = client.delete(f"/api/private/presets/{pid}")
+        assert removed.status_code == 200
+        assert client.get("/api/private/presets").json()["count"] == 0
+
+        # Cookies status + upload.
+        status = client.get("/api/private/cookies").json()
+        assert status["ok"] is True
+        up = client.post(
+            "/api/private/cookies",
+            json={"content": "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tA\tB\n"},
+        )
+        assert up.status_code == 200, up.text
+        assert up.json()["ok"] is True
 
 

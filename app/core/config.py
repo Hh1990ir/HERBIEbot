@@ -186,6 +186,10 @@ class Settings(BaseSettings):
     # user is asked how they want the parts (auto / N minutes / N MB).
     PV_DOWNLOAD_PART_MAX_MB: int = Field(20, ge=1, le=4096)
     PV_DOWNLOAD_PART_DEFAULT_MINUTES: int = Field(10, ge=1, le=600)
+    # Enable the hand-made yt-dlp-free YouTube fallback (progressive, direct-URL
+    # formats).  Honest: it cannot bypass YouTube's bot wall; it is a best-effort
+    # extra path used when yt-dlp is unavailable or blocked.
+    PV_DOWNLOAD_CUSTOM_EXTRACTOR: bool = Field(True)
     PV_FFMPEG_PATH: str = Field("", description="Optional explicit ffmpeg path for yt-dlp merging")
     # --- yt-dlp anti-bot / auth / network workarounds -----------------------
     # "Sign in to confirm you're not a bot" and HTTP 403 are the most common
