@@ -2720,6 +2720,55 @@ def test_pv_write_and_detect_managed_cookies(tmp_path, monkeypatch):
     assert pv_downloader.write_managed_cookies("   ")["ok"] is False
 
 
+def test_pv_cookie_copy_error_detection_and_fallback(tmp_path, monkeypatch):
+    from app.bot.services import pv_downloader
+    from app.core.config import settings
+
+    # Detection + classification of yt-dlp issue #7271.
+    raw = (
+        "ERROR: Could not copy Chrome cookie database. See "
+        "https://github.com/yt-dlp/yt-dlp/issues/7271 for more info"
+    )
+    assert pv_downloader.is_cookie_copy_error(raw)
+    assert pv_downloader.is_cookie_copy_error("Could not copy Firefox cookie database")
+    assert not pv_downloader.is_cookie_copy_error("Sign in to confirm you're not a bot")
+    assert pv_downloader.classify_ytdlp_error(raw) == "cookie_copy"
+    explained = pv_downloader.explain_download_error(raw)
+    assert "cookies.txt" in explained and "فایرفاکس" in explained
+
+    # A live-browser cookie read is dropped when browser=False, but a cookies.txt
+    # file is still honoured (a plain file copy never hits the browser DB lock).
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_FILE", "", raising=False)
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_FROM_BROWSER", "", raising=False)
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_DIR", str(tmp_path / "dl"), raising=False)
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_COOKIES_AUTO_BROWSER", True, raising=False)
+    monkeypatch.setattr(pv_downloader, "detect_cookie_browser", lambda: "chrome")
+    assert pv_downloader._cookies_args() == ["--cookies-from-browser", "chrome"]
+    assert pv_downloader._cookies_args(browser=False) == []
+    assert "--cookies-from-browser" in pv_downloader._common_args()
+    assert "--cookies-from-browser" not in pv_downloader._common_args(cookies_from_browser=False)
+
+    saved = pv_downloader.write_managed_cookies(
+        "# Netscape HTTP Cookie File\n.youtube.com\tTRUE\t/\tTRUE\t0\tA\tB\n"
+    )
+    assert saved["ok"]
+    assert pv_downloader._cookies_args(browser=False) == ["--cookies", saved["path"]]
+
+    # The fallback retries once without the live-browser read.
+    calls = []
+
+    async def fake_run(args, *, timeout, sleep=False, token=None, cookies_from_browser=True):
+        calls.append(cookies_from_browser)
+        if len(calls) == 1:
+            return 1, "", raw
+        return 0, "ok", ""
+
+    monkeypatch.setattr(pv_downloader, "_run", fake_run)
+    code, out, _ = asyncio.run(pv_downloader._run_with_cookie_fallback(["x"], timeout=5))
+    assert code == 0 and out == "ok"
+    assert calls == [True, False]
+
+
 def test_pv_limit_presets_cookies_api_roundtrip(tmp_path, monkeypatch):
     _isolate_bridge(monkeypatch, tmp_path)
     _write_pv_state(tmp_path)

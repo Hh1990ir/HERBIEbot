@@ -452,8 +452,15 @@ def cookies_source() -> Optional[str]:
     return None
 
 
-def _cookies_args() -> List[str]:
-    """Cookies are the recommended fix for bot-checks/403s (yt-dlp FAQ)."""
+def _cookies_args(*, browser: bool = True) -> List[str]:
+    """Cookies are the recommended fix for bot-checks/403s (yt-dlp FAQ).
+
+    ``browser=False`` drops the live-browser read (``--cookies-from-browser``)
+    while still honouring a configured ``cookies.txt`` file.  This is used to
+    recover from yt-dlp's "Could not copy Chrome cookie database" error, which
+    happens on Windows while the browser is running (or with Chrome's app-bound
+    cookie encryption): a plain file copy never hits that lock.
+    """
 
     path = str(settings.PV_DOWNLOAD_COOKIES_FILE or "").strip()
     candidates: List[Path] = []
@@ -466,9 +473,11 @@ def _cookies_args() -> List[str]:
                 return ["--cookies", str(resolved)]
         except OSError:
             continue
-    browser = str(settings.PV_DOWNLOAD_COOKIES_FROM_BROWSER or "").strip()
-    if browser:
-        return ["--cookies-from-browser", browser]
+    if not browser:
+        return []
+    browser_name = str(settings.PV_DOWNLOAD_COOKIES_FROM_BROWSER or "").strip()
+    if browser_name:
+        return ["--cookies-from-browser", browser_name]
     if bool(getattr(settings, "PV_DOWNLOAD_COOKIES_AUTO_BROWSER", True)):
         auto = detect_cookie_browser()
         if auto:
@@ -527,12 +536,15 @@ def detect_cookie_browser() -> Optional[str]:
     return None
 
 
-def _common_args(*, sleep: bool = False) -> List[str]:
+def _common_args(*, sleep: bool = False, cookies_from_browser: bool = True) -> List[str]:
     """Shared yt-dlp workarounds applied to every call (probe and download).
 
     These address the documented common errors: network retries, a JS runtime
     for nsig/EJS, cookies for "Sign in to confirm you're not a bot"/403,
     impersonation for TLS fingerprinting, and (optionally) a proxy.
+
+    ``cookies_from_browser=False`` keeps a ``cookies.txt`` file but skips the
+    live-browser read (see ``_cookies_args``).
     """
 
     args: List[str] = [
@@ -562,7 +574,7 @@ def _common_args(*, sleep: bool = False) -> List[str]:
             args += ["--sleep-requests", str(float(settings.PV_DOWNLOAD_SLEEP_REQUESTS))]
         if float(settings.PV_DOWNLOAD_SLEEP_INTERVAL or 0) > 0:
             args += ["--sleep-interval", str(float(settings.PV_DOWNLOAD_SLEEP_INTERVAL))]
-    args += _cookies_args()
+    args += _cookies_args(browser=cookies_from_browser)
     return args
 
 
@@ -572,11 +584,14 @@ async def _run(
     timeout: int,
     sleep: bool = False,
     token: Optional[str] = None,
+    cookies_from_browser: bool = True,
 ) -> Tuple[int, str, str]:
     key = str(token or "").strip()
     if key and key in _CANCELLED_TOKENS:
         return 1, "", "cancelled"
-    cmd = _base_cmd() + _common_args(sleep=sleep) + list(args)
+    cmd = _base_cmd() + _common_args(
+        sleep=sleep, cookies_from_browser=cookies_from_browser
+    ) + list(args)
     try:
         proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -605,6 +620,36 @@ async def _run(
         (out or b"").decode("utf-8", "replace"),
         (err or b"").decode("utf-8", "replace"),
     )
+
+
+async def _run_with_cookie_fallback(
+    args: List[str],
+    *,
+    timeout: int,
+    sleep: bool = False,
+    token: Optional[str] = None,
+) -> Tuple[int, str, str]:
+    """Run yt-dlp; if the browser cookie DB cannot be copied, retry without it.
+
+    yt-dlp's ``--cookies-from-browser`` fails with "Could not copy Chrome cookie
+    database" while the browser is running (or with Chrome's app-bound cookie
+    encryption).  A configured ``cookies.txt`` is still used; only the live
+    browser read is dropped so videos that do not need a login still download.
+    """
+
+    code, out, err = await _run(args, timeout=timeout, sleep=sleep, token=token)
+    if code != 0 and is_cookie_copy_error((err or out or "").strip()):
+        logger.info(
+            "Browser cookie DB could not be copied; retrying without --cookies-from-browser"
+        )
+        code, out, err = await _run(
+            args,
+            timeout=timeout,
+            sleep=sleep,
+            token=token,
+            cookies_from_browser=False,
+        )
+    return code, out, err
 
 
 def _is_playlist_kind(info: Dict[str, Any]) -> bool:
@@ -658,7 +703,7 @@ async def probe(url: str) -> Dict[str, Any]:
 
     if not ytdlp_available():
         return {"ok": False, "error": "yt_dlp_unavailable", "message": "ابزار yt-dlp نصب نیست."}
-    code, out, err = await _run(
+    code, out, err = await _run_with_cookie_fallback(
         ["-J", "--flat-playlist", "--playlist-end", str(int(settings.PV_DOWNLOAD_MAX_ITEMS or 10)), url],
         timeout=90,
     )
@@ -666,7 +711,7 @@ async def probe(url: str) -> Dict[str, Any]:
         raw = (err or "").strip()
         message = (
             explain_download_error(raw)
-            if (is_bot_check_error(raw) or is_forbidden_error(raw))
+            if (is_bot_check_error(raw) or is_forbidden_error(raw) or is_cookie_copy_error(raw))
             else (raw or "استخراج اطلاعات از لینک ناموفق بود.")[-400:]
         )
         return {"ok": False, "error": "probe_failed", "message": message}
@@ -1025,6 +1070,19 @@ _UNAVAILABLE_MARKERS = (
     "not found",
     "404",
 )
+# yt-dlp issue #7271: the browser cookie DB is locked (browser running) or
+# encrypted with Chrome's app-bound encryption, so the copy fails.
+_COOKIE_COPY_MARKERS = (
+    "could not copy chrome cookie database",
+    "could not copy edge cookie database",
+    "could not copy brave cookie database",
+    "could not copy opera cookie database",
+    "could not copy chromium cookie database",
+    "could not copy vivaldi cookie database",
+    "could not copy firefox cookie database",
+    "could not copy the cookie database",
+    "could not copy cookie database",
+)
 
 
 def _matches(text: str, markers: Tuple[str, ...]) -> bool:
@@ -1044,6 +1102,12 @@ def is_format_error(text: Any) -> bool:
     return _matches(str(text or ""), _FORMAT_MARKERS)
 
 
+def is_cookie_copy_error(text: Any) -> bool:
+    """True for yt-dlp's "Could not copy <browser> cookie database" (issue #7271)."""
+
+    return _matches(str(text or ""), _COOKIE_COPY_MARKERS)
+
+
 def is_retryable_download_error(text: Any) -> bool:
     """Errors worth retrying with another player client / format."""
 
@@ -1060,6 +1124,8 @@ def classify_ytdlp_error(text: Any) -> str:
     # "Sign in to confirm", so it must be classified before the bot check.
     if _matches(raw, _AGE_MARKERS):
         return "age_restricted"
+    if is_cookie_copy_error(raw):
+        return "cookie_copy"
     if is_bot_check_error(raw):
         return "bot_check"
     if is_forbidden_error(raw):
@@ -1101,6 +1167,15 @@ def explain_download_error(text: Any) -> str:
         return (
             "⚠️ یوتیوب دسترسی را رد کرد (خطای ۴۰۳/توکن PO). با کلاینت‌ها و فرمت‌های "
             "جایگزین هم تلاش شد؛ اگر ادامه داشت کوکی مرورگر یا یک توکن PO را تنظیم کن."
+        )
+    if category == "cookie_copy":
+        return (
+            "⚠️ کوکی‌های مرورگر قفل بود و yt-dlp نتوانست پایگاه کوکی را کپی کند "
+            "(خطای شناخته‌شدهٔ Chrome، yt-dlp issue #7271). این درخواست بدون "
+            "کوکیِ زندهٔ مرورگر هم امتحان شد. راه‌های قطعی: ۱) همهٔ پنجره‌ها و "
+            "پروسه‌های مرورگر را کامل ببند و دوباره امتحان کن؛ ۲) یک فایل "
+            "cookies.txt (با افزونهٔ مرورگر) بساز و از داشبورد در کارت «کوکی» "
+            "بچسبان؛ ۳) یا در مرورگر فایرفاکس به یوتیوب وارد شو."
         )
     if category == "format_unavailable":
         return (
@@ -1202,7 +1277,9 @@ async def download_item(
     for index, args in enumerate(attempts if ytdlp_ok else []):
         if key and key in _CANCELLED_TOKENS:
             return {"ok": False, "error": "cancelled", "message": "دانلود لغو شد."}
-        code, out, err = await _run(args, timeout=timeout, sleep=True, token=key or None)
+        code, out, err = await _run_with_cookie_fallback(
+            args, timeout=timeout, sleep=True, token=key or None
+        )
         if code == 0:
             raw_text = ""
             break
