@@ -1066,6 +1066,10 @@ def _quality_menu_text(max_height: Optional[int] = None) -> str:
     for i, (_, label) in enumerate(subscriptions.quality_options_for(ceiling), start=1):
         lines.append(f"{i}) {label}")
     lines.append("شماره یا نام گزینه را بفرست (مثال: «2» یا «720»). برای لغو «لغو».")
+    lines.append(
+        "✅ همان کیفیتی که انتخاب کنی دقیقاً از yt-dlp گرفته و همان ارسال می‌شود؛ "
+        "اگر برای آن ویدیو موجود نبود، نزدیک‌ترین کیفیت کمتر می‌فرستم و صادقانه اطلاع می‌دهم."
+    )
     return "\n".join(lines)
 
 

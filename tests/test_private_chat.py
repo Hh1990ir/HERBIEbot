@@ -3955,5 +3955,104 @@ def test_pv_plan_catalog_has_image_gen_feature():
         assert subs.PV_PLANS[code]["features"]["image_gen"] is allowed
 
 
+def test_pv_under_quality_gets_honest_notice(tmp_path, monkeypatch, db_factory):
+    """A requested quality that is unavailable is reported honestly, not hidden.
+
+    The downloader must never silently send a lower resolution: when the actual
+    downloaded height is below the requested one, the real heights are stored on
+    the item and the user gets an explicit notice.
+    """
+
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    async def fake_download(
+        entry, *, quality, caption_lang=None, request_id="", max_height=None, token=None
+    ):
+        root = Path(pv_downloader.download_root()) / request_id
+        root.mkdir(parents=True, exist_ok=True)
+        out = root / ((entry.get("id") or "x") + ".mp4")
+        out.write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+        return {
+            "ok": True,
+            "path": str(out),
+            "file_name": out.name,
+            "mime": "video/mp4",
+            "size": out.stat().st_size,
+            "title": entry.get("title"),
+            "duration": entry.get("duration"),
+            "is_short": False,
+            "height": 480,  # the real file is only 480p
+            "subtitle_text": "",
+        }
+
+    async def fake_caption(engine, **kwargs):
+        return "کپشن تست"
+
+    monkeypatch.setattr(pv_downloader, "download_item", fake_download)
+    monkeypatch.setattr(pv_downloader, "generate_caption", fake_caption)
+
+    user = f"88{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            req = PvDownloadRequest(
+                contact_id=contact.id,
+                user_id=user,
+                peer_id=user,
+                status="downloading",
+                quality="720",  # user asked for 720p
+                caption_lang="fa",
+                total_items=1,
+                entries={"max_height": 1080},
+            )
+            db.add(req)
+            await db.flush()
+            item = PvDownloadItem(
+                request_id=req.id,
+                contact_id=contact.id,
+                user_id=user,
+                peer_id=user,
+                position=1,
+                source_url="https://youtu.be/a",
+                source_id="a",
+                title="پست تست",
+                status="pending",
+                is_short=False,
+            )
+            db.add(item)
+            await db.commit()
+
+            stats = await pv_downloader.process_download_queue(db, engine=None)
+            await db.commit()
+            assert stats["queued"] == 1
+            await db.refresh(item)
+            detail = item.result_detail or {}
+            assert detail.get("requested_height") == 720
+            assert detail.get("sent_height") == 480
+
+            texts = [
+                str(o.get("text") or "")
+                for o in bridge_service.read_outbox_items()
+                if o.get("kind") == "send"
+            ]
+            joined = "\n".join(texts)
+            assert "720" in joined and "480" in joined
+            assert "کیفیت" in joined
+
+    asyncio.run(scenario())
+
+
+
 
 

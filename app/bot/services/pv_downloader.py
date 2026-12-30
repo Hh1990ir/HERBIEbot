@@ -1120,23 +1120,60 @@ async def search(
 # ---------------------------------------------------------------------------
 
 
-def format_selector(quality: str, *, max_height: Optional[int] = None) -> str:
-    """Return the yt-dlp ``-f`` selector for a menu quality key."""
+_QUALITY_HEIGHTS = {"1080": 1080, "720": 720, "480": 480, "360": 360}
+
+
+def requested_height(quality: str, *, max_height: Optional[int] = None) -> Optional[int]:
+    """Return the exact pixel height a quality key asks for (``None`` = best/audio).
+
+    ``1080``/``720``/``480``/``360`` map to that exact height, clamped to the
+    plan ceiling (``max_height``).  ``best``/``audio``/unknown return ``None`` so
+    the caller uses the ceiling / audio selector instead.
+    """
 
     key = str(quality or "best").strip().lower()
+    height = _QUALITY_HEIGHTS.get(key)
+    if not height:
+        return None
     ceiling = int(max_height or settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
-    heights = {"best": ceiling, "1080": 1080, "720": 720, "480": 480, "360": 360}
-    if key not in heights:
-        key = "best"
-    height = min(heights[key], ceiling) if key != "best" else ceiling
+    return min(int(height), ceiling)
+
+
+def format_selector(quality: str, *, max_height: Optional[int] = None) -> str:
+    """Return the yt-dlp ``-f`` selector for a menu quality key.
+
+    A specific key (1080/720/…) prefers the **exact** height first and only then
+    the nearest lower one, so the requested resolution is honoured whenever the
+    video really has it (``best`` keeps the highest available up to the plan
+    ceiling).  yt-dlp picks the first selector that matches; the ``height=H``
+    branch guarantees the exact resolution, and ``height<=H`` only supplies the
+    honest nearest-lower fallback.
+    """
+
+    ceiling = int(max_height or settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
+    target = requested_height(quality, max_height=max_height)
     has_ffmpeg = ffmpeg_available()
+    if target:
+        if has_ffmpeg:
+            return (
+                f"bv*[height={target}][ext=mp4]+ba[ext=m4a]/"
+                f"bv*[height={target}]+ba/"
+                f"bv*[height<={target}][ext=mp4]+ba[ext=m4a]/"
+                f"bv*[height<={target}]+ba/"
+                f"b[height<={target}]"
+            )
+        # Without ffmpeg only progressive single-file formats can be used.
+        return (
+            f"b[height={target}][ext=mp4]/b[height={target}]/"
+            f"b[height<={target}][ext=mp4]/b[height<={target}]"
+        )
     if has_ffmpeg:
         return (
-            f"bv*[height<={height}][ext=mp4]+ba[ext=m4a]/"
-            f"bv*[height<={height}]+ba/b[height<={height}]/b"
+            f"bv*[height<={ceiling}][ext=mp4]+ba[ext=m4a]/"
+            f"bv*[height<={ceiling}]+ba/b[height<={ceiling}]/b"
         )
     # Without ffmpeg only progressive single-file formats can be used.
-    return f"b[height<={height}][ext=mp4]/b[height<={height}]/b"
+    return f"b[height<={ceiling}][ext=mp4]/b[height<={ceiling}]/b"
 
 
 def _youtube_extractor_arg(player_client: Optional[str]) -> Optional[str]:
@@ -1252,14 +1289,21 @@ def _download_attempts(
                 )
             )
         if str(quality or "best").strip().lower() != "audio":
-            fallback_height = min(int(max_height or 480), 480)
+            # Last resort: a progressive single-file fallback that still honours
+            # the requested resolution (exact height, then nearest lower) instead
+            # of silently dropping to 480p.
+            target = requested_height(quality, max_height=max_height)
+            fallback_height = target or int(max_height or settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
             attempts.append(
                 download_command(
                     url,
                     outtmpl,
                     quality=quality,
                     subtitle_lang=subtitle_lang,
-                    extra_format=f"b[height<={fallback_height}]/b",
+                    extra_format=(
+                        f"b[height={fallback_height}]/"
+                        f"b[height<={fallback_height}]"
+                    ),
                 )
             )
     # De-duplicate while keeping order.
@@ -1487,6 +1531,50 @@ def explain_download_error(text: Any) -> str:
     return f"⚠️ دانلود ناموفق بود: {tail}" if tail else "⚠️ دانلود ناموفق بود."
 
 
+def _selected_height(folder: Path, source_id: Optional[str]) -> Optional[int]:
+    """Return the real height yt-dlp selected for a download, from its info JSON.
+
+    yt-dlp is invoked with ``--write-info-json``; the file records the chosen
+    format under ``requested_downloads[0].height`` (falling back to the top-level
+    ``height``).  This lets the caller verify the delivered resolution against the
+    requested one instead of assuming it.
+    """
+
+    pats = [f"*{source_id}*.info.json"] if source_id else []
+    pats.append("*.info.json")
+    for pat in pats:
+        try:
+            files = sorted(folder.glob(pat), key=lambda p: p.stat().st_mtime, reverse=True)
+        except OSError:
+            files = []
+        for path in files:
+            try:
+                info = json.loads(path.read_text(encoding="utf-8", errors="replace"))
+            except (OSError, ValueError):
+                continue
+            if not isinstance(info, dict):
+                continue
+            downloads = info.get("requested_downloads")
+            if isinstance(downloads, list):
+                for item in downloads:
+                    if isinstance(item, dict):
+                        height = _as_int(item.get("height"))
+                        if height:
+                            return height
+            height = _as_int(info.get("height"))
+            if height:
+                return height
+    return None
+
+
+def _as_int(value: Any) -> Optional[int]:
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
+
+
 def _find_downloaded_file(folder: Path, source_id: Optional[str]) -> Optional[Path]:
     candidates = [
         p
@@ -1595,6 +1683,7 @@ async def download_item(
             )
     source_id = str(entry.get("id") or "") or None
     custom_path: Optional[Path] = None
+    custom_height: Optional[int] = None
     custom_note = ""
     if (
         code != 0
@@ -1610,6 +1699,7 @@ async def download_item(
         )
         if custom.get("ok") and custom.get("path"):
             custom_path = Path(str(custom["path"]))
+            custom_height = _as_int(custom.get("height"))
             if custom.get("title") and not entry.get("title"):
                 entry = {**entry, "title": custom.get("title")}
         else:
@@ -1661,6 +1751,7 @@ async def download_item(
             "message": f"حجم فایل ({size // (1024*1024)} مگابایت) از سقف مجاز بیشتر است.",
         }
     mime = _guess_mime(path.suffix.lower())
+    actual_height = custom_height or _selected_height(folder, source_id)
     subtitle_text = _read_subtitle_text(folder, source_id, caption_lang or "") if caption_lang in {"fa", "en"} else ""
     return {
         "ok": True,
@@ -1671,6 +1762,7 @@ async def download_item(
         "title": str(entry.get("title") or path.stem)[:300],
         "duration": entry.get("duration"),
         "is_short": bool(entry.get("is_short")),
+        "height": actual_height,
         "subtitle_text": subtitle_text,
     }
 
@@ -2559,6 +2651,8 @@ async def process_download_queue(
         part_mode = str((request.entries or {}).get("part_mode") or "auto")
         part_minutes = (request.entries or {}).get("part_minutes")
         part_mb = (request.entries or {}).get("part_mb")
+        requested_h = requested_height(request.quality or "best", max_height=max_height)
+        under_quality: List[Tuple[str, int, int]] = []
         for item in items:
             # A cancel from the chat/dashboard may have arrived since the list
             # was loaded; re-read the row and skip anything already cancelled.
@@ -2662,6 +2756,11 @@ async def process_download_queue(
                 item.title = str(result.get("title") or item.title or "")[:300]
                 if result.get("duration") is not None:
                     item.duration_seconds = float(result["duration"])
+                actual_h = _as_int(result.get("height"))
+                if requested_h and actual_h and actual_h < requested_h:
+                    under_quality.append(
+                        (str(item.title or item.source_url or "پست"), requested_h, actual_h)
+                    )
                 if caption_style == "none":
                     base_caption = ""
                 elif caption_style == "simple":
@@ -2713,6 +2812,8 @@ async def process_download_queue(
                     **_item_detail(item),
                     "need_resend": False,
                     "base_caption": base_caption,
+                    "sent_height": actual_h,
+                    "requested_height": requested_h,
                 }
                 if header_enabled:
                     _queue_header(item, destination)
@@ -2752,6 +2853,16 @@ async def process_download_queue(
         await _finalize_request(db, request)
         await db.commit()
         stats["processed"] += 1
+        if under_quality:
+            lines = [
+                "⚠️ کیفیت دقیق درخواستی برای این پست‌ها موجود نبود؛ نزدیک‌ترین کیفیت "
+                "کمتر ارسال شد:"
+            ]
+            for title, want, got in under_quality[:10]:
+                lines.append(f"• {title}: {want}p نبود → {got}p")
+            if len(under_quality) > 10:
+                lines.append(f"… و {len(under_quality) - 10} پست دیگر.")
+            await _notify(db, request, "\n".join(lines))
         if request.status == "queued":
             target_note = (
                 "به گروه/کانال مقصد" if destination else "به همین پیوی"

@@ -114,7 +114,7 @@ def pick_progressive_format(
         items = streaming.get(key)
         if isinstance(items, list):
             formats.extend(item for item in items if isinstance(item, dict))
-    ceiling = int(max_height or 0) or 10_000
+    cap = int(max_height or 0) or 10_000
     progressive = []
     for fmt in formats:
         url = fmt.get("url")
@@ -130,11 +130,21 @@ def pick_progressive_format(
     if not progressive:
         return None
     key = str(quality or "best").strip().lower()
+    heights = {"1080": 1080, "720": 720, "480": 480, "360": 360}
+    target = heights.get(key)
+    ceiling = min(int(target), cap) if target else cap
 
     def sort_key(fmt: Dict[str, Any]) -> int:
         return _height_of(fmt)
 
-    within = [f for f in progressive if _height_of(f) <= ceiling] or progressive
+    if target:
+        pool = [f for f in progressive if _height_of(f) <= ceiling]
+        if not pool:
+            return None
+        exact = [f for f in pool if _height_of(f) == ceiling]
+        within = exact or pool
+    else:
+        within = [f for f in progressive if _height_of(f) <= ceiling] or progressive
     return max(within, key=sort_key)
 
 
