@@ -1379,6 +1379,81 @@ def test_bridge_fast_pulse_and_keepalive_defaults(tmp_path, monkeypatch):
     assert hasattr(mod.BridgeRunner, "refresh_pv_dialogs")
 
 
+def test_bridge_group_lane_runs_groups_concurrently(tmp_path, monkeypatch):
+    """Multi-task: a slow reply for one group must not block another group."""
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    mod = _load_bridge_module("group_multitask")
+    runner = mod.BridgeRunner(login_mode=False, headed=False)
+    runner.group_map = {
+        "g1": {"peer_id": "-1001", "title": "A"},
+        "g2": {"peer_id": "-1002", "title": "B"},
+    }
+
+    async def no_refresh(*_a, **_k):
+        return None
+
+    order: list = []
+
+    async def fake_poll(group_id, binding):
+        order.append(("start", group_id))
+        await asyncio.sleep(0.2)
+        order.append(("end", group_id))
+
+    runner.refresh_dialogs = no_refresh
+    runner._heartbeat_due = lambda _gid: False
+    runner.poll_group = fake_poll
+
+    async def run_lane():
+        await runner._run_group_lane()
+        for task in list(runner._group_tasks.values()):
+            await task
+
+    asyncio.run(run_lane())
+
+    starts = [g for (kind, g) in order if kind == "start"]
+    ends = [g for (kind, g) in order if kind == "end"]
+    assert starts == ["g1", "g2"]
+    # Both groups started before either finished => they ran concurrently.
+    assert order.index(("start", "g2")) < order.index(("end", "g1"))
+    assert sorted(ends) == ["g1", "g2"]
+
+
+def test_bridge_group_lane_does_not_stack_same_group(tmp_path, monkeypatch):
+    """A second lane pass must not start a duplicate poll for a busy group."""
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    mod = _load_bridge_module("group_multitask_guard")
+    runner = mod.BridgeRunner(login_mode=False, headed=False)
+    runner.group_map = {"g1": {"peer_id": "-1001", "title": "A"}}
+
+    async def no_refresh(*_a, **_k):
+        return None
+
+    started: list = []
+
+    async def fake_poll(group_id, binding):
+        started.append(group_id)
+        await asyncio.sleep(0.2)
+
+    runner.refresh_dialogs = no_refresh
+    runner._heartbeat_due = lambda _gid: False
+    runner.poll_group = fake_poll
+
+    async def run_two_passes():
+        await runner._run_group_lane()
+        await runner._run_group_lane()  # g1 is still running here
+        for task in list(runner._group_tasks.values()):
+            await task
+
+    asyncio.run(run_two_passes())
+
+    assert started == ["g1"]
+    assert mod.GROUP_CONCURRENCY >= 1
+    assert hasattr(mod.BridgeRunner, "_process_group")
+    assert "_group_tasks" in runner.__dict__
+
+
 # ---------------------------------------------------------------------------
 # Download condition (gate): manual dashboard approval
 # ---------------------------------------------------------------------------

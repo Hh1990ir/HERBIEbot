@@ -157,6 +157,11 @@ PV_ERROR_BACKOFF = max(5.0, _env_float("EITAA_BRIDGE_PV_ERROR_BACKOFF", 30.0))
 PV_ERROR_MAX_BACKOFF = max(
     PV_ERROR_BACKOFF, _env_float("EITAA_BRIDGE_PV_ERROR_MAX_BACKOFF", 600.0)
 )
+# Multi-task group lane: each bound group is polled/answered in its own
+# background task so a slow AI/web-search reply for one group can never delay
+# another group's reply (the browser still serialises page.evaluate).  A bounded
+# semaphore keeps the number of concurrent group polls sane.
+GROUP_CONCURRENCY = max(1, _env_int("EITAA_BRIDGE_GROUP_CONCURRENCY", 6))
 
 
 def _pv_skip_active(st: Dict[str, Any]) -> bool:
@@ -1866,9 +1871,14 @@ class BridgeRunner:
         self._outbox_task: Optional["asyncio.Task[Any]"] = None
         # Single background group lane (refresh_dialogs + per-group poll). It is
         # isolated from the tick so the slow group work can never delay the
-        # 1-second PV pulse and starve DMs. This does not make group polling
-        # faster; it only stops it blocking the private-chat lane.
+        # 1-second PV pulse and starve DMs. Inside the lane each bound group runs
+        # in its own task (multi-task) so a slow reply for one group cannot delay
+        # the others.
         self._group_lane_task: Optional["asyncio.Task[Any]"] = None
+        # Per-group workers: one task per bound group, guarded so a group is
+        # never polled twice at once. Bounded by GROUP_CONCURRENCY.
+        self._group_tasks: Dict[str, "asyncio.Task[Any]"] = {}
+        self._group_sem: Optional["asyncio.Semaphore"] = None
 
         api_host = "127.0.0.1"
         api_port = os.getenv("API_PORT", "8000")
@@ -4063,6 +4073,10 @@ class BridgeRunner:
             if self._group_lane_task is not None and not self._group_lane_task.done():
                 self._group_lane_task.cancel()
             self._group_lane_task = None
+            for _task in list(self._group_tasks.values()):
+                if not _task.done():
+                    _task.cancel()
+            self._group_tasks.clear()
             try:
                 if self.http is not None:
                     await self.http.aclose()
@@ -4083,11 +4097,51 @@ class BridgeRunner:
         """Refresh dialogs and poll/heartbeat every bound group.
 
         Runs as a single background task from the tick so the slow group work
-        never blocks the 1-second PV pulse lane. Cadence is unchanged; only the
-        scheduling is isolated.
+        never blocks the 1-second PV pulse lane.  Inside the lane each bound
+        group is dispatched to its **own** task (multi-task) so a slow
+        AI/web-search reply for one group can never delay another group's reply;
+        a bounded semaphore (GROUP_CONCURRENCY) keeps the browser work sane and a
+        per-group guard prevents stacking two polls for the same group.
         """
         await self.refresh_dialogs()
+        if self._group_sem is None:
+            self._group_sem = asyncio.Semaphore(GROUP_CONCURRENCY)
         for group_id, binding in list(self.group_map.items()):
+            existing = self._group_tasks.get(group_id)
+            if existing is not None and not existing.done():
+                # A previous poll for this group is still running (slow reply);
+                # do not stack another one — the next lane pass will pick up any
+                # new messages via the cursor.
+                continue
+            task = asyncio.create_task(self._process_group(group_id, binding))
+            self._group_tasks[group_id] = task
+            task.add_done_callback(
+                lambda finished, gid=group_id: self._on_group_task_done(
+                    gid, finished
+                )
+            )
+
+    def _on_group_task_done(self, group_id: str, task: "asyncio.Task[Any]") -> None:
+        if self._group_tasks.get(group_id) is task:
+            self._group_tasks.pop(group_id, None)
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            logger.warning("Group worker for %s failed: %s", group_id, exc)
+            gs = self.state.setdefault("groups", {}).setdefault(group_id, {})
+            gs["last_error"] = _preview(str(exc), 300)
+            self.add_error(f"گروه {group_id}: {exc}")
+
+    async def _process_group(
+        self, group_id: str, binding: Dict[str, Any]
+    ) -> None:
+        """Poll/heartbeat one bound group in its own task (multi-task lane)."""
+
+        sem = self._group_sem
+        if sem is None:
+            sem = self._group_sem = asyncio.Semaphore(GROUP_CONCURRENCY)
+        async with sem:
             try:
                 peer_id = to_int(binding.get("peer_id"))
                 if peer_id is not None and peer_id < 0:
