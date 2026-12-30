@@ -167,6 +167,20 @@ class PvDownloadLimitUpdate(BaseModel):
     step: int = Field(default=5, ge=1, le=1000)
 
 
+class PvTokenUpdate(BaseModel):
+    """Dashboard control for one PV user's token balance (item 6).
+
+    ``action`` is ``increase``/``decrease`` (move the balance by ``step``),
+    ``reset`` (drop an explicit balance so the plan grant applies), 
+    ``reset_to_grant`` (set it to the plan's monthly grant) or ``set`` (an
+    explicit decimal ``value``; ``0`` = no tokens left).
+    """
+
+    action: Literal["increase", "decrease", "reset", "reset_to_grant", "set"] = "set"
+    value: Optional[float] = Field(default=None, ge=0, le=10_000_000)
+    step: float = Field(default=5.0, ge=0.1, le=100_000)
+
+
 class PvDownloadPresetCreate(BaseModel):
     """A saved "ready" download recipe or a user's default profile."""
 

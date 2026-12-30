@@ -66,6 +66,22 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         "caption_show_prompt": True,
         "dedication_enabled": True,
     },
+    # Per-group command switches (item 9): one master key for all commands plus a
+    # separate toggle per command group, editable from the group dashboard page.
+    # ``enabled`` off closes every command group at once; each group key closes
+    # only its own commands.  Help and ordinary AI chat are never gated.
+    "commands": {
+        "enabled": True,
+        "locks": True,
+        "moderation": True,
+        "admins": True,
+        "rules": True,
+        "cleanup": True,
+        "filters": True,
+        "fun": True,
+        "points": True,
+        "ai": True,
+    },
 }
 
 

@@ -1656,25 +1656,21 @@ def test_download_platform_and_intro_and_instagram(tmp_path, monkeypatch, db_fac
             await db.commit()
             settings_row = await pv.get_settings_row(db)
 
-            # Instagram link -> works like YouTube and shows the intro first.
+            # Instagram is disabled for now (item 7): an Instagram link is
+            # refused honestly instead of starting the form.
             reply, intent = await pv._start_download_request(
                 db, contact, "پست‌های https://instagram.com/Page", settings_row
             )
-            assert intent in {
-                "download_kind_menu",
-                "download_range_menu",
-                "download_count_menu",
-                "download_quality_menu",
-            }
-            assert "راهنمای دانلود" in reply
+            assert intent == "download_instagram_unavailable"
+            assert "اینستاگرام" in reply
             await db.commit()
 
-            # Instagram topic-only -> honest "link required".
+            # Instagram topic-only -> the same honest "unavailable" answer.
             contact.download_gate_status = "none"
             reply2, intent2 = await pv._start_download_request(
                 db, contact, "دانلود ویدیوهای اینستاگرام", settings_row
             )
-            assert intent2 == "download_instagram_needs_link"
+            assert intent2 == "download_instagram_unavailable"
 
     asyncio.run(scenario())
 
@@ -3565,9 +3561,10 @@ def test_pv_topic_search_asks_kind_then_lists(tmp_path, monkeypatch, db_factory)
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
             await db.commit()
-            # A topical message with no URL -> search, then the kind question.
+            # The explicit topic command -> search, then the kind question.
             reply, intent = await pv._start_download_request(
-                db, contact, "سرودهای حماسی", await pv.get_settings_row(db)
+                db, contact, "دانلود موضوع «سرودهای حماسی»", await pv.get_settings_row(db),
+                topic="سرودهای حماسی",
             )
             assert intent == "download_kind_menu"
             assert "راهنمای دانلود" in reply
@@ -3637,7 +3634,8 @@ def test_pv_topic_search_range_lists_requested_count(tmp_path, monkeypatch, db_f
             )
             await db.commit()
             _, intent = await pv._start_download_request(
-                db, contact, "مستندهای فضایی", await pv.get_settings_row(db)
+                db, contact, "دانلود موضوع «مستندهای فضایی»", await pv.get_settings_row(db),
+                topic="مستندهای فضایی",
             )
             assert intent == "download_kind_menu"
             req = await pv._active_download_request(db, contact)

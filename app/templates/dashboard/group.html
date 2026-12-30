@@ -498,6 +498,70 @@
   <div id="imageAlert" class="alert"></div>
 </details>
 
+<!-- Group command control (item 9): master + per-command-group switches -->
+<details class="card" id="commandsCard">
+  <summary>🎛 کنترل دستورهای گروه (باز/بسته کردن دستورها)</summary>
+  <p class="muted" style="margin-top:10px;">
+    با <b>کلید اصلی</b> می‌توانید همهٔ دستورهای مدیریتی گروه را یک‌جا ببندید یا باز کنید.
+    هر ردیف جداگانه هم فقط یک دستهٔ دستور را باز/بسته می‌کند. «راهنما» و گفتگوی عادی
+    هوش مصنوعی همیشه فعال می‌مانند.
+  </p>
+  <div class="row" style="margin-top:12px; align-items: stretch;">
+    <div class="field" style="flex:1; min-width: 200px;">
+      <label for="cmdMaster">🔑 کلید اصلی (همهٔ دستورها)</label>
+      <select id="cmdMaster"><option value="true">✅ باز</option><option value="false">⛔️ بسته</option></select>
+    </div>
+  </div>
+  <div class="row" style="margin-top:12px; align-items: stretch; flex-wrap: wrap;">
+    <div class="field" style="flex:1; min-width: 190px;">
+      <label for="cmdLocks">🔐 قفل/باز کردن گروه</label>
+      <select id="cmdLocks"><option value="true">✅ باز</option><option value="false">⛔️ بسته</option></select>
+    </div>
+    <div class="field" style="flex:1; min-width: 190px;">
+      <label for="cmdModeration">👮 کنترل کاربران</label>
+      <select id="cmdModeration"><option value="true">✅ باز</option><option value="false">⛔️ بسته</option></select>
+    </div>
+    <div class="field" style="flex:1; min-width: 190px;">
+      <label for="cmdAdmins">🛡 مدیران و کاربران ویژه</label>
+      <select id="cmdAdmins"><option value="true">✅ باز</option><option value="false">⛔️ بسته</option></select>
+    </div>
+  </div>
+  <div class="row" style="margin-top:12px; align-items: stretch; flex-wrap: wrap;">
+    <div class="field" style="flex:1; min-width: 190px;">
+      <label for="cmdRules">📜 قوانین گروه</label>
+      <select id="cmdRules"><option value="true">✅ باز</option><option value="false">⛔️ بسته</option></select>
+    </div>
+    <div class="field" style="flex:1; min-width: 190px;">
+      <label for="cmdCleanup">🗑 پاک‌سازی پیام‌ها</label>
+      <select id="cmdCleanup"><option value="true">✅ باز</option><option value="false">⛔️ بسته</option></select>
+    </div>
+    <div class="field" style="flex:1; min-width: 190px;">
+      <label for="cmdFilters">🧹 فیلتر کلمات</label>
+      <select id="cmdFilters"><option value="true">✅ باز</option><option value="false">⛔️ بسته</option></select>
+    </div>
+  </div>
+  <div class="row" style="margin-top:12px; align-items: stretch; flex-wrap: wrap;">
+    <div class="field" style="flex:1; min-width: 190px;">
+      <label for="cmdFun">🎲 سرگرمی، هوا، محاسبه و تصویر</label>
+      <select id="cmdFun"><option value="true">✅ باز</option><option value="false">⛔️ بسته</option></select>
+    </div>
+    <div class="field" style="flex:1; min-width: 190px;">
+      <label for="cmdPoints">⭐️ امتیاز کاربران</label>
+      <select id="cmdPoints"><option value="true">✅ باز</option><option value="false">⛔️ بسته</option></select>
+    </div>
+    <div class="field" style="flex:1; min-width: 190px;">
+      <label for="cmdAi">🤖 دستیار و ابزارهای مدیریتی</label>
+      <select id="cmdAi"><option value="true">✅ باز</option><option value="false">⛔️ بسته</option></select>
+    </div>
+  </div>
+  <div class="row" style="margin-top:12px;">
+    <button class="btn" onclick="saveCommandSettings(this)">💾 ذخیره</button>
+    <button class="btn btn-outline" onclick="loadCommandSettings(this)">🔄 بروزرسانی</button>
+    <span class="muted" style="align-self:center;">پیش‌فرض: همهٔ دستورها باز هستند.</span>
+  </div>
+  <div id="commandsAlert" class="alert"></div>
+</details>
+
 
   <summary>🌐 اینترنت، داده‌ها، تقویم، ترجمه و نرخ‌ها</summary>
   <p class="muted" style="margin-top:10px;">جستجو/خبر/آب‌وهوا با کلیدهای محیطی و کش واقعی؛ تقویم شمسی/میلادی/قمری؛ نرخ‌ها با منبع و برچسب نوع بازار.</p>
@@ -1386,6 +1450,50 @@
       showAlert("imageAlert", "✅ تنظیمات ساخت تصویر ذخیره شد.", "ok");
     } catch (err) { showAlert("imageAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
   }
+
+  async function loadCommandSettings(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/groups/{{ group.id }}/features/commands`);
+      const data = await readJson(res);
+      const s = (data && data.settings) || {};
+      const set = (id, val) => { const el = document.getElementById(id); if (el) el.value = (val === false) ? "false" : "true"; };
+      set("cmdMaster", s.enabled);
+      set("cmdLocks", s.locks);
+      set("cmdModeration", s.moderation);
+      set("cmdAdmins", s.admins);
+      set("cmdRules", s.rules);
+      set("cmdCleanup", s.cleanup);
+      set("cmdFilters", s.filters);
+      set("cmdFun", s.fun);
+      set("cmdPoints", s.points);
+      set("cmdAi", s.ai);
+      showAlert("commandsAlert", "✅ کنترل دستورها بارگذاری شد.", "ok");
+    } catch (err) { showAlert("commandsAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function saveCommandSettings(btn) {
+    const on = (id) => document.getElementById(id).value === "true";
+    const updates = {
+      enabled: on("cmdMaster"),
+      locks: on("cmdLocks"),
+      moderation: on("cmdModeration"),
+      admins: on("cmdAdmins"),
+      rules: on("cmdRules"),
+      cleanup: on("cmdCleanup"),
+      filters: on("cmdFilters"),
+      fun: on("cmdFun"),
+      points: on("cmdPoints"),
+      ai: on("cmdAi"),
+    };
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/groups/{{ group.id }}/features/commands`, { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ updates }) });
+      const data = await readJson(res);
+      showAlert("commandsAlert", "✅ کنترل دستورها ذخیره شد.", "ok");
+    } catch (err) { showAlert("commandsAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
+  }
+
 
   async function saveWebServices(btn) {
     if (btn) btn.disabled = true;

@@ -191,6 +191,14 @@ class Settings(BaseSettings):
     PV_DOWNLOAD_SEARCH_LIMIT: int = Field(20, ge=1, le=60)
     PV_DOWNLOAD_TIMEOUT_SECONDS: int = Field(900, ge=30, le=7200)
     PV_DOWNLOAD_MAX_HEIGHT: int = Field(1080, ge=144, le=4320)
+    # Eitaa re-compresses an uploaded video, so a file sent at the exact requested
+    # resolution arrives a tier lower.  When enabled, Herby downloads one tier
+    # above the requested resolution (e.g. target 720 -> download 1080, target
+    # 360 -> download 480) so the user receives the quality they picked.  The
+    # compensated height is capped by PV_DOWNLOAD_COMPENSATE_MAX_HEIGHT (never
+    # below the target or the plan ceiling).
+    PV_QUALITY_COMPENSATE: bool = Field(True)
+    PV_DOWNLOAD_COMPENSATE_MAX_HEIGHT: int = Field(1080, ge=144, le=4320)
     # When a provider ("Too Many Requests"/429/FLOOD_WAIT) rate-limits a
     # download or a bridge send, wait this long and retry instead of failing
     # outright (bounded by PV_DOWNLOAD_MAX_RETRIES).

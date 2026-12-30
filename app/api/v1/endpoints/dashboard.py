@@ -102,6 +102,7 @@ from app.schemas.chatbot import (
     PvDownloadPresetCreate,
     PvDownloadPresetUpdate,
     PvPotProviderUpdate,
+    PvTokenUpdate,
     SubscriptionAssign,
 )
 from app.schemas.dashboard import (
@@ -3345,6 +3346,48 @@ async def api_private_set_download_limit(
     return result
 
 
+@router.post(
+    "/api/private/contacts/{contact_id}/tokens",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_set_tokens(
+    request: Request,
+    contact_id: str,
+    payload: PvTokenUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """«کم/زیاد/ریست/شارژ» a PV user's download token balance (item 6)."""
+
+    principal = _require_global_pv(request)
+    result = await private_chat_service.set_token_balance(
+        db,
+        contact_id,
+        action=payload.action,
+        value=payload.value,
+        step=payload.step,
+        commit=True,
+    )
+    if not result.get("ok"):
+        raise HTTPException(
+            status_code=404 if result.get("error") == "not_found" else 400,
+            detail=result.get("message") or "تنظیم توکن ناموفق بود.",
+        )
+    contact = result.get("contact") or {}
+    await audit_event(
+        db,
+        "private.tokens_updated",
+        actor=principal,
+        detail={
+            "user_id": contact.get("user_id"),
+            "action": payload.action,
+            "balance": contact.get("token_balance"),
+        },
+        source="dashboard_private",
+    )
+    await db.commit()
+    return result
+
+
 @router.get(
     "/api/private/presets",
     dependencies=[Depends(verify_dashboard_secret)],
@@ -3767,6 +3810,8 @@ async def _subscriptions_overview(db: AsyncSession) -> Dict[str, Any]:
                 "effective_limit": effective,
                 "download_limit_override": getattr(c, "download_limit_override", None),
                 "token_remaining": remaining,
+                "token_balance": subscriptions_service.effective_token_balance(c),
+                "token_grant": subscriptions_service.token_grant(c),
             }
         )
 

@@ -91,10 +91,11 @@
 <div class="card sub-panel" id="subPanelPv" style="display:none;">
   <h2>🎬 پلن دانلودر و چت‌بات (یوزربه‌یوزر)</h2>
   <p class="muted">
-    سقف دانلود (توکن) هر کاربر را همین‌جا مدیریت کن: «توکن باقی‌مانده» یعنی چند دانلود
-    تا سقف فعلی مانده، و در ستون «ویرایش توکن» می‌توانی عدد توکن را دستی ثبت کنی
-    (۰ = نامحدود)، با ➖/➕ کم و زیاد کنی، با ↺ به سقف پلن برگردانی یا با ۰ مصرف این ماه را صفر کنی.
-    ستون «سقف مصرف» نشان می‌دهد سقف فعلی از پلن می‌آید یا «مخصوص» این کاربر است.
+    سقف دانلود (تعداد پست) و <b>توکن</b> هر کاربر را همین‌جا مدیریت کن. «توکن باقی‌مانده»
+    یعنی چند پست تا سقف فعلی پلن مانده، و «کیف پول توکن» موجودی امتیاز دانلود است که با هر
+    ارسال واقعی به‌اندازهٔ فهرست قیمت پایین کم می‌شود. در ستون «ویرایش سقف» عدد سقف را دستی
+    ثبت کن (۰ = نامحدود)، با ➖/➕ کم و زیاد کن، با ↺ به سقف پلن برگردان یا با ۰ مصرف این ماه
+    را صفر کن. در «کیف پول توکن» هم می‌توانی موجودی را شارژ/کم کنی.
   </p>
   <div class="sub-bulk">
     <label class="muted" style="display:flex; align-items:center; gap:8px;">
@@ -119,12 +120,14 @@
           <th>سقف مصرف</th>
           <th>پلن فعلی</th>
           <th>وضعیت</th>
-          <th>ویرایش توکن</th>
+          <th>ویرایش سقف</th>
+          <th>کیف پول توکن</th>
         </tr>
       </thead>
       <tbody id="subPvBody"></tbody>
     </table>
   </div>
+  <div id="subTokenPrices" class="sub-catalog"></div>
   <div id="subPvCatalog" class="sub-catalog"></div>
 </div>
 
@@ -223,6 +226,34 @@
       "</div>";
   }
 
+  function pvWalletCell(c) {
+    var id = escapeHtml(c.id);
+    var bal = (c.token_balance === null || c.token_balance === undefined) ? "—" : c.token_balance;
+    var grant = (c.token_grant === null || c.token_grant === undefined) ? "" : c.token_grant;
+    var label = (c.token_balance === null || c.token_balance === undefined)
+      ? "<span class='badge info'>♾ از پلن (" + escapeHtml(String(grant)) + ")</span>"
+      : "<span class='badge on'>" + escapeHtml(String(bal)) + " توکن</span>";
+    return "<div style='white-space:nowrap;'>" + label +
+      "<div class='pv-token-edit' style='margin-top:4px;'>" +
+      "<button type='button' class='btn btn-sm' data-pv-tok='" + id + "' data-pv-tok-action='decrease' title='کم کردن'>➖</button> " +
+      "<input type='number' step='0.5' min='0' value='" + escapeHtml(String(bal === "—" ? "" : bal)) + "' data-pv-tok-input='" + id + "' title='موجودی توکن' style='width:74px;'> " +
+      "<button type='button' class='btn btn-sm' data-pv-tok='" + id + "' data-pv-tok-action='set' title='ثبت موجودی'>✔</button> " +
+      "<button type='button' class='btn btn-sm' data-pv-tok='" + id + "' data-pv-tok-action='increase' title='شارژ'>➕</button> " +
+      "<button type='button' class='btn btn-sm btn-outline' data-pv-tok='" + id + "' data-pv-tok-action='reset_to_grant' title='برابر سهم پلن'>↺</button> " +
+      "</div></div>";
+  }
+
+  function subTokenPriceHtml() {
+    var prices = SUBS.token_prices || [];
+    if (!prices.length) return "";
+    return prices.map(function (group) {
+      var rows = (group.rows || []).map(function (r) {
+        return "<li>" + escapeHtml(r.quality) + " → <b>" + escapeHtml(String(r.cost)) + " توکن</b></li>";
+      }).join("");
+      return "<div class='sub-plan-card'><h3>🪙 " + escapeHtml(group.label) + "</h3><ul>" + rows + "</ul></div>";
+    }).join("");
+  }
+
   function subRender(kind) {
     if (kind === "groups") {
       var q = ($("subGroupSearch").value || "").trim().toLowerCase();
@@ -271,6 +302,7 @@
             (c.enabled ? "<span class='badge on'>فعال</span>" : "<span class='badge warn'>غیرفعال</span>")) +
             (c.plan_explicit ? "" : "<div class='muted' style='font-size:.75rem;'>پیش‌فرض</div>") + "</td>" +
           "<td>" + pvTokenEditCell(c) + "</td>" +
+          "<td>" + pvWalletCell(c) + "</td>" +
           "</tr>";
       }).join("");
       $("subPvCount").textContent = "(" + CONTACTS.length + ")";
@@ -363,6 +395,33 @@
     } finally { if (btn) btn.disabled = false; }
   }
 
+  async function subPvToken(id, action, btn) {
+    var body = { action: action };
+    if (action === "set") {
+      var input = document.querySelector("input[data-pv-tok-input=\"" + id + "\"]");
+      var value = input ? parseFloat(input.value) : NaN;
+      if (isNaN(value) || value < 0) {
+        subShow("موجودی توکن را درست وارد کن (مثلاً 12.5).", "err");
+        return;
+      }
+      body.value = value;
+    }
+    if (btn) btn.disabled = true;
+    try {
+      await readJson(await apiFetch("/api/private/contacts/" + encodeURIComponent(id) + "/tokens", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }));
+      subShow(action === "set" ? "✅ موجودی توکن ثبت شد."
+        : (action === "reset_to_grant" ? "✅ موجودی برابر سهم پلن شد."
+          : (action === "reset" ? "✅ کیف پول به حالت پلن بازگشت." : "✅ موجودی توکن به‌روزرسانی شد.")), "ok");
+      await subReload(true);
+    } catch (err) {
+      subShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
   async function subApplyBulk(kind, btn) {
     var store = kind === "groups" ? selectedGroups : selectedPv;
     var ids = Object.keys(store).filter(function (k) { return store[k]; });
@@ -425,12 +484,21 @@
       var action = target.getAttribute("data-pv-limit-action");
       if (id && action) subPvLimit(id, action, target);
     });
+    pvBody.addEventListener("click", function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var tokId = target.getAttribute("data-pv-tok");
+      var tokAction = target.getAttribute("data-pv-tok-action");
+      if (tokId && tokAction) subPvToken(tokId, tokAction, target);
+    });
     pvBody.addEventListener("keydown", function (event) {
       if (event.key !== "Enter") return;
       var target = event.target;
       if (!target || !target.getAttribute) return;
       var id = target.getAttribute("data-pv-limit-input");
       if (id) { event.preventDefault(); subPvLimit(id, "set", target); }
+      var tokId = target.getAttribute("data-pv-tok-input");
+      if (tokId) { event.preventDefault(); subPvToken(tokId, "set", target); }
     });
   }
 
@@ -439,5 +507,6 @@
   subRender("pv");
   if ($("subGroupCatalog")) $("subGroupCatalog").innerHTML = subCatalogHtml("groups");
   if ($("subPvCatalog")) $("subPvCatalog").innerHTML = subCatalogHtml("pv");
+  if ($("subTokenPrices")) $("subTokenPrices").innerHTML = subTokenPriceHtml();
 </script>
 {% endblock %}

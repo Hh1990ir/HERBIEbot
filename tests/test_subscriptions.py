@@ -116,7 +116,9 @@ def test_subscriptions_api_and_page(tmp_path, monkeypatch):
         assert page.status_code == 200
         assert "اشتراک" in page.text
         # Token controls now live on the subscriptions page.
-        assert "توکن باقی" in page.text and "ویرایش توکن" in page.text
+        assert "توکن باقی" in page.text and "کیف پول توکن" in page.text
+        # The token price list is embedded for the price cards next to the plans.
+        assert "token_prices" in page.text and "subTokenPrices" in page.text
 
         data = client.get("/api/subscriptions").json()
         assert "group_plans" in data and "pv_plans" in data

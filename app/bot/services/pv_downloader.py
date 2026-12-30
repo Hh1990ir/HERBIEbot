@@ -36,7 +36,11 @@ from app.bot.services import subscriptions
 from app.bot.services import pv_custom
 from app.bot.services import downloader_plugins as plugins
 from app.core.config import settings
-from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+from app.models.private_chat import (
+    PrivateChatContact,
+    PvDownloadItem,
+    PvDownloadRequest,
+)
 
 logger = logging.getLogger("herby.pv_downloader")
 
@@ -123,18 +127,26 @@ KIND_OPTIONS: List[Tuple[str, str]] = [
 ]
 KIND_KEYS = [key for key, _ in KIND_OPTIONS]
 
-# Supported platforms.  yt-dlp already handles both YouTube and Instagram; the
-# platform hint is used for honest guidance (Instagram cannot be searched by
-# topic, so a link is required) and for messaging.
+# Supported platforms for the downloader.  Instagram support is **disabled**
+# for now (the requested removal): its option is gone from the picker and any
+# Instagram link is answered honestly as unsupported.  ``detect_platform`` and
+# ``is_instagram_url`` are kept so an Instagram link can still be *recognised*
+# and politely refused (never silently mis-handled).
+INSTAGRAM_ENABLED = False
 PLATFORM_OPTIONS: List[Tuple[str, str]] = [
     ("youtube", "یوتیوب"),
-    ("instagram", "اینستاگرام"),
     ("other", "سایر سایت‌ها"),
 ]
 PLATFORM_KEYS = [key for key, _ in PLATFORM_OPTIONS]
 
 _YT_HOSTS = ("youtube.com", "youtu.be", "youtube-nocookie.com")
 _IG_HOSTS = ("instagram.com", "instagr.am")
+
+
+def instagram_enabled() -> bool:
+    """Whether Instagram downloads are currently enabled (removed for now)."""
+
+    return bool(INSTAGRAM_ENABLED)
 
 
 def is_youtube_url(url: str) -> bool:
@@ -430,6 +442,75 @@ def looks_like_download_request(text: str) -> bool:
     has_verb = any(word in low for word in _DOWNLOAD_VERBS)
     has_noun = any(word in low for word in _DOWNLOAD_NOUNS)
     return has_verb and has_noun
+
+
+# ---------------------------------------------------------------------------
+# Explicit text commands (the user asked for command-driven control)
+# ---------------------------------------------------------------------------
+# «دانلود موضوع "داستان های ترسناک"» (or «موضوع «...» را دانلود کن») starts a
+# YouTube topic search immediately.  A bare link starts the link/channel flow.
+_TOPIC_CMD_PATTERNS = (
+    re.compile(
+        r"^\s*(?:دانلود|داونلود|download)\s+(?:موضوع|topic)\s*[:\-]?\s*(?P<q>.+)$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+    re.compile(
+        r"^\s*(?:موضوع|topic)\s*[:\-]?\s*(?P<q>.+?)\s*"
+        r"(?:رو|را)?\s*(?:دانلود|داونلود|download)(?:\s*کن)?\s*$",
+        re.IGNORECASE | re.DOTALL,
+    ),
+)
+_QUOTE_CHARS = "\"'«»\u201c\u201d\u2018\u2019"
+
+
+def _strip_quotes(value: str) -> str:
+    return str(value or "").strip().strip(_QUOTE_CHARS).strip()
+
+
+def parse_download_command(text: str) -> Optional[Dict[str, Any]]:
+    """Parse an explicit download command into ``{"command": ...}`` or ``None``.
+
+    Commands understood:
+    * ``دانلود موضوع "..."`` / ``موضوع «...» را دانلود کن`` → ``{"command":
+      "topic", "query": "..."}``
+    * any message carrying an http(s) link → ``{"command": "link", "url": ...}``
+      (a channel link downloads the channel; a video link the video).
+    """
+
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    for pattern in _TOPIC_CMD_PATTERNS:
+        match = pattern.match(raw)
+        if match:
+            query = _strip_quotes(match.group("q"))
+            if query:
+                return {"command": "topic", "query": query[:300]}
+    url = extract_url(raw)
+    if url:
+        return {"command": "link", "url": url}
+    return None
+
+
+def looks_like_download_wish(text: str) -> bool:
+    """A download *wish* that is not a usable command (no link, no topic cmd).
+
+    Used to answer honestly with the command list instead of guessing a topic
+    or dead-ending the chat.  Questions are never treated as a wish.
+    """
+
+    raw = str(text or "")
+    if not raw.strip() or extract_url(raw):
+        return False
+    if parse_download_command(raw) is not None:
+        return False
+    if _is_question(raw):
+        return False
+    low = raw.casefold()
+    has_verb = any(word in low for word in _DOWNLOAD_VERBS)
+    has_noun = any(word in low for word in _DOWNLOAD_NOUNS)
+    return has_verb and has_noun
+
 
 
 # ---------------------------------------------------------------------------
@@ -1156,13 +1237,27 @@ async def search(
 
 _QUALITY_HEIGHTS = {"1080": 1080, "720": 720, "480": 480, "360": 360}
 
+# Eitaa re-compresses an uploaded video, so a file sent at the exact requested
+# resolution arrives a tier lower (1080→720, 720→480, …).  To make the user
+# *receive* the resolution they picked, Herby downloads one tier **above** the
+# target (item 5: one-step compensation).  ``best``/``audio`` are unaffected.
+_COMPENSATE_UP = {360: 480, 480: 720, 720: 1080, 1080: 1440}
+
+
+def quality_compensation_enabled(compensate: Optional[bool] = None) -> bool:
+    if compensate is not None:
+        return bool(compensate)
+    return bool(getattr(settings, "PV_QUALITY_COMPENSATE", True))
+
 
 def requested_height(quality: str, *, max_height: Optional[int] = None) -> Optional[int]:
-    """Return the exact pixel height a quality key asks for (``None`` = best/audio).
+    """Return the pixel height the user *wants to receive* for a quality key.
 
     ``1080``/``720``/``480``/``360`` map to that exact height, clamped to the
     plan ceiling (``max_height``).  ``best``/``audio``/unknown return ``None`` so
-    the caller uses the ceiling / audio selector instead.
+    the caller uses the ceiling / audio selector instead.  This is the
+    user-facing / delivered target; the *downloaded* height may be one tier
+    higher (see :func:`download_height`).
     """
 
     key = str(quality or "best").strip().lower()
@@ -1173,19 +1268,53 @@ def requested_height(quality: str, *, max_height: Optional[int] = None) -> Optio
     return min(int(height), ceiling)
 
 
-def format_selector(quality: str, *, max_height: Optional[int] = None) -> str:
+def download_height(
+    quality: str,
+    *,
+    max_height: Optional[int] = None,
+    compensate: Optional[bool] = None,
+) -> Optional[int]:
+    """Return the height to actually *download* for a quality key.
+
+    With compensation on (the default) this is one tier above
+    :func:`requested_height` so Eitaa's compression lands on the requested
+    resolution.  It never goes below the target and is capped by
+    ``PV_DOWNLOAD_COMPENSATE_MAX_HEIGHT`` (default 1080) unless the plan ceiling
+    itself is higher.  ``best``/``audio`` return ``None``.
+    """
+
+    target = requested_height(quality, max_height=max_height)
+    if target is None:
+        return None
+    if not quality_compensation_enabled(compensate):
+        return target
+    up = _COMPENSATE_UP.get(int(target), int(target))
+    cap = int(getattr(settings, "PV_DOWNLOAD_COMPENSATE_MAX_HEIGHT", 0) or 0)
+    if cap <= 0:
+        cap = 1080
+    ceiling = int(max_height or 0)
+    cap = max(cap, ceiling)
+    return max(int(target), min(int(up), cap))
+
+
+def format_selector(
+    quality: str,
+    *,
+    max_height: Optional[int] = None,
+    compensate: Optional[bool] = None,
+) -> str:
     """Return the yt-dlp ``-f`` selector for a menu quality key.
 
-    A specific key (1080/720/…) prefers the **exact** height first and only then
-    the nearest lower one, so the requested resolution is honoured whenever the
-    video really has it (``best`` keeps the highest available up to the plan
-    ceiling).  yt-dlp picks the first selector that matches; the ``height=H``
-    branch guarantees the exact resolution, and ``height<=H`` only supplies the
-    honest nearest-lower fallback.
+    The selector targets the **compensated** download height (one tier above the
+    requested one, see :func:`download_height`) so the delivered file survives
+    Eitaa's compression.  A specific key prefers the **exact** download height
+    first and only then the nearest lower one, so the target is honoured whenever
+    the video really has it (``best`` keeps the highest available up to the plan
+    ceiling).  yt-dlp picks the first selector that matches.
     """
 
     ceiling = int(max_height or settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
-    target = requested_height(quality, max_height=max_height)
+    target = download_height(quality, max_height=max_height, compensate=compensate)
     has_ffmpeg = ffmpeg_available()
     if target:
         if has_ffmpeg:
@@ -1324,9 +1453,9 @@ def _download_attempts(
             )
         if str(quality or "best").strip().lower() != "audio":
             # Last resort: a progressive single-file fallback that still honours
-            # the requested resolution (exact height, then nearest lower) instead
-            # of silently dropping to 480p.
-            target = requested_height(quality, max_height=max_height)
+            # the (compensated) requested resolution — exact height, then nearest
+            # lower — instead of silently dropping to 480p.
+            target = download_height(quality, max_height=max_height)
             fallback_height = target or int(max_height or settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
             attempts.append(
                 download_command(
@@ -1728,8 +1857,13 @@ async def download_item(
         # URL without yt-dlp.  Honest: it only helps the subset of videos that
         # expose a progressive URL; a real bot wall still fails here.
         logger.info("yt-dlp failed (%s); trying the custom extractor fallback", classify_ytdlp_error(raw_text))
+        custom_h = download_height(quality, max_height=max_height)
         custom = await pv_custom.try_download(
-            url, folder, quality=quality, max_height=max_height, token=key or None
+            url,
+            folder,
+            quality=str(custom_h) if custom_h else quality,
+            max_height=custom_h or max_height,
+            token=key or None,
         )
         if custom.get("ok") and custom.get("path"):
             custom_path = Path(str(custom["path"]))
@@ -2842,6 +2976,17 @@ async def process_download_queue(
                         continue
                     if split.get("split"):
                         parts_payload = _parts_payload_from_split(list(split.get("parts") or []))
+                # Token cost (item 6): a short is charged once; a long video is
+                # charged per part actually sent.  The cost is deducted only
+                # after a real bridge ``ok=true`` (see ``_charge_item_tokens``).
+                _kind = "short" if bool(item.is_short) else "long"
+                item.token_cost = subscriptions.download_cost(
+                    _kind,
+                    request.quality or "best",
+                    parts=len(parts_payload) or 1,
+                    duration=item.duration_seconds,
+                    size=item.size_bytes,
+                )
                 item.result_detail = {
                     **_item_detail(item),
                     "need_resend": False,
@@ -2951,29 +3096,65 @@ async def _notify(db: AsyncSession, request: PvDownloadRequest, text: str) -> No
         logger.debug("PV download notify failed: %s", exc)
 
 
-async def _remaining_quota_note(db: AsyncSession, request: PvDownloadRequest) -> str:
-    """A short Persian line with the user's remaining download tokens (videos).
+def _fmt_tokens(value: Any) -> str:
+    """Format a token amount without a trailing ``.0`` (300, 2.5, 1.25)."""
 
-    Computed from the real per-user cap (plan or override) and the real month
-    usage, so the number the user is told matches what is enforced next time.
+    try:
+        v = float(value)
+    except (TypeError, ValueError):
+        return "0"
+    if abs(v - round(v)) < 1e-9:
+        return str(int(round(v)))
+    return f"{v:.2f}".rstrip("0").rstrip(".")
+
+
+async def _charge_item_tokens(db: AsyncSession, item: PvDownloadItem) -> None:
+    """Deduct this item's token cost once, after a real send is confirmed.
+
+    Tokens are only charged when the bridge returned a real ``ok=true`` result,
+    so failed/cancelled downloads are free (item 6 decision).  A missing contact
+    or an unlimited balance is a safe no-op.
+    """
+
+    if bool(getattr(item, "tokens_charged", False)):
+        return
+    item.tokens_charged = True
+    cost = float(getattr(item, "token_cost", 0) or 0)
+    if cost <= 0 or not item.contact_id:
+        return
+    contact = await db.get(PrivateChatContact, item.contact_id)
+    if contact is None:
+        return
+    balance = subscriptions.effective_token_balance(contact)
+    if balance is None:
+        return
+    contact.token_balance = max(0.0, float(balance) - cost)
+    contact.token_reset_at = _now()
+
+
+async def _remaining_quota_note(db: AsyncSession, request: PvDownloadRequest) -> str:
+    """A short Persian line with the user's remaining download tokens (item 6).
+
+    Computed from the real decimal token balance (plan grant or an admin-set
+    value), so the number the user is told matches what is enforced next time.
     """
 
     try:
-        from app.models.private_chat import PrivateChatContact
-
         contact = None
         if request.contact_id:
             contact = await db.get(PrivateChatContact, request.contact_id)
         if contact is None:
             return ""
-        limit = subscriptions.effective_pv_monthly_limit(contact)
-        if not limit:
+        balance = subscriptions.effective_token_balance(contact)
+        if balance is None:
             return "♾ توکن دانلود شما نامحدود است."
-        used = await subscriptions.pv_posts_used_this_month(
-            db, contact.user_id, since=subscriptions.download_quota_reset_at(contact)
-        )
-        remaining = max(0, int(limit) - int(used))
-        return f"🔢 توکن دانلود باقی\u200cماندهٔ شما: {remaining} از {limit}"
+        grant = subscriptions.token_grant(contact)
+        if grant and grant > 0:
+            return (
+                f"🔢 توکن دانلود باقی\u200cماندهٔ شما: "
+                f"{_fmt_tokens(balance)} از {_fmt_tokens(grant)}"
+            )
+        return f"🔢 توکن دانلود باقی\u200cماندهٔ شما: {_fmt_tokens(balance)}"
     except Exception as exc:  # pragma: no cover - never break the done notice
         logger.debug("Remaining-quota note failed: %s", exc)
         return ""
@@ -3077,6 +3258,7 @@ async def reconcile_download_items(
             item.sent_at = _now()
             item.error = None
             item.result_detail = {**_item_detail(item), "need_resend": False}
+            await _charge_item_tokens(db, item)
             request_ids.add(item.request_id)
             changed += 1
             continue
@@ -3096,6 +3278,7 @@ async def reconcile_download_items(
             item.sent_at = _now()
             item.error = None
             item.result_detail = {**_item_detail(item), "need_resend": False}
+            await _charge_item_tokens(db, item)
         else:
             err = str(result.get("error") or "ارسال فایل از پل ناموفق بود.")
             # A bridge send can be rate-limited too (FLOOD_WAIT).  Re-queue the

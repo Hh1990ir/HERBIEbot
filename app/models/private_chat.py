@@ -109,6 +109,14 @@ class PrivateChatContact(Base, TimestampMixin):
     download_quota_reset_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Token/credit balance (item 6).  NULL = use the plan's monthly token grant;
+    # a decimal value is the admin-set / remaining balance.  Tokens are deducted
+    # only after a real bridge ``ok=true`` confirms a send.  ``token_reset_at``
+    # marks the last charge/reset so a new month restores the plan grant.
+    token_balance: Mapped[Optional[float]] = mapped_column(Float, nullable=True)
+    token_reset_at: Mapped[Optional[datetime]] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
     last_message_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -229,6 +237,10 @@ class PvDownloadItem(Base, TimestampMixin):
     result_detail: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
     sent_at: Mapped[Optional[datetime]] = mapped_column(DateTime(timezone=True), nullable=True)
     error: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+    # Token cost of this item (item 6), computed when it is queued; deducted only
+    # once, after a real bridge ``ok=true`` confirms the send.
+    token_cost: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    tokens_charged: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
 
 
 class PvCannedMessage(Base, TimestampMixin):

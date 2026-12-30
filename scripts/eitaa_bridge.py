@@ -1864,6 +1864,11 @@ class BridgeRunner:
         self._pv_tasks: Dict[str, "asyncio.Task[Any]"] = {}
         # Single background outbox worker (large uploads must not block).
         self._outbox_task: Optional["asyncio.Task[Any]"] = None
+        # Single background group lane (refresh_dialogs + per-group poll). It is
+        # isolated from the tick so the slow group work can never delay the
+        # 1-second PV pulse and starve DMs. This does not make group polling
+        # faster; it only stops it blocking the private-chat lane.
+        self._group_lane_task: Optional["asyncio.Task[Any]"] = None
 
         api_host = "127.0.0.1"
         api_port = os.getenv("API_PORT", "8000")
@@ -3934,26 +3939,15 @@ class BridgeRunner:
                                 self.add_error(f"پیوی‌ها: {exc}")
 
                     # --- slow lane: groups (POLL_INTERVAL) -------------------
+                    # Run the whole group body as one background task so this
+                    # tick returns immediately: the group lane can never delay
+                    # the next 1-second PV pulse and starve DMs.
                     if now - last_groups >= POLL_INTERVAL:
                         last_groups = now
-                        await self.refresh_dialogs()
-                        for group_id, binding in list(self.group_map.items()):
-                            try:
-                                peer_id = to_int(binding.get("peer_id"))
-                                if peer_id is not None and peer_id < 0:
-                                    gstate = self.ensure_group_state(group_id, binding, peer_id)
-                                    if self._heartbeat_due(group_id):
-                                        await self.heartbeat_group(
-                                            group_id, binding, peer_id, gstate
-                                        )
-                                await self.poll_group(group_id, binding)
-                            except Exception as exc:
-                                logger.exception("poll_group(%s) failed", group_id)
-                                gs = self.state.setdefault("groups", {}).setdefault(
-                                    group_id, {}
-                                )
-                                gs["last_error"] = _preview(str(exc), 300)
-                                self.add_error(f"گروه {group_id}: {exc}")
+                        if self._group_lane_task is None or self._group_lane_task.done():
+                            self._group_lane_task = asyncio.create_task(
+                                self._run_group_lane()
+                            )
 
                     status_message = (
                         "🟢 پل فعال است؛ پیام‌های گروه‌های متصل و پیوی‌های مجاز را "
@@ -4000,6 +3994,9 @@ class BridgeRunner:
             if self._outbox_task is not None and not self._outbox_task.done():
                 self._outbox_task.cancel()
             self._outbox_task = None
+            if self._group_lane_task is not None and not self._group_lane_task.done():
+                self._group_lane_task.cancel()
+            self._group_lane_task = None
             try:
                 if self.http is not None:
                     await self.http.aclose()
@@ -4015,6 +4012,32 @@ class BridgeRunner:
             except Exception:
                 pass
             logger.info("Bridge resources closed (exit_code=%s)", exit_code or 0)
+
+    async def _run_group_lane(self) -> None:
+        """Refresh dialogs and poll/heartbeat every bound group.
+
+        Runs as a single background task from the tick so the slow group work
+        never blocks the 1-second PV pulse lane. Cadence is unchanged; only the
+        scheduling is isolated.
+        """
+        await self.refresh_dialogs()
+        for group_id, binding in list(self.group_map.items()):
+            try:
+                peer_id = to_int(binding.get("peer_id"))
+                if peer_id is not None and peer_id < 0:
+                    gstate = self.ensure_group_state(group_id, binding, peer_id)
+                    if self._heartbeat_due(group_id):
+                        await self.heartbeat_group(
+                            group_id, binding, peer_id, gstate
+                        )
+                await self.poll_group(group_id, binding)
+            except Exception as exc:
+                logger.exception("poll_group(%s) failed", group_id)
+                gs = self.state.setdefault("groups", {}).setdefault(
+                    group_id, {}
+                )
+                gs["last_error"] = _preview(str(exc), 300)
+                self.add_error(f"گروه {group_id}: {exc}")
 
 
 def main(argv: Optional[List[str]] = None) -> int:

@@ -290,6 +290,98 @@ _SELF_PROTECT_REPLY = (
     "این محافظت از داشبورد هربی › «تنظیمات هوش مصنوعی گروه» قابل تغییر است."
 )
 
+# Per-group command switches (item 9).  Every management/utility command belongs
+# to exactly one group; the dashboard can close the master switch (all commands)
+# or a single group for a group.  Help and ordinary AI chat are never gated.
+_COMMAND_GROUPS: Dict[str, Dict[str, Any]] = {
+    "locks": {
+        "label": "قفل/باز کردن گروه",
+        "prefixes": ("lock_", "unlock_"),
+        "intents": set(),
+    },
+    "moderation": {
+        "label": "کنترل کاربران (بن/اخراج/سکوت/اخطار/حذف/پین)",
+        "prefixes": (),
+        "intents": {
+            "ban_user", "unban_user", "list_bans", "clear_bans",
+            "mute_user", "unmute_user", "list_mutes", "clear_mutes",
+            "set_warn_limit", "warn_user", "unwarn_user", "kick_user",
+            "pin_message", "delete_message", "violation_history", "clear_lists",
+        },
+    },
+    "admins": {
+        "label": "مدیران و کاربران ویژه",
+        "prefixes": (),
+        "intents": {
+            "add_admin", "remove_admin", "list_admins",
+            "add_special", "remove_special", "list_specials", "reload",
+        },
+    },
+    "rules": {
+        "label": "قوانین گروه",
+        "prefixes": (),
+        "intents": {"set_rules", "show_rules", "rules_history"},
+    },
+    "cleanup": {
+        "label": "پاک‌سازی پیام‌ها",
+        "prefixes": (),
+        "intents": {
+            "purge_messages", "purge_spam", "cleanup_messages", "cleanup_curse_words",
+        },
+    },
+    "filters": {
+        "label": "فیلتر کلمات",
+        "prefixes": (),
+        "intents": {"add_filter", "remove_filter", "list_filters", "clear_filters"},
+    },
+    "fun": {
+        "label": "سرگرمی، آب‌وهوا، محاسبه و تصویر",
+        "prefixes": (),
+        "intents": {
+            "fun_joke", "fun_fact", "fun_hafez", "fun_quote", "fun_quran",
+            "fun_weather", "fun_math", "fun_currency", "fun_bourse", "fun_news",
+            "fun_image", "economy_rates", "calendar_today", "date_convert",
+        },
+    },
+    "points": {
+        "label": "امتیاز کاربران",
+        "prefixes": (),
+        "intents": {"rep_plus", "rep_minus", "rep_top"},
+    },
+    "ai": {
+        "label": "دستیار هوشمند و ابزارهای مدیریتی",
+        "prefixes": (),
+        "intents": {
+            "web_search", "translate_text", "ai_poem", "summarize", "rename_group",
+            "content_history", "analytics_report", "member_report", "group_stats",
+            "saved_reports_list", "saved_report_save", "saved_report_select",
+            "saved_report_delete", "schedule_action", "schedule_list",
+            "schedule_cancel",
+        },
+    },
+}
+
+
+def command_group_for_intent(intent: str) -> Optional[str]:
+    """Return the command group an intent belongs to, or ``None`` for chat/help."""
+
+    value = str(intent or "")
+    if not value or value in {"help", "unknown"}:
+        return None
+    for key, spec in _COMMAND_GROUPS.items():
+        if any(value.startswith(prefix) for prefix in spec.get("prefixes") or ()):
+            return key
+    for key, spec in _COMMAND_GROUPS.items():
+        if value in (spec.get("intents") or set()):
+            return key
+    return None
+
+
+def command_group_labels() -> Dict[str, str]:
+    """``{group_key: Persian label}`` for the dashboard controls."""
+
+    return {key: str(spec.get("label") or key) for key, spec in _COMMAND_GROUPS.items()}
+
 
 def _herby_identifiers() -> set:
     """Names/usernames/ids that identify Herby's own signed-in account."""
@@ -1329,6 +1421,31 @@ async def handle_text_command(
     # --- Fun & status commands work even without a selected group ---------
     actor_id = _actor_user_id(actor)
     has_group_db = group is not None and db is not None
+
+    # Per-group command switches (item 9): a closed master switch stops every
+    # command group, and a closed group switch stops only its own commands.  Help
+    # and ordinary AI chat are never gated (``command_group_for_intent`` returns
+    # ``None`` for them).
+    if has_group_db and allow_commands:
+        _cmd_group = command_group_for_intent(intent)
+        if _cmd_group is not None:
+            from app.bot.services.feature_settings import get_feature_settings
+
+            _cmd_conf = await _get_or_create_config(db, group)
+            _cmd_settings = get_feature_settings(_cmd_conf, "commands")
+            _master_on = bool(_cmd_settings.get("enabled", True))
+            if not _master_on or not bool(_cmd_settings.get(_cmd_group, True)):
+                _scope = "همهٔ دستورها" if not _master_on else "این دستهٔ دستورها"
+                return CommandResult(
+                    reply=(
+                        f"⛔️ {_scope} برای این گروه در داشبورد هربی بسته شده است. "
+                        "برای فعال‌سازی، مدیر گروه باید در داشبورد هربی › صفحهٔ همین "
+                        "گروه › «کنترل دستورهای گروه» آن را روشن کند."
+                    ),
+                    intent=intent,
+                    applied=False,
+                    detail={"command_group_locked": _cmd_group, "master": _master_on},
+                )
 
     # Herby self-protection: when on (default), refuse any command that would
     # harm Herby's own account (kick / ban / mute / demote), whether the target

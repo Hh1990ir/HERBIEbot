@@ -157,6 +157,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "real_download": True,
             "max_height": 240,
             "monthly_posts": 5,
+            "monthly_tokens": 5.0,
             "web_search": False,
             "part_split": False,
             "destination": False,
@@ -167,7 +168,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "canned": False,
             "feature_locks": False,
             "download_gate": False,
-            "instagram": True,
+            "instagram": False,
             "ai_chat": True,
             "image_gen": False,
             "chat_quota_daily": 10,
@@ -177,7 +178,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
         "catalog": [
             "چت پیوی محدود: پاسخ کوتاه هوش مصنوعی با سقف روزانه کم",
             "بدون جست‌وجوی وب",
-            "دانلودر: ۵ پست تستی با کیفیت ۲۴۰p",
+            "دانلودر: ۵ توکن تستی با کیفیت ۲۴۰p",
             "بدون ارسال به گروه/کانال مقصد",
             "بدون تقسیم پارت و بدون کپشن",
             "بدون پیام آماده",
@@ -196,6 +197,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "real_download": True,
             "max_height": 360,
             "monthly_posts": 50,
+            "monthly_tokens": 50.0,
             "web_search": True,
             "part_split": False,
             "destination": False,
@@ -206,7 +208,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "canned": False,
             "feature_locks": False,
             "download_gate": False,
-            "instagram": True,
+            "instagram": False,
             "ai_chat": True,
             "image_gen": True,
             "chat_quota_daily": 50,
@@ -217,10 +219,10 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "چت پیوی با هوش مصنوعی محلی (Gemma 4) با سقف روزانه متعارف",
             "ساخت تصویر در پیوی («عکس بساز») با پرامپت انگلیسی + پیام تقدیم",
             "دانلود تا کیفیت ۳۶۰p",
-            "محدودیت ۵۰ پست در ماه",
+            "محدودیت ۵۰ توکن در ماه",
             "جست‌وجوی وب در چت پیوی (با سقف)",
             "دانلودر واقعی: لینک → فهرست → تعداد کم → کیفیت → کپشن ساده",
-            "پشتیبانی یوتیوب و اینستاگرام (با لینک)",
+            "پشتیبانی یوتیوب و سایر سایت‌های yt-dlp (با لینک)",
             "ارسال فایل واقعی در همان پیوی",
             "بدون تقسیم پارت (فایل >۲۰ مگ ارسال نمی‌شود)",
             "بدون ارسال به گروه/کانال مقصد",
@@ -237,6 +239,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "real_download": True,
             "max_height": 480,
             "monthly_posts": 150,
+            "monthly_tokens": 150.0,
             "web_search": True,
             "part_split": True,
             "destination": True,
@@ -247,7 +250,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "canned": False,
             "feature_locks": False,
             "download_gate": False,
-            "instagram": True,
+            "instagram": False,
             "ai_chat": True,
             "image_gen": True,
             "chat_quota_daily": 150,
@@ -257,7 +260,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
         "catalog": [
             "همهٔ امکانات پلن برنزی",
             "دانلود تا کیفیت ۴۸۰p",
-            "محدودیت ۱۵۰ پست در ماه",
+            "محدودیت ۱۵۰ توکن در ماه",
             "تعداد بیشتر + انتخاب بازه («۲۰ تا ۵۰») و «همه»",
             "فرم کامل: نوع → تعداد → کیفیت → کپشن → پیام هدر → تگ",
             "ارسال به گروه/کانال مقصد",
@@ -278,6 +281,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "real_download": True,
             "max_height": 1080,
             "monthly_posts": 300,
+            "monthly_tokens": 300.0,
             "web_search": True,
             "part_split": True,
             "destination": True,
@@ -288,7 +292,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "canned": True,
             "feature_locks": True,
             "download_gate": True,
-            "instagram": True,
+            "instagram": False,
             "ai_chat": True,
             "image_gen": True,
             "chat_quota_daily": 500,
@@ -298,7 +302,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
         "catalog": [
             "همهٔ امکانات پلن نقره‌ای",
             "دانلود تا کیفیت ۱۰۸۰p/best",
-            "محدودیت ۳۰۰ پست در ماه",
+            "محدودیت ۳۰۰ توکن در ماه",
             "پیام‌های آمادهٔ زمان‌بندی‌شده (هر پیام بازهٔ خودش)",
             "پنج قفل مستقل قابلیت (AI/وب/دانلودر/آماده/غیرمتنی)",
             "سقف‌های بالاتر و پشتیبانی از حجم بالا",
@@ -559,6 +563,152 @@ async def pv_posts_used_this_month(
 
 
 # ---------------------------------------------------------------------------
+# PV token/credit system (item 6)
+# ---------------------------------------------------------------------------
+# Each downloader operation costs tokens per a fixed price list.  A *short* is
+# charged once; a *long* video is charged **per part** actually sent to Eitaa.
+# Tokens are deducted only after a real bridge ``ok=true`` result confirms the
+# send (see ``pv_downloader.reconcile_download_items``), so failed/cancelled
+# downloads are free.  The balance comes from the plan and an admin can charge or
+# reset it from the dashboard (next to the subscriptions).
+TOKEN_PRICES: Dict[str, Dict[str, float]] = {
+    "short": {"best": 2.5, "1080": 2.5, "720": 2.0, "480": 1.5, "360": 1.0, "240": 1.0, "audio": 1.0},
+    "long": {"best": 3.0, "1080": 3.0, "720": 2.0, "480": 1.5, "360": 1.0, "240": 1.0, "audio": 1.0},
+}
+_TOKEN_TIERS = ("1080", "720", "480", "360", "240", "audio", "best")
+
+
+def token_tier(quality: Any) -> str:
+    """Normalise a quality key to a price tier (``360`` is the floor tier)."""
+
+    key = str(quality or "best").strip().lower()
+    if key in TOKEN_PRICES["short"]:
+        return key
+    if key.isdigit():
+        return "360" if int(key) <= 360 else "best"
+    return "best"
+
+
+def download_cost(
+    kind: str,
+    quality: Any,
+    *,
+    parts: int = 1,
+    duration: Optional[float] = None,
+    size: Optional[int] = None,
+) -> float:
+    """Token cost for one delivered download (item 6).
+
+    ``kind`` is ``"short"`` or ``"long"`` (anything else is treated as short).
+    A short is charged once; a long video is charged **per part**.  The top
+    quality (``best``/``1080``) costs 2.5 for a short and 2.5–3 for a long part
+    (3.0 when the part is long/large), matching the size/time rule in the price
+    list.
+    """
+
+    is_long = str(kind or "").strip().lower() == "long"
+    table = TOKEN_PRICES["long"] if is_long else TOKEN_PRICES["short"]
+    tier = token_tier(quality)
+    base = float(table.get(tier, table["360"]))
+    if is_long and tier in {"best", "1080"}:
+        big = (duration is not None and float(duration or 0) >= 600) or (
+            size is not None and int(size or 0) >= 15 * 1024 * 1024
+        )
+        base = 3.0 if big else 2.5
+    return round(base * max(1, int(parts or 1)), 2)
+
+
+def estimate_request_cost(kind: str, quality: Any, count: int) -> float:
+    """A conservative pre-flight token estimate for ``count`` chosen posts.
+
+    Shorts are estimated one short each; long posts are estimated one part each
+    (a split into more parts costs more, which is settled per real part at
+    reconcile time).  Used only to refuse a request that clearly cannot afford
+    its selection.
+    """
+
+    n = max(0, int(count or 0))
+    return round(float(download_cost(kind, quality)) * n, 2)
+
+
+def token_grant(contact: Any) -> float:
+    """The plan's monthly token grant (0 = no grant / unlimited when off)."""
+
+    if not enforcement_on():
+        return 1_000_000.0
+    try:
+        return float(pv_features(pv_plan_code(contact)).get("monthly_tokens") or 0.0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def token_reset_at(contact: Any) -> Optional[datetime]:
+    if contact is None:
+        return None
+    if isinstance(contact, dict):
+        return contact.get("token_reset_at")
+    return getattr(contact, "token_reset_at", None)
+
+
+def effective_token_balance(
+    contact: Any, *, now: Optional[datetime] = None
+) -> Optional[float]:
+    """The token balance actually enforced (``None`` = unlimited).
+
+    An explicit per-user ``token_balance`` (set by an admin or a deduction) wins
+    over the plan grant; ``0`` really means "no tokens left".  When a new month
+    began after the last charge/reset (``token_reset_at``), the plan grant is
+    restored.  When enforcement is globally off the balance is effectively
+    unlimited.
+    """
+
+    grant = token_grant(contact)
+    reset = token_reset_at(contact)
+    if reset is not None:
+        moment = reset if reset.tzinfo is not None else reset.replace(tzinfo=timezone.utc)
+        if month_start(now or datetime.now(timezone.utc)) > moment:
+            return None if grant <= 0 else grant
+    raw = None
+    if contact is not None:
+        raw = contact.get("token_balance") if isinstance(contact, dict) else getattr(contact, "token_balance", None)
+    if raw is None:
+        return None if grant <= 0 else grant
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        return None if grant <= 0 else grant
+    return max(0.0, value)
+
+
+def token_price_list() -> List[Dict[str, Any]]:
+    """Ready-to-render price list for the dashboard (item 6)."""
+
+    return [
+        {
+            "kind": "short",
+            "label": "کلیپ کوتاه (Short / Reel)",
+            "rows": [
+                {"quality": "۱۰۸۰p / بهترین", "cost": 2.5},
+                {"quality": "۷۲۰p", "cost": 2.0},
+                {"quality": "۴۸۰p", "cost": 1.5},
+                {"quality": "۳۶۰p و پایین‌تر", "cost": 1.0},
+            ],
+        },
+        {
+            "kind": "long",
+            "label": "ویدیوی بلند (به‌ازای هر پارت ارسالی)",
+            "rows": [
+                {"quality": "۱۰۸۰p / بهترین (۲.۵ تا ۳ بر اساس حجم/زمان)", "cost": 3.0},
+                {"quality": "۷۲۰p", "cost": 2.0},
+                {"quality": "۴۸۰p", "cost": 1.5},
+                {"quality": "۳۶۰p و پایین‌تر", "cost": 1.0},
+            ],
+        },
+    ]
+
+
+
+# ---------------------------------------------------------------------------
 # Catalog serialization for the dashboard/API
 # ---------------------------------------------------------------------------
 
@@ -575,12 +725,14 @@ def catalog_payload() -> Dict[str, Any]:
     return {
         "group_plans": group_plan_catalog(),
         "pv_plans": pv_plan_catalog(),
+        "token_prices": token_price_list(),
         "default_group_plan": default_group_plan(),
         "default_pv_plan": default_pv_plan(),
         "enforced": enforcement_on(),
         "note": (
             "پلن هر گروه/کاربر به‌صورت مستقل قابل انتخاب است؛ نبود پلن یعنی پلن "
             "پیش‌فرض سامانه. قفل‌ها در همهٔ پلن‌های گروهی فعال‌اند (موتور قفل "
-            "واقعی هفت مجوز ایتا را پوشش می‌دهد)."
+            "واقعی هفت مجوز ایتا را پوشش می‌دهد). هر عملیات دانلود به‌اندازهٔ "
+            "فهرست قیمت توکن کم می‌کند و توکن فقط پس از ارسال واقعی کسر می‌شود."
         ),
     }

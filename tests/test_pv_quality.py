@@ -29,9 +29,15 @@ def test_format_selector_prefers_exact_then_nearest():
     assert "height=1080" in sel
     assert "height<=1080" in sel
 
+    # Default: one-step compensation (720 -> download 1080) so Eitaa's
+    # re-compression lands on the requested 720.
     sel720 = pv_downloader.format_selector("720", max_height=1080)
-    assert "height=720" in sel720
-    assert "height=1080" not in sel720
+    assert "height=1080" in sel720
+
+    # With compensation off the exact requested height is used.
+    exact = pv_downloader.format_selector("720", max_height=1080, compensate=False)
+    assert "height=720" in exact
+    assert "height=1080" not in exact
 
     # "best" keeps the ceiling behaviour and never pins an exact height.
     best = pv_downloader.format_selector("best", max_height=1080)
@@ -44,10 +50,11 @@ def test_download_attempts_fallback_keeps_requested_quality():
         "https://youtu.be/abc", "o.%(ext)s", quality="720", max_height=1080
     )
     joined = [" ".join(argv) for argv in attempts]
-    # Every attempt honours 720 (exact or nearest-lower); none drops to 480.
-    assert all(("height=720" in j or "height<=720" in j) for j in joined)
+    # Every attempt honours the compensated target 1080 (exact or nearest-lower);
+    # none drops below it.
+    assert all(("height=1080" in j or "height<=1080" in j) for j in joined)
     assert not any("height<=480" in j for j in joined)
-    assert any("height=720" in j for j in joined)
+    assert any("height=1080" in j for j in joined)
 
 
 def test_pick_progressive_honours_requested_quality():

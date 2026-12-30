@@ -293,6 +293,9 @@ def contact_dict(contact: PrivateChatContact) -> Dict[str, Any]:
         "download_quota_reset_at": _iso(getattr(contact, "download_quota_reset_at", None)),
         "plan_download_limit": subscriptions.pv_monthly_limit(contact),
         "effective_download_limit": subscriptions.effective_pv_monthly_limit(contact),
+        "token_balance": subscriptions.effective_token_balance(contact),
+        "token_grant": subscriptions.token_grant(contact),
+        "token_reset_at": _iso(getattr(contact, "token_reset_at", None)),
         "last_message_at": _iso(contact.last_message_at),
         "created_at": _iso(contact.created_at),
     }
@@ -572,6 +575,59 @@ async def set_download_limit(
     result = contact_dict(contact)
     result["used_this_month"] = used
     return {"ok": True, "contact": result, "plan_limit": plan_limit, "changed": changed}
+
+
+async def set_token_balance(
+    db: AsyncSession,
+    contact_id: str,
+    *,
+    action: str = "set",
+    value: Optional[float] = None,
+    step: float = 5.0,
+    commit: bool = True,
+) -> Dict[str, Any]:
+    """Dashboard control of one PV user's token balance (item 6).
+
+    ``action`` is one of ``increase``/``decrease`` (move the balance by
+    ``step``), ``reset`` (drop an explicit balance so the plan grant applies
+    again), ``reset_to_grant`` (set the balance to the plan's monthly grant), or
+    ``set`` (explicit decimal ``value``; ``0`` really means "no tokens left").
+    The stored balance is what the downloader enforces and what a confirmed send
+    deducts — nothing is faked.
+    """
+
+    contact = await db.get(PrivateChatContact, contact_id)
+    if contact is None:
+        return {"ok": False, "error": "not_found", "message": "کاربر لیست پیوی پیدا نشد."}
+    grant = subscriptions.token_grant(contact)
+    current = subscriptions.effective_token_balance(contact)
+    if current is None:
+        current = float(grant or 0.0)
+    key = str(action or "set").strip()
+    if key == "increase":
+        contact.token_balance = round(float(current) + float(step or 5.0), 2)
+        contact.token_reset_at = _now()
+    elif key == "decrease":
+        contact.token_balance = max(0.0, round(float(current) - float(step or 5.0), 2))
+        contact.token_reset_at = _now()
+    elif key == "reset":
+        contact.token_balance = None
+        contact.token_reset_at = None
+    elif key == "reset_to_grant":
+        contact.token_balance = float(grant or 0.0)
+        contact.token_reset_at = _now()
+    else:  # set
+        if value is None:
+            return {"ok": False, "error": "missing_value", "message": "مقدار توکن لازم است."}
+        contact.token_balance = max(0.0, round(float(value), 2))
+        contact.token_reset_at = _now()
+    if commit:
+        await db.commit()
+        await db.refresh(contact)
+    else:
+        await db.flush()
+    result = contact_dict(contact)
+    return {"ok": True, "contact": result, "grant": grant}
 
 
 # ---------------------------------------------------------------------------
@@ -1190,6 +1246,14 @@ def _kind_menu_text(request: Optional[PvDownloadRequest] = None) -> str:
         count = _meta_count("header_count")
         if count:
             lines.append(f"📊 این کانال {count} پست دارد.")
+        elif meta.get("counts_unavailable"):
+            # The count could not be read (bot wall / transient).  Do not
+            # dead-end: the user can still pick a kind, which is enumerated at
+            # the range step; the real reason is shown honestly.
+            note = meta.get("counts_unavailable")
+            lines.append("ℹ️ الان نتوانستم تعداد پست‌های کانال را بخوانم" + (
+                f" ({note})." if isinstance(note, str) else "."
+            ) + " بااین‌حال نوع محتوا را انتخاب کن؛ در مرحلهٔ بعد دوباره تلاش می‌کنم.")
     for i, (_, label) in enumerate(pv_downloader.KIND_OPTIONS, start=1):
         lines.append(f"{i}) {label}")
     lines.append("شماره را بفرست (مثال: «1»). برای لغو «لغو».")
@@ -1199,18 +1263,20 @@ def _kind_menu_text(request: Optional[PvDownloadRequest] = None) -> str:
 def _download_intro_text() -> str:
     """Short Persian instructions shown before the download selection starts.
 
-    Always prepended to the first menu so the user knows they can either send a
-    topic (search) or a channel/post link with its platform (YouTube/Instagram).
+    Command-driven (item 2): a **link** starts a download; a **topic** is
+    searched only through the explicit ``دانلود موضوع "..."`` command; anything
+    else is ordinary chat.  Instagram support is currently disabled (item 7).
     """
 
     return (
         "🎬 راهنمای دانلود رسانه\n"
-        "می‌توانی یکی از این دو کار را انجام دهی:\n"
-        "۱) فقط «موضوع/نام» را بفرست (مثلاً «سرودهای حماسی») تا در یوتیوب برایت جست‌وجو کنم؛ "
-        "سپس می‌پرسم شورت می‌خواهی یا ویدیوی بلند، بعد بازهٔ نتایج را می‌پرسم، به همان "
-        "تعداد جست‌وجو می‌کنم و فهرست را نشانت می‌دهم.\n"
-        "۲) یا «لینک کانال/پست» را همراه با پلتفرم بفرست (یوتیوب یا اینستاگرام) تا پست‌هایش را بیاورم.\n"
-        "سپس نوع محتوا (شورت/بلند)، بازه/تعداد پست‌ها، کیفیت و بقیهٔ گزینه‌ها را می‌پرسم."
+        "برای دانلود یکی از این راه‌ها را استفاده کن:\n"
+        "۱) «لینک کانال/پست» را بفرست (یوتیوب یا هر سایت پشتیبانی‌شده)؛ خودم تشخیص "
+        "می‌دهم که دانلود است و فرم را شروع می‌کنم.\n"
+        "۲) برای جست‌وجوی موضوعی دستور «دانلود موضوع \"...\"» را بفرست (مثلاً "
+        "«دانلود موضوع \"داستان‌های ترسناک\"»)؛ فوراً در یوتیوب جست‌وجو می‌کنم، بعد "
+        "نوع (شورت/بلند) و بازهٔ نتایج را می‌پرسم، سپس فهرست را نشانت می‌دهم.\n"
+        "سپس کیفیت، تقسیم پارت، کپشن و مقصد را می‌پرسم. (دانلود اینستاگرام فعلاً غیرفعال است.)"
     )
 
 
@@ -1950,6 +2016,24 @@ def _reset_greeting_text(settings_row: PrivateChatSetting) -> str:
     return "\n".join(lines)
 
 
+def _download_commands_text(settings_row: PrivateChatSetting) -> str:
+    """A short, exact list of downloader commands (item 2)."""
+
+    lines = [
+        "🎬 برای دانلود، این دستورها را بفرست:",
+        "۱) **لینک** کانال یا پست را بفرست (مثلاً «پست‌های https://www.youtube.com/@Kanal» "
+        "یا «دانلود https://youtu.be/XXXX»)؛ خودم تشخیص می‌دهم که دانلود است.",
+        "۲) **دانلود موضوع \"...\"** — مثلاً «دانلود موضوع \"داستان‌های ترسناک\"»؛ فوراً در "
+        "یوتیوب جست‌وجو می‌کنم، بعد نوع (شورت/بلند) و بازه را می‌پرسم.",
+    ]
+    if bool(getattr(settings_row, "ai_enabled", True)):
+        lines.append(
+            "برای سؤال یا گفتگوی عادی فقط پیامت را بنویس (نیازی به دستور دانلود نیست)."
+        )
+    lines.append("برای دیدن همهٔ امکانات کلمهٔ «راهنما» را بفرست.")
+    return "\n".join(lines)
+
+
 def _help_text(settings_row: PrivateChatSetting) -> str:
     """Short Persian guide for the PV chatbot and media downloader."""
 
@@ -1971,18 +2055,23 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
         lines.append("۱) 💬 گفتگو/چت‌بات: در حال حاضر غیرفعال است.")
     if bool(getattr(settings_row, "downloader_enabled", False)) and bool(settings.PV_DOWNLOADER_ENABLED):
         lines.append(
-            "۲) 🎬 دانلود ویدیو: لینک یوتیوب/اینستاگرام (یا هر سایتی که yt-dlp پشتیبانی می‌کند) "
-            "یا نام کانال را بفرست؛ من یک «فرم دانلود» می‌پرسم: "
-            "نوع (شورت/ویدیوی بلند)، سپس **اول بازهٔ پست‌ها** (مثلاً «500 تا 600» یعنی پست‌های "
-            "۵۰۰ تا ۶۰۰، یا «20» یعنی ۲۰ پست آخر، یا «همه») را انتخاب می‌کنی، بعد "
-            "**فهرست همان بازه** را نشان می‌دهم و از داخلش با شمارهٔ پست (تکی مثل «550»، "
-            "چند/گروهی مثل «500 تا 510»، یا «همه») انتخاب می‌کنی. "
+            "۲) 🎬 دانلود ویدیو (دستوری): «لینک کانال/پست» را بفرست تا فرم دانلود را شروع "
+            "کنم؛ برای جست‌وجوی موضوعی دستور «دانلود موضوع \"...\"» را بفرست. "
+            "سپس نوع (شورت/ویدیوی بلند)، **بازهٔ پست‌ها** (مثلاً «500 تا 600»، یا «20» "
+            "یعنی ۲۰ پست آخر، یا «همه») را انتخاب می‌کنی، بعد **فهرست همان بازه** را نشان "
+            "می‌دهم و از داخلش با شمارهٔ پست (تکی مثل «550»، چند/گروهی مثل «500 تا 510»، "
+            "یا «همه») انتخاب می‌کنی. "
             "انتخاب بازه در پلن نقره‌ای و طلایی فعال است (پلن‌های پایین‌تر عدد/تک‌پست دارند). "
             "کیفیت، نحوهٔ تقسیم پارت‌ها برای ویدیوهای بلند (خودکار/بر اساس دقیقه/بر اساس مگ)، "
             "زبان کپشن (اختیاری)، اینکه پیام لینک قبل از فایل بیاید یا نه (اختیاری)، "
             "مقصد (همین پیوی یا یک گروه/کانال) و متن تگ. "
-            "سپس لینک‌ها را خودم برمی‌دارم، با yt-dlp دانلود می‌کنم، کپشنِ همراه ایموجی "
-            "می‌سازم، تگ را زیر آن می‌گذارم و پست را می‌فرستم."
+            "کیفیت را یک پله بالاتر از انتخاب تو دانلود می‌کنم چون ایتا ویدیو را فشرده "
+            "می‌کند، تا همان کیفیتی که خواستی به دستت برسد. دانلود اینستاگرام فعلاً غیرفعال است."
+        )
+        lines.append(
+            "🪙 توکن: هر دانلود به‌اندازهٔ فهرست قیمت توکن کم می‌کند و توکن فقط پس از "
+            "ارسال واقعی کسر می‌شود (شورت/بلند؛ بلند به‌ازای هر پارت). فهرست قیمت در "
+            "داشبورد کنار «اشتراک‌ها» است."
         )
         lines.append(
             "↩️ اصلاح و بازگشت: در هر مرحله از فرم، با فرستادن «قبلی» (یا «بازگشت») به مرحلهٔ "
@@ -2017,9 +2106,9 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
         )
     lines.append(
         "مثال دانلود: «پست‌های https://www.youtube.com/@Kanal رو دانلود کن، بخش Shorts» یا "
-        "«دانلود https://youtu.be/XXXX» یا «پست‌های اینستاگرام https://instagram.com/Page». "
-        "برای جست‌وجوی موضوعی فقط موضوع را بفرست (مثلاً «تریلرهای جدید») تا در یوتیوب "
-        "جست‌وجو کنم. برای لغو کار جاری «لغو» را بفرست."
+        "«دانلود https://youtu.be/XXXX» یا دستور موضوعی «دانلود موضوع \"داستان‌های ترسناک\"». "
+        "برای جست‌وجوی موضوعی فقط از دستور «دانلود موضوع «...»» استفاده کن. برای لغو کار جاری "
+        "«لغو» را بفرست."
     )
     if bool(getattr(settings_row, "downloader_enabled", False)) and bool(settings.PV_DOWNLOADER_ENABLED):
         lines.append(
@@ -2156,7 +2245,33 @@ async def _download_preflight(
             ),
             plan_code, feats, plan_max_height, remaining,
         )
+    # Token/credit gate (item 6): a zero balance blocks any new download until the
+    # admin charges tokens or a new month restores the plan grant.  The exact
+    # cost is settled (and deducted) per item only after a real send.
+    balance = subscriptions.effective_token_balance(contact)
+    if balance is not None and balance <= 0:
+        return (
+            (
+                "🔒 توکن دانلود شما تمام شده است. برای ادامه از مدیر بخواه توکن "
+                "شارژ کند یا ماه بعد دوباره تلاش کن.",
+                "download_tokens_exhausted",
+            ),
+            plan_code, feats, plan_max_height, remaining,
+        )
     return (None, plan_code, feats, plan_max_height, remaining)
+
+
+def _probe_failure_reason(probe: Dict[str, Any], *, fallback: str) -> str:
+    """A real, honest reason for a failed probe (never a bare generic line)."""
+
+    for key in ("message", "count_failed_message", "error"):
+        value = str((probe or {}).get(key) or "").strip()
+        if value:
+            return value
+    category = str((probe or {}).get("category") or "").strip()
+    if category:
+        return f"دریافت اطلاعات این لینک ناموفق بود ({category})."
+    return fallback
 
 
 async def _start_download_request(
@@ -2164,37 +2279,53 @@ async def _start_download_request(
     contact: PrivateChatContact,
     text: str,
     settings_row: PrivateChatSetting,
+    *,
+    topic: Optional[str] = None,
 ) -> Tuple[str, str]:
-    """Resolve the link/channel the user sent and return the selection menu."""
+    """Resolve the link/channel the user sent (or a topic command) and return
+    the selection menu.
+
+    A channel link without a kind reads both tabs to announce the counts; when
+    that read fails (YouTube bot wall / transient error) the flow is **not**
+    dead-ended — the real reason is surfaced and the user can still pick a kind,
+    which is enumerated at the range step.  A topic arrives only through the
+    explicit ``دانلود موضوع "..."`` command (item 2/3), never guessed from chat.
+    """
 
     early, plan_code, feats, plan_max_height, remaining = await _download_preflight(
         db, contact, settings_row, text=text
     )
     if early is not None:
         return early
-    plan_title = subscriptions.PV_PLANS[plan_code]["title_fa"]
     url = pv_downloader.extract_url(text)
     kind_hint = _kind_hint(text)
     platform = pv_downloader.detect_platform(url or text)
+    if (url and pv_downloader.is_instagram_url(url)) or (
+        not url and platform == "instagram"
+    ):
+        # Instagram downloads are disabled for now (item 7).
+        return (
+            "ℹ️ دانلود از اینستاگرام موقتاً غیرفعال شده است. لطفاً لینک یوتیوب یا "
+            "سایر سایت‌های پشتیبانی‌شده را بفرست.",
+            "download_instagram_unavailable",
+        )
+    topic_query = str(topic or "").strip()
     kind_counts: Optional[Dict[str, Any]] = None
     is_channel = bool(url) and pv_downloader._looks_like_channel_url(url)
-    if platform == "instagram" and not feats.get("instagram", True):
-        return (
-            f"ℹ️ پلن «{plan_title}» دانلود اینستاگرام را شامل نمی‌شود؛ برای آن پلن بالاتری لازم است.",
-            "download_instagram_locked",
-        )
+    is_channel_menu = bool(url) and is_channel and not kind_hint
     request = PvDownloadRequest(
         contact_id=contact.id,
         user_id=contact.user_id,
         peer_id=contact.peer_id or contact.user_id,
         status="awaiting_kind",
         source_kind="url" if url else "search",
-        source_ref=url or text[:500],
+        source_ref=url or topic_query or text[:500],
         selected=[],
         entries={"kind": kind_hint} if kind_hint else {},
     )
+    probe: Dict[str, Any] = {}
     if url:
-        if is_channel and not kind_hint:
+        if is_channel_menu:
             # A channel link: read both tabs so the bot can announce how many
             # long videos and how many shorts the channel has before asking.
             # No entry list is fetched here — the chosen kind is enumerated at
@@ -2203,31 +2334,42 @@ async def _start_download_request(
                 kind_counts = await pv_downloader.channel_kind_counts(url)
             except Exception:  # noqa: BLE001 - never break on a count error
                 kind_counts = None
-            probe = {"ok": bool(kind_counts and kind_counts.get("ok"))}
+            if kind_counts and kind_counts.get("ok"):
+                probe = {"ok": True, "title": kind_counts.get("title")}
+            else:
+                # The counts could not be read (bot wall / transient).  Do NOT
+                # dead-end: fall back to a plain probe so the user can still
+                # pick a kind, keeping the honest reason for the message.
+                probe = await pv_downloader.probe_kind(url, kind="any")
+                if not probe.get("ok"):
+                    message = str((kind_counts or {}).get("message") or "").strip()
+                    if message:
+                        probe["count_failed_message"] = message
         else:
             probe = await pv_downloader.probe_kind(url, kind=kind_hint or "any")
-    elif platform == "instagram":
-        # Instagram cannot be searched by topic; a link is required.
-        return (
-            "برای اینستاگرام باید لینک پست/کانال را بفرستی (اینستاگرام جست‌وجو بر اساس "
-            "موضوع ندارد). مثال: «پست‌های https://instagram.com/Page».",
-            "download_instagram_needs_link",
-        )
-    else:
+    elif topic_query:
         probe = await pv_downloader.search(
-            text,
+            topic_query,
             limit=int(getattr(settings, "PV_DOWNLOAD_SEARCH_LIMIT", 20) or 20),
             kind=kind_hint if kind_hint in ("short", "long") else None,
         )
+    else:
+        # No link and no explicit topic command: never guess a topic (item 2).
+        return (
+            "برای دانلود یا یک **لینک** (کانال/پست) بفرست یا دستور "
+            "«دانلود موضوع \"...\"» را بفرست. برای دیدن همهٔ دستورها کلمهٔ «راهنما» را بفرست.",
+            "download_needs_link_or_topic",
+        )
     entries = [e for e in (probe.get("entries") or []) if isinstance(e, dict)]
     have_counts = bool(kind_counts and kind_counts.get("ok"))
-    if not probe.get("ok") and not entries and not have_counts:
+    if not entries and not have_counts and not is_channel_menu:
         return (
-            "⚠️ " + str(probe.get("message") or "دریافت اطلاعات این لینک ناموفق بود."),
+            "⚠️ "
+            + _probe_failure_reason(
+                probe, fallback="دریافت اطلاعات این لینک ناموفق بود."
+            ),
             "download_probe_failed",
         )
-    if not entries and not have_counts:
-        return ("⚠️ هیچ پستی در این لینک پیدا نشد.", "download_no_entries")
     request.entries = {
         "entries": entries,
         "plan": plan_code,
@@ -2235,6 +2377,9 @@ async def _start_download_request(
         "caption_style": str(feats.get("smart_caption") or "smart"),
         "quota_remaining": remaining,
     }
+    balance = subscriptions.effective_token_balance(contact)
+    if balance is not None:
+        request.entries["token_balance"] = round(float(balance), 2)
     if probe.get("header_count"):
         try:
             request.entries["header_count"] = int(probe["header_count"])
@@ -2243,10 +2388,19 @@ async def _start_download_request(
     if have_counts:
         request.entries["long_count"] = int(kind_counts.get("long") or 0)
         request.entries["short_count"] = int(kind_counts.get("short") or 0)
+    if is_channel_menu and not have_counts:
+        # Honest note: the counts could not be read right now; the chosen kind is
+        # enumerated at the range step.  Keep the real reason when we have one.
+        note = str(
+            probe.get("count_failed_message") or probe.get("message") or ""
+        ).strip()
+        request.entries["counts_unavailable"] = note or True
     if kind_hint:
         request.entries["kind"] = kind_hint
     if platform:
         request.entries["platform"] = platform
+    if topic_query:
+        request.entries["topic"] = topic_query
     request.source_title = probe.get("title")
     request.extractor = probe.get("extractor")
     request.total_items = len(entries)
@@ -2300,6 +2454,30 @@ def _commit_items_for_request(
     if remaining is not None and remaining >= 0:
         chosen = chosen[: max(0, remaining)]
     quality = request.quality or "best"
+    # Token pre-check (item 6): refuse a selection the user clearly cannot afford
+    # before anything downloads.  The exact cost is still settled per real part
+    # and deducted only after a confirmed send.
+    _token_balance = subscriptions.effective_token_balance(contact)
+    if _token_balance is not None and chosen:
+        _estimate = round(
+            sum(
+                subscriptions.download_cost(
+                    "short" if bool(e.get("is_short")) else "long", quality
+                )
+                for e in chosen
+            ),
+            2,
+        )
+        if _estimate > 0 and _estimate > float(_token_balance) + 1e-9:
+            request.status = "cancelled"
+            return (
+                (
+                    f"🔒 توکن کافی نداری: این انتخاب حدود {_estimate:g} توکن لازم دارد "
+                    f"ولی موجودی تو {float(_token_balance):g} توکن است. تعداد/کیفیت را کم کن "
+                    "یا از مدیر بخواه توکن شارژ کند. (فهرست قیمت توکن در داشبورد › اشتراک‌ها)"
+                ),
+                "download_tokens_insufficient",
+            )
     if caption_style == "none":
         lang = "off"
     else:
@@ -2395,10 +2573,10 @@ async def _probe_source_entries(
         probe = await pv_downloader.probe_kind(url, kind=kind_hint or "any")
     elif platform == "instagram":
         return False, {
-            "intent": "download_instagram_needs_link",
+            "intent": "download_instagram_unavailable",
             "message": (
-                "برای اینستاگرام باید لینک پست/کانال را بفرستی (اینستاگرام جست‌وجو بر "
-                "اساس موضوع ندارد)."
+                "ℹ️ دانلود از اینستاگرام موقتاً غیرفعال شده است. لطفاً لینک یوتیوب یا "
+                "سایر سایت‌های پشتیبانی‌شده را بفرست."
             ),
         }
     else:
@@ -3791,23 +3969,38 @@ async def _process_private_event_inner(
             ) is not None:
                 reply, intent = await _run_preset(db, contact, settings_row, matched_preset, text)
                 detail["preset_id"] = matched_preset.id
-            elif settings_row.downloader_enabled and pv_downloader.looks_like_download_request(text):
-                queue_urls = pv_downloader.extract_urls(text)
-                default_preset = (
-                    await pv_presets.default_preset_for(db, contact.user_id)
-                    if queue_urls
-                    else None
-                )
-                if len(queue_urls) >= 2 or (queue_urls and default_preset is not None):
-                    profile = dict(getattr(default_preset, "settings", None) or {})
-                    if default_preset is not None and default_preset.count_spec:
-                        profile["count_spec"] = default_preset.count_spec
-                    reply, intent = await _run_link_queue(
-                        db, contact, settings_row, queue_urls, profile
+            elif settings_row.downloader_enabled and (
+                _dl_cmd := pv_downloader.parse_download_command(text)
+            ) is not None:
+                # Command-driven (item 2/3): a link -> the link/channel flow; the
+                # explicit «دانلود موضوع "..."» -> a YouTube topic search.
+                if _dl_cmd.get("command") == "topic":
+                    reply, intent = await _start_download_request(
+                        db, contact, text, settings_row, topic=str(_dl_cmd.get("query") or "")
                     )
-                    detail["queue"] = True
+                    detail["download_topic"] = str(_dl_cmd.get("query") or "")
                 else:
-                    reply, intent = await _start_download_request(db, contact, text, settings_row)
+                    queue_urls = pv_downloader.extract_urls(text)
+                    default_preset = (
+                        await pv_presets.default_preset_for(db, contact.user_id)
+                        if queue_urls
+                        else None
+                    )
+                    if len(queue_urls) >= 2 or (queue_urls and default_preset is not None):
+                        profile = dict(getattr(default_preset, "settings", None) or {})
+                        if default_preset is not None and default_preset.count_spec:
+                            profile["count_spec"] = default_preset.count_spec
+                        reply, intent = await _run_link_queue(
+                            db, contact, settings_row, queue_urls, profile
+                        )
+                        detail["queue"] = True
+                    else:
+                        reply, intent = await _start_download_request(db, contact, text, settings_row)
+            elif settings_row.downloader_enabled and pv_downloader.looks_like_download_wish(text):
+                # A download wish without a link/topic command: never guess a
+                # topic — answer with the exact command list instead (item 2).
+                reply = _download_commands_text(settings_row)
+                intent = "download_commands"
             elif (image_hit := _image_request(text, reply_text))[0]:
                 reply, intent, image_queued, image_detail = await _handle_image_request(
                     db,
