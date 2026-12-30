@@ -407,6 +407,42 @@ class Settings(BaseSettings):
         "OWNER", "SUPER_ADMIN", "ADMIN", "MODERATOR", "TRUSTED_MEMBER", "REGULAR_MEMBER",
     ]
 
+    # «ادمین پست» (post-admin, Section 5): an always-connected Herby copies posts
+    # from an outside source channel into the operator's Eitaa channel or a
+    # post-repository.  Telegram sources use a real Telethon client whose
+    # credentials live only in the environment (never in the DB/dashboard).
+    POST_ADMIN_ENABLED: bool = Field(
+        True, description="Enable the «ادمین پست» (post-admin) service"
+    )
+    POST_ADMIN_DIR: str = Field(
+        "data/media/post_admin", description="Where fetched/censored post media is stored"
+    )
+    POST_ADMIN_SCHEDULE_INTERVAL_SECONDS: int = Field(
+        60, ge=10, le=3600, description="Worker poll interval for due post-admin runs"
+    )
+    POST_ADMIN_MAX_POSTS_PER_RUN: int = Field(
+        20, ge=1, le=100, description="Safety cap on posts copied per run"
+    )
+    POST_ADMIN_DEFAULT_TIMEZONE: str = Field(
+        "Asia/Tehran", description="Timezone used for hourly scheduling"
+    )
+    # Telegram source client (Telethon).  A user session (string) is required to
+    # join and read arbitrary source channels; a bot token can only post to
+    # channels the bot itself administers.
+    TELEGRAM_ENABLED: bool = Field(
+        False, description="Enable the Telegram source client (requires credentials)"
+    )
+    TELEGRAM_API_ID: int = Field(0, description="Telegram API id (my.telegram.org)")
+    TELEGRAM_API_HASH: str = Field("", description="Telegram API hash")
+    TELEGRAM_BOT_TOKEN: str = Field("", description="Telegram bot token (optional)")
+    TELEGRAM_SESSION: str = Field(
+        "", description="Telethon StringSession for the operator account (join/read sources)"
+    )
+    TELEGRAM_TARGET_CHAT: str = Field(
+        "", description="Optional Telegram target channel id/@username for mirroring"
+    )
+    TELEGRAM_TIMEOUT_SECONDS: float = Field(30.0, ge=5.0, le=180.0)
+
     model_config = SettingsConfigDict(
         env_file=".env",
         env_file_encoding="utf-8",

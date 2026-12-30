@@ -2238,7 +2238,115 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
         "📎 پیام‌های غیرمتنی (عکس/ویدیو/فایل/صوت) تحلیل نمی‌شوند؛ برای ارسال فایل از "
         "«دانلود ویدیو» استفاده کن."
     )
+    lines.append(
+        "📤 ادمین پست: با «منبع ها» فهرست منبع‌ها، با «افزودن منبع <link>» ثبت منبع و با "
+        "«ادمین پست <link>» یک درخواست کپی می‌سازی؛ مدیریت کامل (مقصد، زمان‌بندی، گزینه‌ها) "
+        "در تب «ادمین پست» داشبورد است."
+    )
     return "\n".join(lines)
+
+
+def _parse_post_admin_command(text: str) -> Optional[Dict[str, Any]]:
+    """Recognise post-admin chat commands without stealing download intents."""
+
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    low = raw.casefold()
+    if "دانلود موضوع" in low or "وضعیت دانلود" in low or "لغو" in low:
+        return None
+    from app.bot.services import post_admin
+
+    return post_admin.parse_post_admin_command(raw)
+
+
+async def _handle_post_admin_command(
+    db: Any, contact: Any, settings_row: Any, command: Dict[str, Any]
+) -> tuple[str, str]:
+    """Answer a post-admin chat command honestly (sources + draft requests)."""
+
+    from app.bot.services import post_admin
+
+    action = str(command.get("action") or "")
+    user_id = str(contact.user_id)
+    post_settings = await post_admin.get_settings_row(db)
+    if not post_settings.enabled:
+        return "📤 سرویس «ادمین پست» در حال حاضر خاموش است.", "post_admin_disabled"
+
+    if action == "list_sources":
+        rows = await post_admin.list_sources(db, owner_user_id=user_id)
+        if not rows:
+            return (
+                "هنوز منبعی برای تو ثبت نشده است. با «افزودن منبع <link>» یکی اضافه کن.",
+                "post_admin_sources",
+            )
+        lines = ["🗃 منبع‌های کانال تو:"]
+        for index, row in enumerate(rows, 1):
+            joined = "✅" if row.joined else "—"
+            lines.append(f"{index}) {row.name} — {row.platform} — عضویت: {joined}")
+        lines.append("برای ساخت درخواست کپی: «ادمین پست <link>».")
+        return "\n".join(lines), "post_admin_sources"
+
+    if action == "add_source":
+        link = str(command.get("link") or "").strip()
+        if not link:
+            return (
+                "لینک منبع را بعد از «افزودن منبع» بفرست؛ مثلاً «افزودن منبع @channel».",
+                "post_admin_add_source",
+            )
+        platform = "telegram" if ("t.me" in link or link.startswith("@")) else "eitaa"
+        row = await post_admin.create_source(
+            db,
+            name=link,
+            link=link,
+            platform=platform,
+            owner_user_id=user_id,
+            contact_id=contact.id,
+            actor=user_id,
+        )
+        return (
+            f"✅ منبع «{row.name}» ثبت شد. عضویت واقعی منبع تلگرام از داشبورد یا با تنظیم "
+            "اعتبارنامه‌ها انجام می‌شود؛ تا آن زمان وضعیت «عضو نیست» است.",
+            "post_admin_source_added",
+        )
+
+    if action == "delete_source":
+        query = str(command.get("query") or "").strip()
+        rows = await post_admin.list_sources(db, owner_user_id=user_id)
+        target = None
+        for row in rows:
+            if query and (query in row.name or query in row.link):
+                target = row
+                break
+        if target is None:
+            return "منبعی با این نام/لینک پیدا نشد.", "post_admin_source_missing"
+        await post_admin.delete_source(db, target.id)
+        return f"🗑 منبع «{target.name}» حذف شد.", "post_admin_source_deleted"
+
+    if action == "start":
+        link = str(command.get("link") or "").strip()
+        row = await post_admin.create_request(
+            db,
+            user_id=user_id,
+            contact_id=contact.id,
+            peer_id=contact.peer_id,
+            title=(link or "درخواست ادمین پست"),
+            source_ref=(link or None),
+            target_kind="repo",
+            options={},
+            actor=user_id,
+        )
+        return (
+            "📤 درخواست ادمین پست ساخته و به‌صورت «پیش‌نویس» ذخیره شد.\n"
+            "برای نهایی‌کردن، این پاسخ‌ها در داشبورد «ادمین پست» لازم است:\n"
+            "۱) مقصد: کانال ایتا یا مخزن پست\n"
+            "۲) زمان‌بندی: همین حالا / هر N دقیقه N پست / سر ساعت N (به وقت ایران)\n"
+            "۳) گزینه‌ها: کپشن بولد، تگ بولد، ایموجی، voice/استیکر/گیف، سانسور تصاویر، "
+            "فیلتر کلمات زشت.\n"
+            f"شناسهٔ درخواست: {row.id}"
+        ), "post_admin_started"
+
+    return "", ""
 
 
 def _parse_selection(text: str, count: int) -> Optional[List[int]]:
@@ -4202,6 +4310,11 @@ async def _process_private_event_inner(
             elif _is_help_request(text):
                 reply = _help_text(settings_row)
                 intent = "help"
+            elif (_post_cmd := _parse_post_admin_command(text)) is not None:
+                reply, intent = await _handle_post_admin_command(
+                    db, contact, settings_row, _post_cmd
+                )
+                detail["post_admin_action"] = _post_cmd.get("action")
             elif (live_download := await _live_download_request(db, contact)) is not None and _is_status_request(text):
                 reply, intent = await _handle_status_command(db, live_download)
                 detail["download_request_id"] = live_download.id

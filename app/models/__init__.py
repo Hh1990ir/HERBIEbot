@@ -47,6 +47,11 @@ from app.models.private_chat import (
     PvCannedMessage,
     SubscriptionSetting,
 )
+from app.models.post_admin import (
+    PostAdminRequest,
+    PostAdminSetting,
+    PostAdminSource,
+)
 
 __all__ = [
     "Base",
@@ -90,4 +95,7 @@ __all__ = [
     "PrivateChatMessage",
     "PvCannedMessage",
     "SubscriptionSetting",
+    "PostAdminSetting",
+    "PostAdminSource",
+    "PostAdminRequest",
 ]

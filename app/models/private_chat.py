@@ -130,6 +130,9 @@ class PrivateChatContact(Base, TimestampMixin):
     # (pay-as-you-go with the token wallet).  NULL resolves to the configured
     # system default.
     billing_mode: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
+    # «ادمین پست» plan (Section 5/6): bronze|silver|gold.  NULL means the user is
+    # *not* post-admin enabled (the subscriptions page lists only non-NULL users).
+    post_admin_plan: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     last_message_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )

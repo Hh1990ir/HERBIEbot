@@ -43,6 +43,7 @@
   <nav>
     {% if principal is defined and principal and principal.can_manage_global %}
     <a href="/dashboard/downloader">⬇️ دانلودر</a>
+    <a href="/dashboard/post-admin">📤 ادمین پست</a>
     {% endif %}
     <a href="/dashboard/groups">🎛 مدیریت گروه</a>
     {% if principal is defined and principal and principal.can_manage_global %}

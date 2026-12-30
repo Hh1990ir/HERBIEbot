@@ -52,6 +52,9 @@
     <button type="button" class="tab" data-tab="pv" onclick="subTab('pv')">
       🎬 دانلودر و چت‌بات <span class="muted" id="subPvCount"></span>
     </button>
+    <button type="button" class="tab" data-tab="post" onclick="subTab('post')">
+      📤 ادمین پست <span class="muted" id="subPostCount"></span>
+    </button>
   </div>
 </div>
 
@@ -130,6 +133,48 @@
   </div>
   <div id="subTokenPrices" class="sub-catalog"></div>
   <div id="subPvCatalog" class="sub-catalog"></div>
+</div>
+
+<!-- ============================ POST-ADMIN TAB ============================ -->
+<div class="card sub-panel" id="subPanelPost" style="display:none;">
+  <h2>📤 ادمین پست (یوزربه‌یوزر)</h2>
+  <p class="muted">
+    بخش «ادمین پست» برای کاربرانی است که برایشان روشن شده. حجم ماهانه و نرخ‌های
+    این سرویس را همین‌جا (هم‌سبک با بخش دانلودر) ویرایش می‌کنی؛ «توکن باقی‌مانده»
+    یعنی چند پست تا سقف حجم ماهانه مانده و فقط پس از ارسال واقعی کم می‌شود.
+    مدیریت کامل منبع‌ها و درخواست‌ها در تب «📤 ادمین پست» داشبورد است.
+  </p>
+  <div class="sub-bulk">
+    <label class="muted" style="display:flex; align-items:center; gap:8px;">
+      <input type="checkbox" id="subPostEnabled"> سرویس ادمین پست روشن
+    </label>
+    <label class="muted" style="display:flex; align-items:center; gap:8px;">
+      <input type="checkbox" id="subPostTelegram"> منبع‌های تلگرام مجاز
+    </label>
+    <button type="button" class="btn" onclick="subPostSaveSettings(this)">💾 ذخیرهٔ کلیدها</button>
+    <button type="button" class="btn btn-outline" onclick="subPostLoad(this)">🔄 بروزرسانی</button>
+  </div>
+  <div id="subPostPlans" class="sub-catalog"></div>
+  <div class="table-wrap" style="margin-top:12px;">
+    <table class="data-table">
+      <thead>
+        <tr>
+          <th>کاربر</th>
+          <th>پلن ادمین پست</th>
+          <th>حجم / استفاده‌شده / باقی‌مانده</th>
+          <th>کیف پول توکن</th>
+          <th>تغییر پلن</th>
+        </tr>
+      </thead>
+      <tbody id="subPostBody"></tbody>
+    </table>
+  </div>
+  <div class="sub-bulk" style="margin-top:12px;">
+    <span class="muted">فعال‌کردن ادمین پست برای یک کاربر پیوی:</span>
+    <input type="search" id="subPostUserSearch" class="sub-search" placeholder="شناسهٔ کاربر (user_id)…">
+    <select id="subPostNewPlan"></select>
+    <button type="button" class="btn" onclick="subPostEnableUser(this)">➕ فعال‌سازی برای این کاربر</button>
+  </div>
 </div>
 
 <!-- =========================== PRICING EDITOR =========================== -->
@@ -414,12 +459,131 @@
   }
 
   function subTab(name) {
-    var groups = name === "groups";
-    $("subPanelGroups").style.display = groups ? "" : "none";
-    $("subPanelPv").style.display = groups ? "none" : "";
+    $("subPanelGroups").style.display = name === "groups" ? "" : "none";
+    $("subPanelPv").style.display = name === "pv" ? "" : "none";
+    $("subPanelPost").style.display = name === "post" ? "" : "none";
     document.querySelectorAll(".tab[data-tab]").forEach(function (b) {
       b.classList.toggle("active", b.getAttribute("data-tab") === name);
     });
+    if (name === "post") subPostLoad();
+  }
+
+  // ------------------------- Post-admin (Section 6) -------------------------
+  var POST = null;
+  var POST_PLAN_CODES = ["bronze", "silver", "gold"];
+
+  async function subPostLoad(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      POST = await readJson(await apiFetch("/api/post-admin")) || {};
+      subPostRender();
+    } catch (err) {
+      subShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  function subPostRender() {
+    var d = POST || {};
+    var s = d.settings || {};
+    if ($("subPostEnabled")) $("subPostEnabled").checked = !!s.enabled;
+    if ($("subPostTelegram")) $("subPostTelegram").checked = !!s.telegram_enabled;
+    if ($("subPostCount")) $("subPostCount").textContent = (d.counts && d.counts.users) ? ("(" + d.counts.users + ")") : "";
+    var plansBox = $("subPostPlans");
+    if (plansBox) {
+      plansBox.innerHTML = (s.plans || []).map(function (p) {
+        var rows = (p.catalog || []).map(function (c) { return "<li>" + escapeHtml(c) + "</li>"; }).join("");
+        return "<div class='sub-plan-card'>" +
+          "<h3>" + escapeHtml(p.emoji) + " " + escapeHtml(p.name_fa) + " — " + escapeHtml(p.title_fa) + "</h3>" +
+          "<p class='muted'>" + escapeHtml(p.tagline) + "</p>" +
+          "<p>حجم ماهانه: <b>" + p.volume + "</b> پست · نرخ هر پست: <b>" +
+          escapeHtml(String((p.price || {}).per_post != null ? p.price.per_post : "—")) + "</b> توکن</p>" +
+          "<ul class='muted'>" + rows + "</ul>" +
+          "<div class='sub-bulk'>حجم <input type='number' min='0' style='width:90px;' data-post-vol='" + p.code + "' value='" + p.volume + "'>" +
+          " · نرخ/پست <input type='number' min='0' step='0.1' style='width:90px;' data-post-price='" + p.code + "' value='" +
+          escapeHtml(String((p.price || {}).per_post != null ? p.price.per_post : 1)) + "'></div>" +
+          "</div>";
+      }).join("");
+    }
+    var body = $("subPostBody");
+    if (body) {
+      var users = d.users || [];
+      if (!users.length) {
+        body.innerHTML = "<tr><td colspan='5' class='muted'>کاربری با ادمین پست روشن نیست. برای فعال‌سازی از فرم پایین استفاده کن.</td></tr>";
+      } else {
+        body.innerHTML = users.map(function (u) {
+          var pa = u.post_admin || {};
+          var remaining = pa.remaining === null ? "∞" : (pa.remaining + " از " + pa.volume);
+          var opts = POST_PLAN_CODES.map(function (c) {
+            return "<option value='" + c + "'" + (c === pa.plan ? " selected" : "") + ">" + c + "</option>";
+          }).join("") + "<option value='off'>خاموش</option>";
+          return "<tr>" +
+            "<td>" + escapeHtml(u.full_name || u.user_id) + "<div class='muted'>" + escapeHtml(u.user_id) + "</div></td>" +
+            "<td>" + escapeHtml(pa.plan || "—") + "</td>" +
+            "<td>" + escapeHtml(String(pa.used || 0)) + " / " + escapeHtml(remaining) + "</td>" +
+            "<td>" + escapeHtml(u.token_balance === null ? "∞" : String(u.token_balance)) + "</td>" +
+            "<td><select data-post-plan-user='" + u.id + "'>" + opts + "</select> " +
+            "<button type='button' class='btn btn-outline' data-post-plan-set='" + u.id + "'>✔</button></td>" +
+          "</tr>";
+        }).join("");
+      }
+    }
+    var newSel = $("subPostNewPlan");
+    if (newSel && !newSel.options.length) {
+      newSel.innerHTML = POST_PLAN_CODES.map(function (c) { return "<option value='" + c + "'>" + c + "</option>"; }).join("");
+    }
+  }
+
+  async function subPostSaveSettings(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var volumes = {};
+      var prices = {};
+      document.querySelectorAll("[data-post-vol]").forEach(function (el) { volumes[el.getAttribute("data-post-vol")] = parseInt(el.value || "0", 10); });
+      document.querySelectorAll("[data-post-price]").forEach(function (el) {
+        var code = el.getAttribute("data-post-price");
+        prices[code] = (prices[code] || {});
+        prices[code].per_post = parseFloat(el.value || "0");
+      });
+      var data = await readJson(await apiFetch("/api/post-admin/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: $("subPostEnabled").checked,
+          telegram_enabled: $("subPostTelegram").checked,
+          volumes: volumes,
+          prices: prices,
+        }),
+      }));
+      subShow("✅ " + (data.message || "نرخ‌های ادمین پست ذخیره شد."), "ok");
+      await subPostLoad();
+    } catch (err) {
+      subShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function subPostAssign(id, plan) {
+    try {
+      var data = await readJson(await apiFetch("/api/subscriptions/post-admin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: plan, ids: [id] }),
+      }));
+      subShow("✅ " + (data.message || "ثبت شد."), "ok");
+      await subPostLoad();
+    } catch (err) { subShow("❌ " + err.message, "err"); }
+  }
+
+  async function subPostEnableUser(btn) {
+    var uid = ($("subPostUserSearch").value || "").trim();
+    if (!uid) { subShow("شناسهٔ کاربر لازم است.", "warn"); return; }
+    // Find the contact id by user_id from the current contacts list.
+    var contact = (CONTACTS || []).filter(function (c) { return String(c.user_id) === uid; })[0];
+    if (!contact) { subShow("این کاربر در فهرست پیوی‌ها نیست.", "warn"); return; }
+    if (btn) btn.disabled = true;
+    try {
+      await subPostAssign(contact.id, $("subPostNewPlan").value);
+      $("subPostUserSearch").value = "";
+    } finally { if (btn) btn.disabled = false; }
   }
 
   async function subAssignGroup(id, plan) {
@@ -665,6 +829,20 @@
       if (addonId && addonKey) { subSetAddon(addonId, addonKey, target.value); return; }
       var billId = target.getAttribute("data-pv-billing");
       if (billId) { subSetBilling(billId, target.value); }
+    });
+  }
+
+  /* Post-admin per-user plan controls (Section 6). */
+  var postBody = $("subPostBody");
+  if (postBody) {
+    postBody.addEventListener("click", function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var id = target.getAttribute("data-post-plan-set");
+      if (id) {
+        var sel = document.querySelector("[data-post-plan-user='" + id + "']");
+        if (sel) subPostAssign(id, sel.value);
+      }
     });
   }
 

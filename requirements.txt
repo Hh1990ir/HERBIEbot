@@ -32,6 +32,11 @@ playwright>=1.50
 # yt-dlp-ejs>=0.4.0
 # curl-cffi>=0.11.0
 
+# «ادمین پست» Telegram source client (optional; installed separately in the
+# local venv).  Only needed when TELEGRAM_ENABLED=true: a user StringSession
+# joins/reads source channels, and the bot token is optional.
+# telethon>=1.36
+
 # Utilities
 python-dateutil==2.9.0.post0
 tzdata==2024.1

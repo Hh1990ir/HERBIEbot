@@ -162,6 +162,14 @@ async def lifespan(app: FastAPI):
             logger.warning("Scheduler start failed: %s", exc)
 
     try:
+        from app.bot.services.post_admin import start_post_admin_worker
+
+        if start_post_admin_worker() is not None:
+            logger.info("Post-admin worker started.")
+    except Exception as exc:  # pragma: no cover - startup guard
+        logger.warning("Post-admin worker not started: %s", type(exc).__name__)
+
+    try:
         from app.bot.services.pv_downloader import start_download_worker
 
         if start_download_worker() is not None:
@@ -193,6 +201,12 @@ async def lifespan(app: FastAPI):
             await stop_download_worker()
         except Exception as exc:  # pragma: no cover - shutdown guard
             logger.warning("PV downloader worker stop failed: %s", exc)
+        try:
+            from app.bot.services.post_admin import stop_post_admin_worker
+
+            await stop_post_admin_worker()
+        except Exception as exc:  # pragma: no cover - shutdown guard
+            logger.warning("Post-admin worker stop failed: %s", exc)
         if scheduler_task is not None:
             try:
                 from app.bot.services.scheduler import stop_scheduler

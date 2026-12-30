@@ -1,0 +1,450 @@
+{% extends "base.html" %}
+
+{% block title %}ادمین پست — داشبورد هربی{% endblock %}
+
+{% block content %}
+<section class="hero">
+  <div class="hero-text">
+    <h2>📤 ادمین پست</h2>
+    <p>
+      هربی پست‌های یک کانال مبنا (تلگرام یا ایتا) را برمی‌دارد، کپشن/تگ را بولد
+      می‌کند، ایموجی می‌گذارد، تصاویر را در صورت درخواست سانسور می‌کند و پست را به
+      کانال یا مخزن مقصد می‌فرستد. ارسال واقعی فقط با نتیجهٔ تأییدشدهٔ پل/تلگرام
+      ثبت می‌شود.
+    </p>
+  </div>
+</section>
+
+<div id="pvAlert" class="alert"></div>
+
+<div class="card" data-jump="⚙️ تنظیمات سراسری">
+  <h2>⚙️ تنظیمات سراسری</h2>
+  <p class="muted">کلید اصلی سرویس و کلید منبع‌های تلگرام. هیچ کلید یا رمزی اینجا ذخیره نمی‌شود؛ فقط وضعیت خوانده می‌شود.</p>
+  <div class="row" style="display:flex;gap:18px;flex-wrap:wrap;align-items:center;">
+    <label><input type="checkbox" id="paEnabled"> سرویس «ادمین پست» روشن</label>
+    <label><input type="checkbox" id="paTelegramEnabled"> منبع‌های تلگرام مجاز</label>
+  </div>
+  <div style="margin-top:10px;">
+    <label class="muted">یادداشت مدیر</label>
+    <input id="paNote" type="text" style="width:100%;max-width:640px;" placeholder="مثلاً: نرخ‌ها بر اساس حجم ماهانه">
+  </div>
+  <div style="margin-top:12px;">
+    <button onclick="paSaveSettings(this)">💾 ذخیرهٔ تنظیمات</button>
+  </div>
+</div>
+
+<div class="card" data-jump="📡 وضعیت تلگرام">
+  <h2>📡 وضعیت کلاینت تلگرام (منبع)</h2>
+  <div id="paTelegramStatus" class="muted">در حال بررسی…</div>
+</div>
+
+<div class="card" data-jump="🗃 منبع‌ها">
+  <h2>🗃 منبع‌های کانال</h2>
+  <p class="muted">لینک کانال مبنا را ذخیره کنید (نام + لینک). برای منبع تلگرام، پس از تنظیم اعتبارنامه‌ها دکمهٔ «عضویت» واقعی عمل می‌کند.</p>
+  <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+    <input id="paSrcName" placeholder="نام منبع (مثلاً منبع‌های کانال A)" style="min-width:220px;">
+    <input id="paSrcLink" placeholder="لینک کانال (@channel یا https://t.me/…)" style="min-width:260px;">
+    <select id="paSrcPlatform">
+      <option value="telegram">تلگرام</option>
+      <option value="eitaa">ایتا</option>
+    </select>
+    <button onclick="paAddSource(this)">➕ افزودن منبع</button>
+  </div>
+  <div style="margin-top:12px;overflow:auto;">
+    <table class="table">
+      <thead><tr><th>نام</th><th>پلتفرم</th><th>لینک</th><th>عضویت</th><th>خطا</th><th>عملیات</th></tr></thead>
+      <tbody id="paSourcesBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card" data-jump="🧾 درخواست‌ها">
+  <h2>🧾 درخواست‌های ادمین پست</h2>
+  <p class="muted">هر درخواست یک کاربر را به یک منبع و مقصد وصل می‌کند و پاسخ‌های پیش از نهایی‌سازی را ذخیره می‌کند.</p>
+  <div style="display:grid;gap:8px;max-width:760px;">
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <input id="paReqUser" placeholder="شناسهٔ کاربر (user_id)" style="min-width:180px;">
+      <input id="paReqTitle" placeholder="عنوان درخواست" style="min-width:200px;">
+      <select id="paReqSource"></select>
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;">
+      <select id="paReqTargetKind">
+        <option value="repo">🗂 مخزن پست</option>
+        <option value="channel">📣 کانال ایتا</option>
+      </select>
+      <input id="paReqTargetPeer" placeholder="شناسهٔ مقصد (peer id)" style="min-width:180px;">
+      <input id="paReqTargetTitle" placeholder="عنوان مقصد / تگ" style="min-width:200px;">
+    </div>
+    <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;">
+      <select id="paReqSchedule">
+        <option value="immediate">⚡️ همین حالا</option>
+        <option value="interval">⏱ هر N دقیقه</option>
+        <option value="hourly">🕘 سر ساعت (ایران)</option>
+      </select>
+      <label class="muted">N دقیقه <input id="paReqInterval" type="number" value="60" min="1" style="width:80px;"></label>
+      <label class="muted">تعداد پست هر اجرا <input id="paReqPerRun" type="number" value="1" min="1" style="width:80px;"></label>
+      <label class="muted">ساعت <input id="paReqHour" type="number" value="9" min="0" max="23" style="width:70px;"></label>
+      <label class="muted">دقیقه <input id="paReqMinute" type="number" value="0" min="0" max="59" style="width:70px;"></label>
+    </div>
+    <div class="muted" style="display:flex;gap:14px;flex-wrap:wrap;">
+      <label><input type="checkbox" class="paOpt" data-opt="bold_caption" checked> کپشن بولد</label>
+      <label><input type="checkbox" class="paOpt" data-opt="bold_tag"> تگ بولد</label>
+      <label><input type="checkbox" class="paOpt" data-opt="emoji" checked> ایموجی</label>
+      <label><input type="checkbox" class="paOpt" data-opt="voices" checked> voice/ویس</label>
+      <label><input type="checkbox" class="paOpt" data-opt="stickers" checked> استیکر</label>
+      <label><input type="checkbox" class="paOpt" data-opt="gifs" checked> گیف</label>
+      <label><input type="checkbox" class="paOpt" data-opt="censor_images"> سانسور تصاویر</label>
+      <label><input type="checkbox" class="paOpt" data-opt="curse_filter" checked> فیلتر کلمات زشت</label>
+    </div>
+    <div>
+      <button id="paReqSubmit" onclick="paAddRequest(this)">➕ افزودن درخواست</button>
+      <button id="paReqCancel" type="button" style="display:none;" onclick="paCancelEdit()">✖️ لغو ویرایش</button>
+    </div>
+  </div>
+  <div style="margin-top:12px;overflow:auto;">
+    <table class="table">
+      <thead><tr><th>کاربر</th><th>منبع</th><th>مقصد</th><th>زمان‌بندی</th><th>وضعیت</th><th>ارسال/خطا</th><th>عملیات</th></tr></thead>
+      <tbody id="paRequestsBody"></tbody>
+    </table>
+  </div>
+</div>
+
+<div class="card" data-jump="👥 کاربران ادمین پست">
+  <h2>👥 کاربران ادمین پست</h2>
+  <p class="muted">فقط کاربرانی که برایشان «ادمین پست» روشن است اینجا دیده می‌شوند؛ شامل حجم ماهانه و موجودی توکن.</p>
+  <div style="margin-top:12px;overflow:auto;">
+    <table class="table">
+      <thead><tr><th>کاربر</th><th>پلن</th><th>حجم/استفاده‌شده/باقی‌مانده</th><th>موجودی توکن</th><th>تغییر پلن</th></tr></thead>
+      <tbody id="paUsersBody"></tbody>
+    </table>
+  </div>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+{% include "_pv_common.html" %}
+<script>
+  var PA = {{ overview|tojson }};
+  var PA_DATA = PA || {};
+  var PA_EDIT_ID = null;
+
+  function paOpt() {
+    var data = {};
+    document.querySelectorAll(".paOpt").forEach(function (el) {
+      data[el.getAttribute("data-opt")] = el.checked;
+    });
+    return data;
+  }
+
+  function paRenderTelegram(tg) {
+    tg = tg || {};
+    var state = tg.state || "unknown";
+    var badge = state === "ok" ? "on" : (state === "disabled" ? "info" : "warn");
+    var rows = [
+      "<span class='badge " + badge + "'>" + escapeHtml(state) + "</span> " + escapeHtml(tg.note || ""),
+      "<div class='muted' style='margin-top:6px;'>api_id: " + (tg.has_api_id ? "✅" : "—") +
+        "&nbsp; · hash: " + (tg.has_api_hash ? "✅" : "—") +
+        "&nbsp; · session: " + (tg.has_session ? "✅" : "—") +
+        "&nbsp; · bot token: " + (tg.has_bot_token ? "✅" : "—") +
+        "&nbsp; · نصب Telethon: " + (tg.installed ? "✅" : "—") + "</div>",
+    ];
+    document.getElementById("paTelegramStatus").innerHTML = rows.join("");
+  }
+
+  function paRenderSources(list) {
+    var body = document.getElementById("paSourcesBody");
+    if (!list || !list.length) {
+      body.innerHTML = "<tr><td colspan='6' class='muted'>منبعی ثبت نشده است.</td></tr>";
+      return;
+    }
+    body.innerHTML = list.map(function (s) {
+      var join = s.joined ? "<span class='badge on'>عضو</span>" : "<span class='badge warn'>عضو نیست</span>";
+      return "<tr>" +
+        "<td>" + escapeHtml(s.name) + "</td>" +
+        "<td>" + escapeHtml(s.platform) + "</td>" +
+        "<td class='muted' style='max-width:240px;word-break:break-all;'>" + escapeHtml(s.link) + "</td>" +
+        "<td>" + join + "</td>" +
+        "<td class='muted' style='max-width:200px;'>" + escapeHtml(s.last_error || "—") + "</td>" +
+        "<td>" +
+          "<button data-pa-join='" + s.id + "'>🔗 عضویت</button> " +
+          "<button data-pa-src-del='" + s.id + "'>🗑 حذف</button>" +
+        "</td>" +
+      "</tr>";
+    }).join("");
+  }
+
+  function paScheduleText(r) {
+    if (r.schedule_mode === "immediate") return "—";
+    if (r.schedule_mode === "interval") return "هر " + r.interval_minutes + " دقیقه / " + r.posts_per_run + " پست";
+    return "ساعت " + r.run_hour + ":" + ("0" + r.run_minute).slice(-2) + " / " + r.posts_per_run + " پست";
+  }
+
+  function paRenderRequests(list) {
+    var body = document.getElementById("paRequestsBody");
+    if (!list || !list.length) {
+      body.innerHTML = "<tr><td colspan='7' class='muted'>درخواستی ثبت نشده است.</td></tr>";
+      return;
+    }
+    body.innerHTML = list.map(function (r) {
+      var status = r.active ? "<span class='badge on'>" + escapeHtml(r.status) + "</span>"
+                            : "<span class='badge info'>" + escapeHtml(r.status) + "</span>";
+      var act = r.active
+        ? "<button data-pa-stop='" + r.id + "'>⏹ توقف</button>"
+        : "<button data-pa-start='" + r.id + "'>▶️ شروع</button>";
+      return "<tr>" +
+        "<td>" + escapeHtml(r.user_id) + "</td>" +
+        "<td class='muted'>" + escapeHtml(r.source_title || r.source_ref || "—") + "</td>" +
+        "<td class='muted'>" + escapeHtml(r.target_title || r.target_peer_id || "—") + "</td>" +
+        "<td>" + escapeHtml(paScheduleText(r)) + "</td>" +
+        "<td>" + status + "</td>" +
+        "<td>" + r.sent_count + " / " + r.failed_count + (r.last_error ? "<div class='muted'>" + escapeHtml(r.last_error) + "</div>" : "") + "</td>" +
+        "<td>" +
+          act + " " +
+          "<button data-pa-run='" + r.id + "'>⚡️ اجرا</button> " +
+          "<button data-pa-edit='" + r.id + "'>✏️ ویرایش</button> " +
+          "<button data-pa-req-del='" + r.id + "'>🗑</button>" +
+        "</td>" +
+      "</tr>";
+    }).join("");
+  }
+
+  function paRenderUsers(list) {
+    var body = document.getElementById("paUsersBody");
+    if (!list || !list.length) {
+      body.innerHTML = "<tr><td colspan='5' class='muted'>کاربری با «ادمین پست» روشن نیست.</td></tr>";
+      return;
+    }
+    body.innerHTML = list.map(function (u) {
+      var pa = u.post_admin || {};
+      var remaining = pa.remaining === null ? "∞" : (pa.remaining + " از " + pa.volume);
+      var bal = u.token_balance === null ? "∞" : u.token_balance;
+      var opts = VARIANTS.map(function (v) {
+        var sel = v === pa.plan ? " selected" : "";
+        return "<option value='" + v + "'" + sel + ">" + v + "</option>";
+      }).join("");
+      return "<tr>" +
+        "<td>" + escapeHtml(u.full_name || u.user_id) + "<div class='muted'>" + escapeHtml(u.user_id) + "</div></td>" +
+        "<td>" + escapeHtml(pa.plan || "—") + "</td>" +
+        "<td>" + escapeHtml(String(remaining)) + "</td>" +
+        "<td>" + escapeHtml(String(bal)) + "</td>" +
+        "<td><select data-pa-plan-user='" + u.id + "'>" + opts +
+          "<option value='off'>خاموش</option></select> " +
+          "<button data-pa-plan-set='" + u.id + "'>✔</button></td>" +
+      "</tr>";
+    }).join("");
+  }
+
+  var VARIANTS = ["bronze", "silver", "gold"];
+
+  function paRenderAll() {
+    var d = PA_DATA || {};
+    var s = d.settings || {};
+    document.getElementById("paEnabled").checked = !!s.enabled;
+    document.getElementById("paTelegramEnabled").checked = !!s.telegram_enabled;
+    document.getElementById("paNote").value = s.note || "";
+    paRenderTelegram(d.telegram);
+    paRenderSources(d.sources);
+    paRenderRequests(d.requests);
+    paRenderUsers(d.users);
+    var sel = document.getElementById("paReqSource");
+    sel.innerHTML = "<option value=''>— منبع —</option>" + (d.sources || []).map(function (x) {
+      return "<option value='" + x.id + "'>" + escapeHtml(x.name) + "</option>";
+    }).join("");
+  }
+
+  async function paReload() {
+    try {
+      var data = await readJson(await apiFetch("/api/post-admin"));
+      PA_DATA = data || {};
+      paRenderAll();
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    }
+  }
+
+  async function paSaveSettings(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch("/api/post-admin/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          enabled: document.getElementById("paEnabled").checked,
+          telegram_enabled: document.getElementById("paTelegramEnabled").checked,
+          note: document.getElementById("paNote").value,
+        }),
+      }));
+      pvShow("✅ " + (data.message || "تنظیمات ذخیره شد."), "ok");
+      await paReload();
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function paAddSource(btn) {
+    var name = document.getElementById("paSrcName").value.trim();
+    var link = document.getElementById("paSrcLink").value.trim();
+    if (!name || !link) { pvShow("نام و لینک منبع لازم است.", "warn"); return; }
+    if (btn) btn.disabled = true;
+    try {
+      await readJson(await apiFetch("/api/post-admin/sources", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ name: name, link: link, platform: document.getElementById("paSrcPlatform").value }),
+      }));
+      document.getElementById("paSrcName").value = "";
+      document.getElementById("paSrcLink").value = "";
+      pvShow("✅ منبع ذخیره شد.", "ok");
+      await paReload();
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  function paRequestForm() {
+    return {
+      title: document.getElementById("paReqTitle").value.trim(),
+      source_id: document.getElementById("paReqSource").value || null,
+      target_kind: document.getElementById("paReqTargetKind").value,
+      target_peer_id: document.getElementById("paReqTargetPeer").value.trim() || null,
+      target_title: document.getElementById("paReqTargetTitle").value.trim() || null,
+      schedule_mode: document.getElementById("paReqSchedule").value,
+      interval_minutes: parseInt(document.getElementById("paReqInterval").value || "60", 10),
+      posts_per_run: parseInt(document.getElementById("paReqPerRun").value || "1", 10),
+      run_hour: parseInt(document.getElementById("paReqHour").value || "9", 10),
+      run_minute: parseInt(document.getElementById("paReqMinute").value || "0", 10),
+      options: paOpt(),
+    };
+  }
+
+  async function paAddRequest(btn) {
+    var user = document.getElementById("paReqUser").value.trim();
+    if (btn) btn.disabled = true;
+    try {
+      if (PA_EDIT_ID) {
+        // Editing an existing request: the target user is fixed, only the rest updates.
+        var patch = paRequestForm();
+        await readJson(await apiFetch("/api/post-admin/requests/" + encodeURIComponent(PA_EDIT_ID), {
+          method: "PATCH",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(patch),
+        }));
+        pvShow("✅ درخواست ویرایش شد.", "ok");
+        paCancelEdit();
+      } else {
+        if (!user) { pvShow("شناسهٔ کاربر لازم است.", "warn"); return; }
+        await readJson(await apiFetch("/api/post-admin/requests", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify(Object.assign({ user_id: user }, paRequestForm())),
+        }));
+        pvShow("✅ درخواست ثبت شد.", "ok");
+      }
+      await paReload();
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  function paEdit(id) {
+    var list = (PA_DATA || {}).requests || [];
+    var r = list.filter(function (x) { return String(x.id) === String(id); })[0];
+    if (!r) { pvShow("درخواست پیدا نشد.", "warn"); return; }
+    PA_EDIT_ID = r.id;
+    document.getElementById("paReqUser").value = r.user_id || "";
+    document.getElementById("paReqUser").disabled = true;
+    document.getElementById("paReqTitle").value = r.title || "";
+    document.getElementById("paReqSource").value = r.source_id || "";
+    document.getElementById("paReqTargetKind").value = r.target_kind || "repo";
+    document.getElementById("paReqTargetPeer").value = r.target_peer_id || "";
+    document.getElementById("paReqTargetTitle").value = r.target_title || "";
+    document.getElementById("paReqSchedule").value = r.schedule_mode || "immediate";
+    document.getElementById("paReqInterval").value = r.interval_minutes || 60;
+    document.getElementById("paReqPerRun").value = r.posts_per_run || 1;
+    document.getElementById("paReqHour").value = r.run_hour || 9;
+    document.getElementById("paReqMinute").value = r.run_minute || 0;
+    var opts = r.options || {};
+    document.querySelectorAll(".paOpt").forEach(function (el) {
+      var key = el.getAttribute("data-opt");
+      if (key in opts) el.checked = !!opts[key];
+    });
+    document.getElementById("paReqSubmit").textContent = "💾 ذخیره ویرایش";
+    document.getElementById("paReqCancel").style.display = "";
+    pvShow("✏️ حالا مقادیر را ویرایش کن و «ذخیره ویرایش» را بزن.", "info");
+    var box = document.getElementById("paReqUser");
+    if (box && box.scrollIntoView) box.scrollIntoView({ behavior: "smooth", block: "center" });
+  }
+
+  function paCancelEdit() {
+    PA_EDIT_ID = null;
+    document.getElementById("paReqUser").disabled = false;
+    document.getElementById("paReqSubmit").textContent = "➕ افزودن درخواست";
+    document.getElementById("paReqCancel").style.display = "none";
+  }
+
+  async function paAct(id, active) {
+    try {
+      await readJson(await apiFetch("/api/post-admin/requests/" + encodeURIComponent(id) + "/activate?active=" + (active ? "true" : "false"), { method: "POST" }));
+      pvShow(active ? "▶️ شروع شد." : "⏹ متوقف شد.", "ok");
+      await paReload();
+    } catch (err) { pvShow("❌ " + err.message, "err"); }
+  }
+
+  async function paRun(id) {
+    try {
+      var data = await readJson(await apiFetch("/api/post-admin/requests/" + encodeURIComponent(id) + "/run", { method: "POST" }));
+      var r = data.result || {};
+      pvShow(r.ok ? ("✅ اجرا شد — صف: " + (r.sent || 0) + " / خطا: " + (r.failed || 0)) : ("❌ " + (r.error || "اجرا ناموفق")), r.ok ? "ok" : "err");
+      await paReload();
+    } catch (err) { pvShow("❌ " + err.message, "err"); }
+  }
+
+  async function paDelete(url, msg) {
+    try {
+      await readJson(await apiFetch(url, { method: "DELETE" }));
+      pvShow("🗑 " + msg, "ok");
+      await paReload();
+    } catch (err) { pvShow("❌ " + err.message, "err"); }
+  }
+
+  async function paJoin(id, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch("/api/post-admin/sources/" + encodeURIComponent(id) + "/join", { method: "POST" }));
+      pvShow(data.ok ? "✅ عضویت تأیید شد." : ("❌ " + ((data.result || {}).error || "ناموفق")), data.ok ? "ok" : "warn");
+      await paReload();
+    } catch (err) { pvShow("❌ " + err.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  }
+
+  async function paSetPlan(id) {
+    var sel = document.querySelector("[data-pa-plan-user='" + id + "']");
+    if (!sel) return;
+    try {
+      var data = await readJson(await apiFetch("/api/subscriptions/post-admin", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ plan: sel.value, ids: [id] }),
+      }));
+      pvShow("✅ " + (data.message || "ثبت شد."), "ok");
+      await paReload();
+    } catch (err) { pvShow("❌ " + err.message, "err"); }
+  }
+
+  document.addEventListener("click", function (e) {
+    var el = e.target.closest("[data-pa-join],[data-pa-src-del],[data-pa-start],[data-pa-stop],[data-pa-run],[data-pa-edit],[data-pa-req-del],[data-pa-plan-set]");
+    if (!el) return;
+    if (el.hasAttribute("data-pa-join")) paJoin(el.getAttribute("data-pa-join"), el);
+    else if (el.hasAttribute("data-pa-src-del")) paDelete("/api/post-admin/sources/" + encodeURIComponent(el.getAttribute("data-pa-src-del")), "منبع حذف شد.");
+    else if (el.hasAttribute("data-pa-start")) paAct(el.getAttribute("data-pa-start"), true);
+    else if (el.hasAttribute("data-pa-stop")) paAct(el.getAttribute("data-pa-stop"), false);
+    else if (el.hasAttribute("data-pa-run")) paRun(el.getAttribute("data-pa-run"));
+    else if (el.hasAttribute("data-pa-edit")) paEdit(el.getAttribute("data-pa-edit"));
+    else if (el.hasAttribute("data-pa-req-del")) paDelete("/api/post-admin/requests/" + encodeURIComponent(el.getAttribute("data-pa-req-del")), "درخواست حذف شد.");
+    else if (el.hasAttribute("data-pa-plan-set")) paSetPlan(el.getAttribute("data-pa-plan-set"));
+  });
+
+  paRenderAll();
+</script>
+{% endblock %}

@@ -47,6 +47,8 @@ from app.bot.services import pv_presets as pv_presets_service
 from app.bot.services import downloader_plugins as downloader_plugins_service
 from app.bot.services import rules as rules_service
 from app.bot.services import subscriptions as subscriptions_service
+from app.bot.services import post_admin as post_admin_service
+from app.bot.services import telegram_source as telegram_source_service
 from app.core.operations import reconcile_outbox_results, scrub_text
 from app.bot.services.group_chat import (
     CHATBOT_DEFAULTS,
@@ -80,6 +82,11 @@ from app.models.private_chat import (
     PvDownloadPreset,
     PvDownloadRequest,
 )
+from app.models.post_admin import (
+    PostAdminRequest,
+    PostAdminSetting,
+    PostAdminSource,
+)
 from app.models.stats import GroupStat
 from app.models.wordfilter import WordFilter
 from app.schemas.base import MessageResponse
@@ -106,6 +113,11 @@ from app.schemas.chatbot import (
     PvAddonUpdate,
     SubscriptionAssign,
     SubscriptionPricingUpdate,
+    PostAdminSettingsUpdate,
+    PostAdminSourceCreate,
+    PostAdminRequestCreate,
+    PostAdminRequestUpdate,
+    PostAdminPlanAssign,
 )
 from app.schemas.dashboard import (
     AiConfigUpdateRequest,
@@ -4125,6 +4137,419 @@ async def api_subscriptions_pricing_update(
     result["updated_by"] = getattr(row, "updated_by", None)
     result["message"] = "نرخ‌ها به‌روزرسانی شد."
     return result
+
+
+# ---------------------------------------------------------------------------
+# «ادمین پست» (post-admin) — Section 5/6
+# ---------------------------------------------------------------------------
+
+
+async def _post_admin_overview(db: AsyncSession) -> Dict[str, Any]:
+    """Everything the «ادمین پست» tab/subscriptions section needs (real data)."""
+
+    settings_row = await post_admin_service.get_settings_row(db)
+    await db.commit()
+    sources = await post_admin_service.list_sources(db)
+    requests = await post_admin_service.list_requests(db)
+
+    contacts = (
+        await db.execute(
+            select(PrivateChatContact).order_by(PrivateChatContact.created_at.desc())
+        )
+    ).scalars().all()
+
+    users: List[Dict[str, Any]] = []
+    for contact in contacts:
+        if not post_admin_service.is_post_admin_enabled(contact):
+            continue
+        used = await post_admin_service.posts_used_this_month(db, contact.user_id)
+        users.append(
+            {
+                "id": contact.id,
+                "user_id": contact.user_id,
+                "peer_id": contact.peer_id,
+                "full_name": " ".join(
+                    part for part in [contact.first_name, contact.last_name] if part
+                ).strip(),
+                "username": contact.username,
+                "blocked": bool(contact.blocked),
+                "token_balance": subscriptions_service.effective_token_balance(contact),
+                "post_admin": post_admin_service.view_payload(
+                    settings_row, contact, used=used
+                ),
+            }
+        )
+    await db.commit()
+
+    return {
+        "settings": post_admin_service.settings_payload(settings_row),
+        "sources": [post_admin_service.source_dict(row) for row in sources],
+        "requests": [
+            post_admin_service.request_dict(row, include_entries=True)
+            for row in requests
+        ],
+        "users": users,
+        "telegram": telegram_source_service.telegram_status(),
+        "target_kinds": [
+            {"key": key, "label": label}
+            for key, label in post_admin_service.TARGET_KINDS
+        ],
+        "schedule_modes": [
+            {"key": key, "label": label}
+            for key, label in post_admin_service.SCHEDULE_MODES
+        ],
+        "options": post_admin_service.DEFAULT_OPTIONS,
+        "counts": {
+            "sources": len(sources),
+            "requests": len(requests),
+            "active": sum(1 for row in requests if row.active),
+            "users": len(users),
+        },
+    }
+
+
+@router.get("/dashboard/post-admin", response_class=HTMLResponse)
+async def dashboard_post_admin(request: Request, db: AsyncSession = Depends(get_db)):
+    """Dedicated «ادمین پست» tab: sources, requests and per-user plans."""
+
+    principal = await optional_principal(request, db)
+    if principal is None:
+        return RedirectResponse("/dashboard", status_code=303)
+    if not principal.can_manage_global:
+        raise HTTPException(
+            status_code=403,
+            detail="تب ادمین پست فقط برای مدیر/مالک سامانه مجاز است.",
+        )
+    overview = await _post_admin_overview(db)
+    return templates.TemplateResponse(
+        request,
+        "post_admin.html",
+        {
+            "title": "ادمین پست — داشبورد هربی",
+            "principal": principal,
+            "overview": overview,
+            "ollama_model": settings.OLLAMA_MODEL,
+        },
+    )
+
+
+@router.get(
+    "/api/post-admin",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_post_admin_overview(request: Request, db: AsyncSession = Depends(get_db)):
+    """Live overview for the «ادمین پست» tab and its subscriptions section."""
+
+    _require_global_pv(request)
+    return await _post_admin_overview(db)
+
+
+@router.post(
+    "/api/post-admin/settings",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_post_admin_settings(
+    request: Request,
+    payload: PostAdminSettingsUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Update the master switches and the editable post-admin volumes/rates."""
+
+    principal = _require_global_pv(request)
+    row = await post_admin_service.update_settings(
+        db,
+        enabled=payload.enabled,
+        telegram_enabled=payload.telegram_enabled,
+        volumes=payload.volumes,
+        prices=payload.prices,
+        note=payload.note,
+        actor=getattr(principal, "username", None) or getattr(principal, "id", None),
+    )
+    await audit_event(
+        db,
+        "post_admin.settings_updated",
+        actor=principal,
+        detail={
+            "enabled": payload.enabled,
+            "telegram_enabled": payload.telegram_enabled,
+            "volumes": payload.volumes is not None,
+            "prices": payload.prices is not None,
+        },
+        source="dashboard_post_admin",
+    )
+    await db.commit()
+    return {"ok": True, "settings": post_admin_service.settings_payload(row)}
+
+
+@router.post(
+    "/api/post-admin/sources",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_post_admin_source_create(
+    request: Request,
+    payload: PostAdminSourceCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Save a source channel (Telegram/Eitaa) to copy posts from."""
+
+    principal = _require_global_pv(request)
+    row = await post_admin_service.create_source(
+        db,
+        name=payload.name,
+        link=payload.link,
+        platform=payload.platform,
+        owner_user_id=payload.owner_user_id,
+        contact_id=payload.contact_id,
+        note=payload.note,
+        actor=getattr(principal, "username", None) or getattr(principal, "id", None),
+    )
+    await audit_event(
+        db,
+        "post_admin.source_created",
+        actor=principal,
+        detail={"id": row.id, "platform": row.platform},
+        source="dashboard_post_admin",
+    )
+    await db.commit()
+    return {"ok": True, "source": post_admin_service.source_dict(row)}
+
+
+@router.post(
+    "/api/post-admin/sources/{source_id}/join",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_post_admin_source_join(
+    request: Request, source_id: str, db: AsyncSession = Depends(get_db)
+):
+    """Join a source via its platform client (honest result, never faked)."""
+
+    principal = _require_global_pv(request)
+    row = await db.get(PostAdminSource, source_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="منبع یافت نشد.")
+    result = await post_admin_service.join_source(db, row)
+    await audit_event(
+        db,
+        "post_admin.source_join",
+        actor=principal,
+        status="success" if result.get("ok") else "failed",
+        detail={"id": source_id, "platform": row.platform},
+        source="dashboard_post_admin",
+    )
+    await db.commit()
+    return {"ok": bool(result.get("ok")), "result": result,
+            "source": post_admin_service.source_dict(row)}
+
+
+@router.delete(
+    "/api/post-admin/sources/{source_id}",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_post_admin_source_delete(
+    request: Request, source_id: str, db: AsyncSession = Depends(get_db)
+):
+    principal = _require_global_pv(request)
+    removed = await post_admin_service.delete_source(db, source_id)
+    if not removed:
+        raise HTTPException(status_code=404, detail="منبع یافت نشد.")
+    await audit_event(
+        db, "post_admin.source_deleted", actor=principal,
+        detail={"id": source_id}, source="dashboard_post_admin",
+    )
+    await db.commit()
+    return {"ok": True}
+
+
+@router.post(
+    "/api/post-admin/requests",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_post_admin_request_create(
+    request: Request,
+    payload: PostAdminRequestCreate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Create a post-admin job for a user with its saved answers."""
+
+    principal = _require_global_pv(request)
+    row = await post_admin_service.create_request(
+        db,
+        user_id=payload.user_id,
+        contact_id=payload.contact_id,
+        peer_id=payload.peer_id,
+        title=payload.title,
+        source_ref=payload.source_ref,
+        source_id=payload.source_id,
+        target_kind=payload.target_kind,
+        target_peer_id=payload.target_peer_id,
+        schedule={
+            "schedule_mode": payload.schedule_mode,
+            "interval_minutes": payload.interval_minutes,
+            "posts_per_run": payload.posts_per_run,
+            "run_hour": payload.run_hour,
+            "run_minute": payload.run_minute,
+        },
+        options=payload.options,
+        actor=getattr(principal, "username", None) or getattr(principal, "id", None),
+    )
+    if payload.target_title:
+        row.target_title = payload.target_title[:300]
+        await db.commit()
+        await db.refresh(row)
+    await audit_event(
+        db, "post_admin.request_created", actor=principal,
+        detail={"id": row.id, "user_id": row.user_id}, source="dashboard_post_admin",
+    )
+    await db.commit()
+    return {"ok": True, "request": post_admin_service.request_dict(row, include_entries=True)}
+
+
+@router.patch(
+    "/api/post-admin/requests/{request_id}",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_post_admin_request_update(
+    request: Request,
+    request_id: str,
+    payload: PostAdminRequestUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Partial edit of a saved job (answers, target, schedule)."""
+
+    principal = _require_global_pv(request)
+    updates = payload.model_dump(exclude_unset=True)
+    try:
+        row = await post_admin_service.update_request(db, request_id, updates)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+    await audit_event(
+        db, "post_admin.request_updated", actor=principal,
+        detail={"id": request_id, "fields": sorted(updates)}, source="dashboard_post_admin",
+    )
+    await db.commit()
+    return {"ok": True, "request": post_admin_service.request_dict(row, include_entries=True)}
+
+
+@router.post(
+    "/api/post-admin/requests/{request_id}/activate",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_post_admin_request_activate(
+    request: Request,
+    request_id: str,
+    db: AsyncSession = Depends(get_db),
+    active: bool = True,
+):
+    """Start/stop the always-connected copy loop for one job."""
+
+    principal = _require_global_pv(request)
+    try:
+        row = await post_admin_service.set_active(db, request_id, active)
+    except ValueError as exc:
+        detail = str(exc)
+        status = 404 if "یافت نشد" in detail else 400
+        raise HTTPException(status_code=status, detail=detail)
+    await audit_event(
+        db, "post_admin.request_activate", actor=principal,
+        detail={"id": request_id, "active": active}, source="dashboard_post_admin",
+    )
+    await db.commit()
+    return {"ok": True, "request": post_admin_service.request_dict(row, include_entries=True)}
+
+
+@router.post(
+    "/api/post-admin/requests/{request_id}/run",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_post_admin_request_run(
+    request: Request, request_id: str, db: AsyncSession = Depends(get_db)
+):
+    """Run a job now (real fetch/copy; delivery stays pending until confirmed)."""
+
+    principal = _require_global_pv(request)
+    row = await db.get(PostAdminRequest, request_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="درخواست یافت نشد.")
+    result = await post_admin_service.run_request(db, row)
+    await audit_event(
+        db, "post_admin.request_run", actor=principal,
+        status="success" if result.get("ok") else "failed",
+        detail={"id": request_id, "sent": result.get("sent"), "failed": result.get("failed")},
+        source="dashboard_post_admin",
+    )
+    await db.commit()
+    return {"ok": bool(result.get("ok")), "result": result,
+            "request": post_admin_service.request_dict(row, include_entries=True)}
+
+
+@router.delete(
+    "/api/post-admin/requests/{request_id}",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_post_admin_request_delete(
+    request: Request, request_id: str, db: AsyncSession = Depends(get_db)
+):
+    principal = _require_global_pv(request)
+    row = await db.get(PostAdminRequest, request_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="درخواست یافت نشد.")
+    await db.delete(row)
+    await audit_event(
+        db, "post_admin.request_deleted", actor=principal,
+        detail={"id": request_id}, source="dashboard_post_admin",
+    )
+    await db.commit()
+    return {"ok": True}
+
+
+@router.post(
+    "/api/subscriptions/post-admin",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_subscriptions_post_admin_assign(
+    request: Request,
+    payload: PostAdminPlanAssign,
+    db: AsyncSession = Depends(get_db),
+):
+    """Enable/disable «ادمین پست» for PV users and assign a plan tier.
+
+    ``plan`` empty (or ``off``/``none``) disables post-admin for the selected
+    users (sets ``post_admin_plan`` NULL); otherwise it must be bronze/silver/
+    gold.
+    """
+
+    principal = _require_global_pv(request)
+    plan_raw = str(payload.plan or "").strip().lower()
+    disable = plan_raw in ("", "off", "none", "disable", "خاموش")
+    plan = None if disable else post_admin_service.normalize_post_plan(plan_raw)
+    if not disable and plan is None:
+        raise HTTPException(status_code=400, detail="پلن ادمین پست نامعتبر است.")
+
+    if payload.ids:
+        stmt = select(PrivateChatContact).where(PrivateChatContact.id.in_(payload.ids))
+    else:
+        stmt = select(PrivateChatContact)
+    contacts = (await db.execute(stmt)).scalars().all()
+    changed = 0
+    for contact in contacts:
+        contact.post_admin_plan = plan
+        changed += 1
+    await audit_event(
+        db, "subscriptions.post_admin_assigned", actor=principal,
+        detail={"plan": plan or "off", "targets": len(contacts), "changed": changed},
+        source="dashboard_subscriptions",
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "plan": plan,
+        "changed": changed,
+        "message": (
+            f"«ادمین پست» برای {changed} کاربر خاموش شد."
+            if disable
+            else f"پلن ادمین پست «{post_admin_service.POST_PLANS[plan]['title_fa']}» برای {changed} کاربر ثبت شد."
+        ),
+    }
 
 
 # ---------------------------------------------------------------------------

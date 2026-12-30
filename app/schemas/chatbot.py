@@ -263,6 +263,71 @@ class SubscriptionPricingUpdate(BaseModel):
     default_billing_mode: Optional[str] = Field(default=None, max_length=20)
 
 
+class PostAdminSettingsUpdate(BaseModel):
+    """Master switches + editable rates/volumes for «ادمین پست» (Section 5/6)."""
+
+    enabled: Optional[bool] = None
+    telegram_enabled: Optional[bool] = None
+    volumes: Optional[Dict[str, Any]] = None
+    prices: Optional[Dict[str, Any]] = None
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class PostAdminSourceCreate(BaseModel):
+    """Save a source channel to copy posts from."""
+
+    name: str = Field(..., min_length=1, max_length=200)
+    link: str = Field(..., min_length=1, max_length=500)
+    platform: str = Field(default="telegram", max_length=20)
+    owner_user_id: Optional[str] = Field(default=None, max_length=100)
+    contact_id: Optional[str] = Field(default=None, max_length=64)
+    note: Optional[str] = Field(default=None, max_length=500)
+
+
+class PostAdminRequestCreate(BaseModel):
+    """Create/edit one «ادمین پست» job with its saved pre-finalization answers."""
+
+    user_id: str = Field(..., min_length=1, max_length=100)
+    contact_id: Optional[str] = Field(default=None, max_length=64)
+    peer_id: Optional[str] = Field(default=None, max_length=100)
+    title: Optional[str] = Field(default=None, max_length=200)
+    source_ref: Optional[str] = Field(default=None, max_length=500)
+    source_id: Optional[str] = Field(default=None, max_length=64)
+    target_kind: str = Field(default="repo", max_length=20)
+    target_peer_id: Optional[str] = Field(default=None, max_length=100)
+    target_title: Optional[str] = Field(default=None, max_length=300)
+    schedule_mode: str = Field(default="immediate", max_length=20)
+    interval_minutes: int = 60
+    posts_per_run: int = 1
+    run_hour: int = 9
+    run_minute: int = 0
+    options: Optional[Dict[str, Any]] = None
+
+
+class PostAdminRequestUpdate(BaseModel):
+    """Partial edit of an existing request (same fields, all optional)."""
+
+    title: Optional[str] = Field(default=None, max_length=200)
+    source_ref: Optional[str] = Field(default=None, max_length=500)
+    source_id: Optional[str] = Field(default=None, max_length=64)
+    target_kind: Optional[str] = Field(default=None, max_length=20)
+    target_peer_id: Optional[str] = Field(default=None, max_length=100)
+    target_title: Optional[str] = Field(default=None, max_length=300)
+    schedule_mode: Optional[str] = Field(default=None, max_length=20)
+    interval_minutes: Optional[int] = None
+    posts_per_run: Optional[int] = None
+    run_hour: Optional[int] = None
+    run_minute: Optional[int] = None
+    options: Optional[Dict[str, Any]] = None
+
+
+class PostAdminPlanAssign(BaseModel):
+    """Assign a post-admin plan to PV users (``plan`` empty = disable)."""
+
+    plan: str = Field(default="", max_length=20)
+    ids: List[str] = Field(default_factory=list)
+
+
 class ChatbotSimulateRequest(BaseModel):
     """A fake group message typed in the dashboard simulator."""
 
