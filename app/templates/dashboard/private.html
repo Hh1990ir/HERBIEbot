@@ -1115,11 +1115,11 @@
           pvShow("❌ " + err.message, "err");
         } finally { target.disabled = false; }
       } else if (clearId) {
-        if (!window.confirm("کل حافظه و پیام‌های ثبت‌شدهٔ این کاربر پاک شود؟ هربی این کاربر را از صفر می‌شناسد و دیگر چیزی از گفتگوهای قبلی به‌خاطر ندارد. (حساب کاربر، اشتراک و سابقهٔ دانلود حذف نمی‌شود)")) return;
+        if (!window.confirm("کل حافظه و پیام‌های ثبت‌شدهٔ این کاربر پاک شود؟ هر فرایند نیمه‌کارهٔ چت (مثل فرم دانلود) هم لغو می‌شود و هربی یک پیام «ریست شد» برای کاربر می‌فرستد تا از صفر شروع کند. (حساب کاربر، اشتراک و سابقهٔ دانلود حذف نمی‌شود)")) return;
         target.disabled = true;
         try {
           var clearRes = await readJson(await apiFetch("/api/private/contacts/" + encodeURIComponent(clearId) + "/clear-history", { method: "POST" }));
-          pvShow("✅ تاریخچهٔ این کاربر پاک شد (" + (clearRes.deleted || 0) + " پیام حذف شد).", "ok");
+          pvShow("✅ تاریخچهٔ این کاربر پاک شد (" + (clearRes.deleted || 0) + " پیام)" + (clearRes.flow_cancelled ? " و " + clearRes.flow_cancelled + " فرایند نیمه‌کاره لغو شد" : "") + ". پیام «ریست شد» برای کاربر ارسال شد.", "ok");
           await pvRefresh();
         } catch (err) {
           pvShow("❌ " + err.message, "err");

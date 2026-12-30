@@ -2837,7 +2837,7 @@ async def api_private_clear_contact_history(
     contact_id: str,
     db: AsyncSession = Depends(get_db),
 ):
-    """Delete one PV user's recorded messages so their memory starts fresh."""
+    """Delete one PV user's recorded messages and reset their live chat flow."""
 
     principal = _require_global_pv(request)
     result = await private_chat_service.clear_contact_history(db, contact_id, commit=True)
@@ -2850,11 +2850,20 @@ async def api_private_clear_contact_history(
         db,
         "private.history_cleared",
         actor=principal,
-        detail={"contact_id": contact_id, "deleted": result.get("deleted")},
+        detail={
+            "contact_id": contact_id,
+            "deleted": result.get("deleted"),
+            "flow_cancelled": result.get("flow_cancelled"),
+        },
         source="dashboard_private",
     )
     await db.commit()
-    return {"ok": True, "contact_id": contact_id, "deleted": result.get("deleted")}
+    return {
+        "ok": True,
+        "contact_id": contact_id,
+        "deleted": result.get("deleted"),
+        "flow_cancelled": result.get("flow_cancelled"),
+    }
 
 
 @router.post(

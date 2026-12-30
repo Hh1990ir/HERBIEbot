@@ -4169,7 +4169,7 @@ def test_pv_clear_history_service_and_api(tmp_path, monkeypatch, db_factory):
     from sqlalchemy import func, select
 
     from app.bot.services import private_chat as pv
-    from app.models.private_chat import PrivateChatMessage
+    from app.models.private_chat import PrivateChatMessage, PvDownloadRequest
 
     _isolate_bridge(monkeypatch, tmp_path)
     _write_pv_state(tmp_path)
@@ -4190,7 +4190,20 @@ def test_pv_clear_history_service_and_api(tmp_path, monkeypatch, db_factory):
                     intent="inbound" if i % 2 == 0 else "chat",
                     status="received",
                 )
+            # A half-finished download form/menu is active for this user: this is
+            # exactly the state where the bot kept replying "گزینهٔ معتبری انتخاب
+            # نشد؛ یکی از شماره‌های منو را بفرست".
+            active = PvDownloadRequest(
+                contact_id=contact.id,
+                user_id=contact.user_id,
+                peer_id=contact.peer_id,
+                status="awaiting_quality",
+                source_kind="url",
+                source_ref="https://youtu.be/x",
+            )
+            db.add(active)
             await db.commit()
+
             before = (
                 await db.execute(
                     select(func.count())
@@ -4202,6 +4215,10 @@ def test_pv_clear_history_service_and_api(tmp_path, monkeypatch, db_factory):
 
             res = await pv.clear_contact_history(db, contact.id, commit=True)
             assert res["ok"] is True and res["deleted"] == 3
+            # The stuck flow was cancelled so the next message is normal chat.
+            assert res["flow_cancelled"] == 1
+            await db.refresh(active)
+            assert active.status == "cancelled"
             after = (
                 await db.execute(
                     select(func.count())
@@ -4212,6 +4229,15 @@ def test_pv_clear_history_service_and_api(tmp_path, monkeypatch, db_factory):
             assert int(after) == 0
             await db.refresh(contact)
             assert contact.last_message_at is None
+            # A real "reset + hello" message was queued to the bridge outbox.
+            outbox = tmp_path / "outbox"
+            queued = list(outbox.glob("*.json")) if outbox.exists() else []
+            greetings = [
+                p
+                for p in queued
+                if "ریست شد" in json.loads(p.read_text(encoding="utf-8")).get("text", "")
+            ]
+            assert greetings, "expected a reset greeting outbox item"
 
     asyncio.run(scenario())
 

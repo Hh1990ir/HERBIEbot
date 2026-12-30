@@ -461,11 +461,16 @@ async def delete_contact(db: AsyncSession, contact_id: str, *, commit: bool = Tr
 async def clear_contact_history(
     db: AsyncSession, contact_id: str, *, commit: bool = True
 ) -> Dict[str, Any]:
-    """Delete one PV user's recorded messages so their memory starts fresh.
+    """Delete one PV user's recorded messages and reset their live chat flow.
 
     Removes the contact's ``private_chat_messages`` rows (which are also the PV
-    AI conversation memory) and resets ``last_message_at``.  The contact row,
-    their plan/quota, download history and every other user are left untouched.
+    AI conversation memory), resets ``last_message_at``, and **cancels any
+    in-progress download form/menu or running download** for this user so their
+    chat returns to the normal state instead of staying stuck on a menu (the
+    "گزینه معتبری انتخاب نشد؛ یکی از شماره‌های منو را بفرست" loop).  A short
+    "reset + hello" message is queued to the user through the real bridge outbox.
+    The contact row, their plan/quota, download history and every other user are
+    left untouched.
     """
 
     contact = await db.get(PrivateChatContact, contact_id)
@@ -476,10 +481,44 @@ async def clear_contact_history(
     )
     deleted = int(result.rowcount or 0)
     contact.last_message_at = None
+
+    # Cancel the whole ongoing flow (download form/menu steps and any running
+    # download) so the next message is handled as ordinary chat again.
+    flow_cancelled = 0
+    active_requests = (
+        await db.execute(
+            select(PvDownloadRequest).where(
+                PvDownloadRequest.contact_id == contact.id,
+                PvDownloadRequest.status.in_(PV_LIVE_STATUSES),
+            )
+        )
+    ).scalars().all()
+    for req in active_requests:
+        await pv_downloader.cancel_download_request(
+            db, req, reason="ریست توسط مدیر — پیوی از نو شروع شد."
+        )
+        flow_cancelled += 1
+
     await db.flush()
     if commit:
         await db.commit()
-    return {"ok": True, "contact_id": contact_id, "deleted": deleted}
+
+    # Tell the user the bot was reset (a real bridge outbox message, pending
+    # until the bridge confirms delivery — never claimed as delivered here).
+    settings_row = await get_settings_row(db)
+    if bool(getattr(settings_row, "enabled", False)):
+        try:
+            bridge_service.enqueue_private_text(
+                int(contact.peer_id or contact.user_id), _reset_greeting_text(settings_row)
+            )
+        except Exception:  # noqa: BLE001 - a queue failure must not break the reset
+            logger.warning("PV reset greeting could not be queued for %s", contact.user_id)
+    return {
+        "ok": True,
+        "contact_id": contact_id,
+        "deleted": deleted,
+        "flow_cancelled": flow_cancelled,
+    }
 
 
 async def set_download_limit(
@@ -1891,6 +1930,24 @@ def _is_help_request(text: str) -> bool:
 
     low = _normalize_persian(text).casefold()
     return low in {_normalize_persian(w).casefold() for w in _HELP_WORDS}
+
+
+def _reset_greeting_text(settings_row: PrivateChatSetting) -> str:
+    """A short "reset + hello" message queued when an admin clears a user."""
+
+    lines = [
+        "♻️ هربی ریست شد.",
+        "سلام! من «هربی» هستم، دستیار هوشمند این حساب. حافظهٔ گفتگو و هر فرایند "
+        "نیمه‌کارهٔ قبلی پاک شد و از نو شروع می‌کنیم.",
+    ]
+    if bool(getattr(settings_row, "ai_enabled", True)):
+        lines.append("هر سؤالی داری بپرس؛ مثلاً می‌توانم تحلیل کنم، جست‌وجوی وب کنم یا عکس بسازم.")
+    if bool(getattr(settings_row, "downloader_enabled", False)) and bool(
+        settings.PV_DOWNLOADER_ENABLED
+    ):
+        lines.append("برای دانلود ویدیو کافی است لینک بفرستی.")
+    lines.append("برای دیدن همهٔ کارها کلمهٔ «راهنما» را بفرست.")
+    return "\n".join(lines)
 
 
 def _help_text(settings_row: PrivateChatSetting) -> str:
