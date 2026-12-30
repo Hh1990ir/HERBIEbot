@@ -385,8 +385,11 @@ def test_refine_image_prompt_translates_request_to_english():
     assert outcome.action["prompt"] == gateway.prompts[0]
     assert outcome.detail["original_prompt"] == "یه گربه فضانورد بساز"
     assert outcome.detail["refined"] is True
-    # The user still sees their own prompt in the caption.
-    assert "یه گربه فضانورد بساز" in outcome.caption
+    # The caption shows the generated *English* prompt (what was rendered) and
+    # an AI-written Persian dedication line under it.
+    assert "a lone astronaut cat drifting over a neon city, cinematic" in outcome.caption
+    assert "💐" in outcome.caption
+    assert outcome.detail["dedication"]
 
 
 def test_refine_image_prompt_falls_back_when_no_chat_engine():
@@ -448,6 +451,98 @@ def test_refine_image_prompt_rejects_non_english_output():
     )
     assert gateway.prompts == ["یک گربه"]
     assert outcome.detail["refined"] is False
+
+
+class _FakeSystemAwareGateway:
+    """Chat engine that answers the refine vs the dedication prompt differently."""
+
+    def __init__(self, *, refined: str, dedication: str, result: ImageResult):
+        self.refined = refined
+        self.dedication = dedication
+        self.result = result
+        self.prompts = []
+        self.chat_calls = []
+
+    async def chat(self, messages, temperature=0.3, max_tokens=None):
+        self.chat_calls.append(messages)
+        system = str(messages[0].get("content") or "")
+        if "تقدیم" in system:
+            return self.dedication
+        return self.refined
+
+    async def generate_image(self, prompt):
+        self.prompts.append(prompt)
+        return self.result
+
+
+def _simple_result() -> ImageResult:
+    return ImageResult(
+        image_bytes=_png_bytes(),
+        mime_type="image/png",
+        provider="nvidia",
+        model="flux.2-klein-4b",
+        prompt="x",
+        extension="png",
+    )
+
+
+def test_image_caption_includes_english_prompt_and_ai_dedication():
+    gateway = _FakeSystemAwareGateway(
+        refined="a majestic lion on a savanna at golden hour",
+        dedication="این تصویر را با مهر برایت ساختم 🌹",
+        result=_simple_result(),
+    )
+    outcome = asyncio.run(
+        image_gen.generate_image_for_command("یک شیر باشکوه بساز", gateway=gateway)
+    )
+    assert outcome.ok is True
+    # The generated English prompt and the AI-written Persian dedication are
+    # both under the photo.
+    assert "a majestic lion on a savanna at golden hour" in outcome.caption
+    assert "این تصویر را با مهر برایت ساختم 🌹" in outcome.caption
+    assert outcome.detail["dedication"] == "این تصویر را با مهر برایت ساختم 🌹"
+
+
+def test_dedication_falls_back_without_chat_engine():
+    gateway = _FakeImageGateway(_simple_result())
+    outcome = asyncio.run(
+        image_gen.generate_image_for_command("a cat", gateway=gateway)
+    )
+    assert outcome.ok is True
+    assert outcome.detail["dedication"]
+    assert "💐" in outcome.caption
+    # A plain image gateway keeps the prompt unchanged and shows it.
+    assert gateway.prompts == ["a cat"]
+    assert "a cat" in outcome.caption
+
+
+def test_caption_can_hide_prompt_and_dedication():
+    gateway = _FakeImageGateway(_simple_result())
+    outcome = asyncio.run(
+        image_gen.generate_image_for_command(
+            "a cat",
+            gateway=gateway,
+            include_prompt=False,
+            include_dedication=False,
+        )
+    )
+    assert outcome.ok is True
+    assert "پرامپت" not in outcome.caption
+    assert "💐" not in outcome.caption
+    assert outcome.detail["dedication"] == ""
+
+
+def test_write_dedication_rejects_engine_disabled_notice():
+    gateway = _FakeSystemAwareGateway(
+        refined="a cat",
+        dedication="ساخت تصویر در حال حاضر فعال نیست.",
+        result=_simple_result(),
+    )
+    dedication = asyncio.run(
+        image_gen.write_dedication("a cat in space", gateway=gateway)
+    )
+    assert "فعال نیست" not in dedication
+    assert dedication  # a friendly fallback was used
 
 
 def test_handle_text_command_dispatches_fun_image_without_group():
@@ -836,7 +931,7 @@ def test_agent_generate_image_tool_returns_photo_action(db_factory, monkeypatch)
     calls = []
     raw = _png_bytes(512, 384)
 
-    async def fake_generate(prompt, *, caption=None, from_reply=True, gateway=None):
+    async def fake_generate(prompt, *, caption=None, from_reply=True, gateway=None, **kwargs):
         calls.append(
             {"prompt": prompt, "caption": caption, "from_reply": from_reply}
         )

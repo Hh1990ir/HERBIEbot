@@ -51,6 +51,21 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
     "calendar": {"enabled": True, "timezone": "Asia/Tehran"},
     "translation": {"enabled": True, "default_target": "fa"},
     "economy": {"enabled": True, "categories": ["currency", "gold", "coin"]},
+    "media": {
+        "image_enabled": True,
+        "tts_enabled": True,
+        "max_prompt_chars": 800,
+        "daily_image_limit": 0,
+        "daily_tts_limit": 0,
+        "default_voice": "",
+        "default_language": "fa",
+        # Image caption controls (group image generation):
+        # ``caption_show_prompt`` writes the generated English prompt under the
+        # photo; ``dedication_enabled`` asks the local AI for a short Persian
+        # dedication line.
+        "caption_show_prompt": True,
+        "dedication_enabled": True,
+    },
 }
 
 

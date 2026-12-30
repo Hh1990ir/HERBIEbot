@@ -457,8 +457,48 @@
   <div id="aiAlert" class="alert"></div>
 </details>
 
-<!-- Services (Section H/I) -->
-<details class="card" id="servicesCard">
+<!-- Image generation (group) -->
+<details class="card" id="imageCard">
+  <summary>🎨 ساخت تصویر با هوش مصنوعی (پرامپت کاربر)</summary>
+  <p class="muted" style="margin-top:10px;">
+    کاربر کافی است روی یک پیام/پست <b>ریپلای</b> کند و بنویسد «عکس بساز»؛ هربی همان متن را می‌فهمد،
+    تصویر واقعی می‌سازد و آن را با پرامپت انگلیسی و یک پیام تقدیم کوتاه زیر همان پست می‌فرستد.
+    همچنین می‌تواند خودش توضیح بدهد: «عکس بساز: یک گربه فضانورد».
+    این قابلیت در پلن <b>نقره‌ای و طلایی</b> فعال است.
+  </p>
+  <div class="row" style="margin-top:12px; align-items: stretch;">
+    <div class="field" style="flex:1; min-width: 180px;">
+      <label for="imgEnabled">ساخت تصویر فعال</label>
+      <select id="imgEnabled"><option value="true">✅ بله</option><option value="false">⛔️ خیر</option></select>
+    </div>
+    <div class="field" style="flex:1; min-width: 180px;">
+      <label for="imgShowPrompt">نمایش پرامپت انگلیسی زیر تصویر</label>
+      <select id="imgShowPrompt"><option value="true">✅ بله</option><option value="false">⛔️ خیر</option></select>
+    </div>
+    <div class="field" style="flex:1; min-width: 180px;">
+      <label for="imgDedication">پیام تقدیم هوش مصنوعی</label>
+      <select id="imgDedication"><option value="true">✅ بله</option><option value="false">⛔️ خیر</option></select>
+    </div>
+  </div>
+  <div class="row" style="margin-top:12px; align-items: stretch;">
+    <div class="field" style="flex:1; min-width: 160px;">
+      <label for="imgDailyLimit">سقف روزانه (۰ = بی‌نهایت)</label>
+      <input id="imgDailyLimit" type="number" min="0" step="1" value="0">
+    </div>
+    <div class="field" style="flex:1; min-width: 160px;">
+      <label for="imgMaxChars">حداکثر طول پرامپت (کاراکتر)</label>
+      <input id="imgMaxChars" type="number" min="50" max="2000" step="50" value="800">
+    </div>
+  </div>
+  <div class="row" style="margin-top:12px;">
+    <button class="btn" onclick="saveImageSettings(this)">💾 ذخیره</button>
+    <button class="btn btn-outline" onclick="loadImageSettings(this)">🔄 بروزرسانی</button>
+    <span id="imgStatus" class="muted" style="align-self:center;"></span>
+  </div>
+  <div id="imageAlert" class="alert"></div>
+</details>
+
+
   <summary>🌐 اینترنت، داده‌ها، تقویم، ترجمه و نرخ‌ها</summary>
   <p class="muted" style="margin-top:10px;">جستجو/خبر/آب‌وهوا با کلیدهای محیطی و کش واقعی؛ تقویم شمسی/میلادی/قمری؛ نرخ‌ها با منبع و برچسب نوع بازار.</p>
   <div class="row" style="margin-top:12px; align-items: stretch;">
@@ -1315,6 +1355,38 @@
     } catch (err) { showAlert("aiAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
   }
 
+  async function loadImageSettings(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/groups/{{ group.id }}/features/media`);
+      const data = await readJson(res);
+      const s = (data && data.settings) || {};
+      const set = (id, val) => { const el = document.getElementById(id); if (el) el.value = String(val); };
+      set("imgEnabled", s.image_enabled !== false);
+      set("imgShowPrompt", s.caption_show_prompt !== false);
+      set("imgDedication", s.dedication_enabled !== false);
+      set("imgDailyLimit", s.daily_image_limit == null ? 0 : s.daily_image_limit);
+      set("imgMaxChars", s.max_prompt_chars == null ? 800 : s.max_prompt_chars);
+      showAlert("imageAlert", "✅ تنظیمات ساخت تصویر بارگذاری شد.", "ok");
+    } catch (err) { showAlert("imageAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function saveImageSettings(btn) {
+    const payload = {
+      image_enabled: document.getElementById("imgEnabled").value === "true",
+      caption_show_prompt: document.getElementById("imgShowPrompt").value === "true",
+      dedication_enabled: document.getElementById("imgDedication").value === "true",
+      daily_image_limit: parseInt(document.getElementById("imgDailyLimit").value || "0", 10) || 0,
+      max_prompt_chars: parseInt(document.getElementById("imgMaxChars").value || "800", 10) || 800,
+    };
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/groups/{{ group.id }}/features/media`, { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ updates: payload }) });
+      const data = await readJson(res);
+      showAlert("imageAlert", "✅ تنظیمات ساخت تصویر ذخیره شد.", "ok");
+    } catch (err) { showAlert("imageAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
+  }
+
   async function saveWebServices(btn) {
     if (btn) btn.disabled = true;
     try {
@@ -1458,6 +1530,7 @@
     await loadSecurity();
     await loadCurseWords();
     await loadAi();
+    await loadImageSettings();
     await loadServices();
     await loadCanonicalRules();
   }

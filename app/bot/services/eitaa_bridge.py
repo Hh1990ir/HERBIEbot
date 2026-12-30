@@ -408,6 +408,49 @@ def enqueue_private_text(
     return enqueue_outbox(item)
 
 
+def enqueue_private_photo(
+    user_id: str,
+    peer_id: str,
+    image_b64: str,
+    *,
+    caption: str = "",
+    mime: str = "image/jpeg",
+    filename: str = "",
+    width: Optional[int] = None,
+    height: Optional[int] = None,
+    reply_to_mid: Optional[int] = None,
+) -> Dict[str, Any]:
+    """Queue a generated photo for delivery inside a private chat (PV).
+
+    The item is tagged ``pv:<user_id>`` via ``pv_user_id`` so the bridge routes
+    it to the positive user peer (never a group) and scopes its outbox/recent
+    entries to the PV dashboard panel.  Delivery is pending until a real bridge
+    result file confirms the upload.
+    """
+
+    item: Dict[str, Any] = {
+        "kind": "photo",
+        "group_id": f"pv:{int(peer_id)}",
+        "pv_user_id": str(int(peer_id)),
+        "peer_id": str(int(peer_id)),
+        "caption": str(caption or ""),
+        "text": str(caption or ""),
+        "image_b64": str(image_b64 or ""),
+        "mime": str(mime or "image/jpeg"),
+        "filename": str(filename or ""),
+    }
+    if width:
+        item["width"] = int(width)
+    if height:
+        item["height"] = int(height)
+    if reply_to_mid is not None:
+        try:
+            item["reply_to_mid"] = int(reply_to_mid)
+        except (TypeError, ValueError):
+            pass
+    return enqueue_outbox(item)
+
+
 def enqueue_private_file(
     user_id: str,
     peer_id: str,

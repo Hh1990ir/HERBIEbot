@@ -289,7 +289,12 @@ async def generate_image(
 
     started = _now()
     outcome = await image_gen.generate_image_for_command(
-        clean, caption=caption, gateway=gateway, from_reply=from_reply
+        clean,
+        caption=caption,
+        gateway=gateway,
+        from_reply=from_reply,
+        include_prompt=bool(ms.get("caption_show_prompt", True)),
+        include_dedication=bool(ms.get("dedication_enabled", True)),
     )
     duration_ms = int((_now() - started).total_seconds() * 1000)
     if not outcome.ok or not outcome.action:
@@ -925,6 +930,7 @@ async def update_media_settings(
     allowed = {
         "image_enabled", "tts_enabled", "max_prompt_chars", "daily_image_limit",
         "daily_tts_limit", "default_voice", "default_language",
+        "caption_show_prompt", "dedication_enabled",
     }
     clean = {k: v for k, v in (updates or {}).items() if k in allowed}
     if "max_prompt_chars" in clean:
@@ -933,6 +939,11 @@ async def update_media_settings(
         clean["daily_image_limit"] = max(0, int(clean["daily_image_limit"]))
     if "daily_tts_limit" in clean:
         clean["daily_tts_limit"] = max(0, int(clean["daily_tts_limit"]))
+    for flag in ("image_enabled", "tts_enabled", "caption_show_prompt", "dedication_enabled"):
+        if flag in clean:
+            from app.bot.services.feature_settings import parse_bool
+
+            clean[flag] = parse_bool(clean[flag], True)
     result = update_feature_settings(config, "media", clean)
     if commit:
         await db.commit()

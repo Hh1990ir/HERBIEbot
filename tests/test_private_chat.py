@@ -3775,5 +3775,185 @@ def test_pv_download_queue_api_filters_and_retry(tmp_path, monkeypatch, db_facto
         app.dependency_overrides.pop(get_db, None)
 
 
+# ---------------------------------------------------------------------------
+# PV image generation («عکس بساز»)
+# ---------------------------------------------------------------------------
+
+
+def _read_outbox_items(tmp_path: Path):
+    outdir = tmp_path / "outbox"
+    items = []
+    if outdir.exists():
+        for path in sorted(outdir.glob("*.json")):
+            items.append(json.loads(path.read_text(encoding="utf-8")))
+    return items
+
+
+def test_pv_image_request_generates_and_queues_photo(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import media as media_service
+    from app.bot.services import private_chat as pv
+    from app.schemas.chatbot import ChatbotEventRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    user = f"76{uuid.uuid4().int % 100000:05d}"
+
+    calls = {}
+
+    async def fake_generate(db, group, config, prompt, **kwargs):
+        calls["prompt"] = prompt
+        calls["group"] = group
+        calls["from_reply"] = kwargs.get("from_reply")
+        calls["user_id"] = kwargs.get("user_id")
+        return {
+            "ok": True,
+            "caption": "🎨 **تصویر ساخته‌شده توسط هربی**\n✍️ پرامپت (انگلیسی): a cat\n💐 تقدیم به تو",
+            "action": {
+                "action": "send_photo",
+                "image_b64": "aGVsbG8=",
+                "mime": "image/png",
+                "filename": "herby.png",
+                "width": 512,
+                "height": 384,
+                "caption_from_reply": False,
+            },
+            "detail": {"provider": "test", "prompt": "a cat"},
+            "generation_id": "gen-pv-1",
+        }
+
+    monkeypatch.setattr(media_service, "generate_image", fake_generate)
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            payload = ChatbotEventRequest(
+                event="message", private_chat=True, peer_id=user, user_id=user,
+                text="عکس بساز: یک گربه فضانورد", message_type="text", bridge_mid="img1",
+            )
+            out = await pv.process_private_event(db, user, payload, engine=None)
+            assert out["intent"] == "image_sent"
+            assert out["reply"] == ""
+            assert out["detail"].get("image_queued") is True
+            assert calls["prompt"] == "یک گربه فضانورد"
+            assert calls["group"] is None
+            assert calls["user_id"] == user
+
+    asyncio.run(scenario())
+
+    queued = _read_outbox_items(tmp_path)
+    photos = [i for i in queued if i.get("kind") == "photo"]
+    assert len(photos) == 1
+    assert photos[0]["pv_user_id"] == user
+    assert photos[0]["image_b64"] == "aGVsbG8="
+    assert "herby.png" in (photos[0].get("filename") or "")
+    assert photos[0].get("reply_to_mid") == "img1" or photos[0].get("reply_to_mid") is None
+
+
+def test_pv_image_reply_uses_quoted_text(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import media as media_service
+    from app.bot.services import private_chat as pv
+    from app.schemas.chatbot import ChatbotEventRequest, InboundReplyTo
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    user = f"77{uuid.uuid4().int % 100000:05d}"
+
+    calls = {}
+
+    async def fake_generate(db, group, config, prompt, **kwargs):
+        calls["prompt"] = prompt
+        calls["from_reply"] = kwargs.get("from_reply")
+        return {
+            "ok": True,
+            "caption": "🎨 ساخته شد\n💐 تقدیم",
+            "action": {"action": "send_photo", "image_b64": "aGVsbG8=", "mime": "image/png"},
+            "detail": {},
+            "generation_id": "gen-pv-2",
+        }
+
+    monkeypatch.setattr(media_service, "generate_image", fake_generate)
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            # A bare «عکس بساز» replying to a post uses that post's text.
+            payload = ChatbotEventRequest(
+                event="message", private_chat=True, peer_id=user, user_id=user,
+                text="عکس بساز", message_type="text", bridge_mid="img2",
+                reply_to=InboundReplyTo(message_id=555, text="یک قلعه در ابرها"),
+            )
+            out = await pv.process_private_event(db, user, payload, engine=None)
+            assert out["intent"] == "image_sent"
+            assert calls["prompt"] == "یک قلعه در ابرها"
+            assert calls["from_reply"] is True
+
+    asyncio.run(scenario())
+
+
+def test_pv_image_usage_and_plan_lock(tmp_path, monkeypatch, db_factory):
+    from app.bot.services import media as media_service
+    from app.bot.services import private_chat as pv
+    from app.schemas.chatbot import ChatbotEventRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    user = f"78{uuid.uuid4().int % 100000:05d}"
+
+    async def fake_generate(db, group, config, prompt, **kwargs):  # pragma: no cover
+        raise AssertionError("generation must not run when not allowed")
+
+    monkeypatch.setattr(media_service, "generate_image", fake_generate)
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            # A bare «عکس بساز» with nothing quoted → usage hint.
+            usage = await pv.process_private_event(
+                db, user,
+                ChatbotEventRequest(
+                    event="message", private_chat=True, peer_id=user, user_id=user,
+                    text="عکس بساز", message_type="text", bridge_mid="img3",
+                ),
+                engine=None,
+            )
+            assert usage["intent"] == "image_usage"
+            assert "چه تصویری" in usage["reply"]
+
+            # Free plan has no image generation.
+            contact.subscription_plan = "free"
+            await db.commit()
+            locked = await pv.process_private_event(
+                db, user,
+                ChatbotEventRequest(
+                    event="message", private_chat=True, peer_id=user, user_id=user,
+                    text="عکس بساز: یک اژدها", message_type="text", bridge_mid="img4",
+                ),
+                engine=None,
+            )
+            assert locked["intent"] == "image_locked"
+            assert "ارتقا" in locked["reply"]
+
+    asyncio.run(scenario())
+
+
+def test_pv_plan_catalog_has_image_gen_feature():
+    from app.bot.services import subscriptions as subs
+
+    for code, allowed in (("free", False), ("bronze", True), ("silver", True), ("gold", True)):
+        assert subs.PV_PLANS[code]["features"]["image_gen"] is allowed
+
+
 
 

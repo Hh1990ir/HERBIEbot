@@ -1870,6 +1870,11 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
             "۱) 💬 گفتگو/چت‌بات: هر سؤال یا پیامی بفرستی با هوش مصنوعی محلی جواب می‌دهم "
             "و در صورت نیاز موضوع‌های روز را در وب جست‌وجو می‌کنم."
         )
+        lines.append(
+            "🎨 ساخت تصویر: بنویس «عکس بساز: یک گربه فضانورد» یا روی یک پیام ریپلای کن و "
+            "بنویس «عکس بساز» تا همان پیام را به تصویر تبدیل کنم. تصویر با یک پیام تقدیم "
+            "کوتاه برایت ارسال می‌شود (در پلن‌های برنزی به بالا)."
+        )
     else:
         lines.append("۱) 💬 گفتگو/چت‌بات: در حال حاضر غیرفعال است.")
     if bool(getattr(settings_row, "downloader_enabled", False)) and bool(settings.PV_DOWNLOADER_ENABLED):
@@ -3300,6 +3305,109 @@ async def _ai_chat_reply(
     return reply, {"ai": True, "tool_calls": tool_trace}
 
 
+def _image_request(text: str, reply_text: Optional[str] = None) -> Tuple[bool, str, bool]:
+    """Detect a PV image request and resolve its prompt.
+
+    Returns ``(True, prompt, used_reply)`` for an image request (``prompt`` may
+    be empty when the user only said «عکس بساز»), ``(False, "", False)``
+    otherwise.  A bare request falls back to the replied-to text so replying to
+    a post with «عکس بساز» renders that post's content, exactly like the group
+    flow (``used_reply`` is then True).
+    """
+
+    try:
+        from app.bot.handlers.natural import parse_natural
+
+        parsed = parse_natural(text)
+    except Exception:  # pragma: no cover - parser must never break PV
+        return False, "", False
+    if str(getattr(parsed, "intent", "")) != "fun_image":
+        return False, "", False
+    prompt = str(getattr(parsed, "text_arg", None) or "").strip()
+    used_reply = False
+    if not prompt:
+        prompt = str(reply_text or "").strip()
+        used_reply = bool(prompt)
+    return True, prompt, used_reply
+
+
+async def _handle_image_request(
+    db: AsyncSession,
+    contact: PrivateChatContact,
+    settings_row: PrivateChatSetting,
+    engine: Any,
+    prompt: str,
+    *,
+    from_reply: bool = False,
+    reply_to_mid: Optional[int] = None,
+) -> Tuple[str, str, bool, Dict[str, Any]]:
+    """Generate a real image and queue it for PV delivery.
+
+    Returns ``(reply, intent, queued, detail)``.  On success ``reply`` is empty
+    (the caption travels with the photo) and the image is queued to the bridge
+    outbox tagged ``pv:<user_id>``; delivery stays pending until a real bridge
+    result confirms the upload.  Nothing is ever claimed delivered here.
+    """
+
+    from app.bot.services import media as media_service
+
+    if not bool(getattr(settings_row, "ai_enabled", True)):
+        return ("چت هوش مصنوعی در پیوی در حال حاضر غیرفعال است.", "ai_disabled", False, {})
+    if not str(prompt or "").strip():
+        return (
+            "🎨 چه تصویری بسازم؟ کافی است بنویسی «عکس بساز: یک گربه فضانورد» یا روی یک "
+            "پیام ریپلای کنی و بنویسی «عکس بساز» تا همان پیام را تصویر کنم.",
+            "image_usage",
+            False,
+            {},
+        )
+    if not subscriptions.pv_feature(contact, "image_gen", default=False):
+        plan_title = subscriptions.PV_PLANS[subscriptions.pv_plan_code(contact)]["title_fa"]
+        return (
+            f"🎨 ساخت تصویر در پلن «{plan_title}» فعال نیست. برای استفاده از «عکس بساز» "
+            "پلن خود را ارتقا بده.",
+            "image_locked",
+            False,
+            {},
+        )
+    if not bool(getattr(settings, "IMAGE_GENERATION_ENABLED", True)):
+        return ("🎨 ساخت تصویر در حال حاضر غیرفعال است؛ کمی بعد دوباره تلاش کن.", "image_disabled", False, {})
+    try:
+        outcome = await media_service.generate_image(
+            db,
+            None,
+            None,
+            prompt,
+            gateway=engine,
+            from_reply=bool(from_reply),
+            user_id=str(getattr(contact, "user_id", "") or ""),
+            commit=False,
+        )
+    except Exception as exc:  # pragma: no cover - generation must never crash PV
+        logger.warning("PV image generation failed: %s", exc)
+        return ("🎨 ساخت تصویر ناموفق بود؛ کمی بعد دوباره تلاش کن.", "image_failed", False, {})
+    if not outcome.get("ok") or not outcome.get("action"):
+        caption = str(outcome.get("caption") or "").strip() or (
+            "🎨 ساخت تصویر ناموفق بود؛ کمی بعد دوباره تلاش کن."
+        )
+        return (caption, "image_failed", False, dict(outcome.get("detail") or {}))
+    action = dict(outcome["action"] or {})
+    bridge_service.enqueue_private_photo(
+        str(contact.user_id),
+        str(contact.user_id),
+        str(action.get("image_b64") or ""),
+        caption=str(outcome.get("caption") or action.get("caption") or ""),
+        mime=str(action.get("mime") or "image/jpeg"),
+        filename=str(action.get("filename") or ""),
+        width=action.get("width"),
+        height=action.get("height"),
+        reply_to_mid=reply_to_mid,
+    )
+    detail = dict(outcome.get("detail") or {})
+    detail["image_queued"] = True
+    return "", "image_sent", True, detail
+
+
 async def process_private_event(
     db: AsyncSession,
     peer_ref: str,
@@ -3386,9 +3494,11 @@ async def process_private_event(
     message_type = str(getattr(payload, "message_type", "") or "text").strip().lower() or "text"
     media_meta = _media_summary(getattr(payload, "media", None))
     reply_to = None
+    reply_text: Optional[str] = None
     reply_obj = getattr(payload, "reply_to", None)
     if reply_obj is not None:
         reply_to = getattr(reply_obj, "message_id", None)
+        reply_text = getattr(reply_obj, "text", None)
     source_message = await _record_message(
         db,
         contact,
@@ -3500,6 +3610,19 @@ async def process_private_event(
                     detail["queue"] = True
                 else:
                     reply, intent = await _start_download_request(db, contact, text, settings_row)
+            elif (image_hit := _image_request(text, reply_text))[0]:
+                reply, intent, image_queued, image_detail = await _handle_image_request(
+                    db,
+                    contact,
+                    settings_row,
+                    engine,
+                    image_hit[1],
+                    from_reply=image_hit[2],
+                    reply_to_mid=getattr(payload, "message_id", None),
+                )
+                detail.update(image_detail)
+                if image_queued:
+                    out_status = "queued"
             elif not settings_row.ai_enabled:
                 reply = "چت هوش مصنوعی در پیوی در حال حاضر غیرفعال است."
                 intent = "ai_disabled"

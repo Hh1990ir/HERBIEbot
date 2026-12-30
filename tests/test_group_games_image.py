@@ -176,3 +176,115 @@ def test_image_dispatch_respects_plan_and_generates(db_factory, monkeypatch):
             assert calls["n"] == 1
 
     asyncio.run(_run())
+
+
+def test_group_image_reply_uses_quoted_text(db_factory, monkeypatch):
+    """Replying to a post with «عکس بساز» uses that post's text as the prompt."""
+
+    seen = {}
+
+    async def fake_generate(db, group, config, prompt, **kwargs):
+        seen["prompt"] = prompt
+        seen["from_reply"] = kwargs.get("from_reply")
+        return {
+            "ok": True,
+            "caption": "🎨 ساخته شد",
+            "action": {
+                "action": "send_photo",
+                "image_b64": "AAA",
+                "mime": "image/png",
+                "caption_from_reply": True,
+            },
+            "detail": {"provider": "test"},
+            "generation_id": "gen-reply",
+        }
+
+    monkeypatch.setattr(media_service, "generate_image", fake_generate)
+
+    async def _run():
+        async with db_factory() as db:
+            gateway = FakeGateway()
+            gold, _ = await _make_group(db, plan="gold")
+            result = await handle_text_command(
+                db,
+                gold,
+                "عکس بساز",
+                gateway,
+                context={"reply_to_text": "یک گربه فضانورد روی ماه"},
+            )
+            assert result.intent == "fun_image"
+            assert result.applied is True
+            assert seen["prompt"] == "یک گربه فضانورد روی ماه"
+            assert seen["from_reply"] is True
+            assert result.actions and result.actions[0]["action"] == "send_photo"
+
+    asyncio.run(_run())
+
+
+def test_group_image_reply_without_prompt_asks_for_description(db_factory):
+    """«عکس بساز» with no quoted text and no description shows the usage hint."""
+
+    async def _run():
+        async with db_factory() as db:
+            gateway = FakeGateway()
+            gold, _ = await _make_group(db, plan="gold")
+            result = await handle_text_command(db, gold, "عکس بساز", gateway)
+            assert result.intent == "fun_image"
+            assert result.actions == []
+            assert "چه تصویری" in result.reply
+
+    asyncio.run(_run())
+
+
+# ---------------------------------------------------------------------------
+# Dashboard media settings (image generation control)
+# ---------------------------------------------------------------------------
+
+
+def test_media_feature_section_is_registered():
+    from app.bot.services.feature_settings import DEFAULTS, all_feature_settings
+
+    assert "media" in DEFAULTS
+    media_defaults = DEFAULTS["media"]
+    for key in ("image_enabled", "caption_show_prompt", "dedication_enabled"):
+        assert key in media_defaults
+
+    class _Cfg:
+        feature_settings = {}
+
+    feats = all_feature_settings(_Cfg())
+    assert "media" in feats
+    assert feats["media"]["caption_show_prompt"] is True
+    assert feats["media"]["dedication_enabled"] is True
+
+
+def test_media_settings_update_roundtrip(db_factory):
+    from app.bot.services import media as media_service
+
+    async def _run():
+        async with db_factory() as db:
+            gold, config = await _make_group(db, plan="gold")
+            result = await media_service.update_media_settings(
+                db,
+                gold,
+                config,
+                {
+                    "image_enabled": False,
+                    "caption_show_prompt": False,
+                    "dedication_enabled": "false",
+                    "daily_image_limit": 4,
+                    "max_prompt_chars": 900,
+                    "not_a_real_key": 1,
+                },
+                commit=True,
+            )
+            assert result["image_enabled"] is False
+            assert result["caption_show_prompt"] is False
+            assert result["dedication_enabled"] is False
+            assert result["daily_image_limit"] == 4
+            assert result["max_prompt_chars"] == 900
+            assert "not_a_real_key" not in result
+
+    asyncio.run(_run())
+
+

@@ -15,6 +15,11 @@ A user's request may arrive in any language.  :func:`refine_image_prompt`
 optionally uses a *chat-capable local engine* (Ollama + Gemma 4) to rewrite it
 into a detailed English prompt for FLUX — it only ever rewords text and never
 generates the image itself; with no such engine the prompt is used as-is.
+
+The photo caption (built by :func:`build_image_caption`) shows the generated
+**English prompt** so the poster can see exactly what was rendered, followed by
+an AI-written short Persian **dedication** line (:func:`write_dedication`,
+best-effort).  Both parts are individually toggleable from the dashboard.
 """
 
 from __future__ import annotations
@@ -123,11 +128,32 @@ def public_action(action: Dict[str, Any]) -> Dict[str, Any]:
     return item
 
 
-def build_image_caption(prompt: str) -> str:
-    clean = " ".join(str(prompt or "").split()).strip()
-    if len(clean) > 600:
-        clean = clean[:599].rstrip() + "…"
-    return f"🎨 **تصویر ساخته‌شده توسط هربی**\n✍️ پرامپت: {clean}"
+def build_image_caption(
+    prompt: str,
+    *,
+    original: Optional[str] = None,
+    dedication: Optional[str] = None,
+    include_prompt: bool = True,
+) -> str:
+    """Build the photo caption: header + English prompt + dedication line.
+
+    ``prompt`` is the *English* prompt actually sent to FLUX.  ``original`` is
+    the user's own request (kept for reference when it differs).  ``dedication``
+    is an optional short AI-written Persian line shown under the prompt.
+    """
+
+    lines = ["🎨 **تصویر ساخته‌شده توسط هربی**"]
+    english = " ".join(str(prompt or "").split()).strip()
+    if include_prompt and english:
+        if len(english) > 600:
+            english = english[:599].rstrip() + "…"
+        lines.append(f"✍️ پرامپت (انگلیسی): {english}")
+    dedication_text = " ".join(str(dedication or "").split()).strip()
+    if dedication_text:
+        if len(dedication_text) > 300:
+            dedication_text = dedication_text[:299].rstrip() + "…"
+        lines.append(f"💐 {dedication_text}")
+    return "\n".join(lines)
 
 
 # ---------------------------------------------------------------------------
@@ -144,6 +170,23 @@ _PROMPT_REFINE_SYSTEM = (
     "and never in Persian or any other language."
 )
 
+_DEDICATION_SYSTEM = (
+    "تو یک دستیار فارسی‌زبان هستی. بر اساس توضیح تصویری که همین حالا ساخته شده، "
+    "یک «پیام تقدیم» کوتاه، صمیمی و محترمانه به زبان فارسی بنویس. "
+    "فقط یک جملهٔ کوتاه (حداکثر حدود ۱۲۰ کاراکتر)، بدون هشتگ، بدون گیومه، "
+    "بدون توضیح تصویر و بدون متن اضافه. فقط خودِ جملهٔ تقدیم را بنویس."
+)
+
+_DEDICATION_FALLBACKS = (
+    "این تصویر را با علاقه برایت ساختم؛ امیدوارم دوستش داشته باشی 🌹",
+    "تقدیم به تو؛ باشد که این تصویر لبخند به لبت بیاورد ✨",
+    "با مهر برای تو ساختم؛ قشنگ باشد برایت 💫",
+)
+
+# A dedication must never be an engine "disabled/unavailable" notice.
+# (defined after ``_REFUSAL_MARKERS`` below)
+
+
 _REFUSAL_MARKERS = (
     "i cannot",
     "i can't",
@@ -155,6 +198,17 @@ _REFUSAL_MARKERS = (
     "نمی توانم",
     "متأسفم",
     "متاسفم",
+)
+
+_DEDICATION_REJECT_MARKERS = _REFUSAL_MARKERS + (
+    "فعال نیست",
+    "غیرفعال",
+    "غیر فعال",
+    "در دسترس نیست",
+    "خطا",
+    "error",
+    "unavailable",
+    "disabled",
 )
 
 
@@ -214,6 +268,45 @@ async def refine_image_prompt(prompt: str, gateway: Any = None) -> str:
     return refined[:max_chars].rstrip()
 
 
+def _clean_dedication(text: str) -> str:
+    value = " ".join(str(text or "").split()).strip().strip("«»\"'“”`")
+    return value
+
+
+async def write_dedication(prompt: str, gateway: Any = None) -> str:
+    """Write a short Persian dedication line for a just-created image.
+
+    Best-effort with the local chat engine (Ollama): on any failure a friendly
+    default dedication is returned so the caption still has a dedication line.
+    """
+
+    clean = " ".join(str(prompt or "").split()).strip()
+    chat = getattr(gateway, "chat", None) if gateway is not None else None
+    if callable(chat) and clean:
+        try:
+            text = await chat(
+                [
+                    {"role": "system", "content": _DEDICATION_SYSTEM},
+                    {"role": "user", "content": clean},
+                ],
+                temperature=0.8,
+                max_tokens=90,
+            )
+        except Exception as exc:  # pragma: no cover - dedication is best-effort
+            logger.debug("Dedication write failed: %s", exc)
+            text = ""
+        dedication = _clean_dedication(text) if isinstance(text, str) else ""
+        # Reject refusals / meta answers / anything that is not Persian.
+        lowered = dedication.casefold()
+        if (
+            len(dedication) >= 3
+            and re.search(r"[\u0600-\u06FF]", dedication)
+            and not any(marker in lowered for marker in _DEDICATION_REJECT_MARKERS)
+        ):
+            return dedication[:200].rstrip()
+    return _DEDICATION_FALLBACKS[
+        sum(ord(ch) for ch in (clean or "herby")) % len(_DEDICATION_FALLBACKS)
+    ]
 
 @dataclass
 class ImageCommandResult:
@@ -456,18 +549,22 @@ async def generate_image_for_command(
     caption: Optional[str] = None,
     gateway: Optional[Any] = None,
     from_reply: bool = True,
+    include_prompt: bool = True,
+    include_dedication: bool = True,
 ) -> ImageCommandResult:
     """Generate an image and build the bridge action carrying it.
 
     ``gateway`` may be an :class:`ImageGenerator`; when it is missing or does
     not support image generation a fresh generator is created.  Errors are
     converted into a friendly Persian message instead of being raised.
+
+    ``include_prompt``/``include_dedication`` control the photo caption: the
+    generated **English** prompt and an AI-written Persian dedication line.
     """
 
     clean = " ".join(str(prompt or "").split()).strip()
     if not clean:
         return ImageCommandResult(ok=False, caption=IMAGE_USAGE)
-    final_caption = (str(caption or "").strip() or build_image_caption(clean))
 
     gw = gateway if callable(getattr(gateway, "generate_image", None)) else None
     owns_gateway = gw is None
@@ -477,6 +574,19 @@ async def generate_image_for_command(
     # the user's prompt — Persian, English or any other language — into a
     # detailed English image prompt so the picture really matches what was asked.
     final_prompt = await refine_image_prompt(clean, gateway)
+    # A short Persian dedication line written by the local AI (best-effort).
+    dedication = ""
+    if include_dedication:
+        dedication = await write_dedication(final_prompt or clean, gateway)
+    if caption is not None and str(caption).strip():
+        final_caption = str(caption).strip()
+    else:
+        final_caption = build_image_caption(
+            final_prompt,
+            original=clean,
+            dedication=dedication,
+            include_prompt=include_prompt,
+        )
     try:
         result: ImageResult = await gw.generate_image(final_prompt)
     except ImageGenerationError as exc:
@@ -535,6 +645,7 @@ async def generate_image_for_command(
         "prompt": final_prompt,
         "original_prompt": clean,
         "refined": final_prompt != clean,
+        "dedication": dedication,
     }
     return ImageCommandResult(
         ok=True, caption=final_caption, action=action, detail=detail
