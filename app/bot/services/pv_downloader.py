@@ -323,7 +323,8 @@ def tool_status() -> Dict[str, Any]:
         "max_mb": int(settings.PV_DOWNLOAD_MAX_MB or 2048),
         "max_items": int(settings.PV_DOWNLOAD_MAX_ITEMS or 10),
         "max_height": int(settings.PV_DOWNLOAD_MAX_HEIGHT or 1080),
-        "concurrency": int(settings.PV_DOWNLOAD_CONCURRENCY or 3),
+        "concurrency": int(settings.PV_DOWNLOAD_CONCURRENCY or 0),
+        "concurrency_unlimited": int(settings.PV_DOWNLOAD_CONCURRENCY or 0) <= 0,
         "part_max_mb": int(settings.PV_DOWNLOAD_PART_MAX_MB or 20),
         "js_runtime": js_runtime_path(),
         "ejs_available": ejs_available(),
@@ -746,6 +747,14 @@ async def _run(
         except Exception:
             pass
         return 1, "", "زمان دانلود به پایان رسید."
+    except asyncio.CancelledError:
+        # The caller's budget/task was cancelled (e.g. the channel-count budget):
+        # never leave an orphan yt-dlp process running in the background.
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        raise
     finally:
         if key:
             _RUNNING_PROCS.pop(key, None)
@@ -3667,31 +3676,40 @@ async def _download_request_task(request_id: str, engine: Any) -> None:
 
 
 async def _spawn_download_tasks(engine: Any) -> int:
-    """Start up to ``PV_DOWNLOAD_CONCURRENCY`` request downloads in parallel.
+    """Start an independent download lane for every waiting request.
 
-    Each request runs in a background task with its own DB session so one long
-    download never blocks the others; the worker loop returns immediately and
-    new requests are picked up on the next cycle.
+    Multi-task: with the default ``PV_DOWNLOAD_CONCURRENCY=0`` every request that
+    is waiting gets **its own** worker task (its own DB session, its own
+    ``PV_DOWNLOAD_DIR/<request_id>`` folder and its own yt-dlp process), so all
+    download requests run in parallel without any fixed 3-slot cap.  A positive
+    ``PV_DOWNLOAD_CONCURRENCY`` still imposes a cap.  The worker loop returns
+    immediately and new requests are picked up on the next cycle.
     """
 
     from app.core.database import AsyncSessionLocal
 
     if not settings.PV_DOWNLOADER_ENABLED:
         return 0
-    limit = max(1, int(settings.PV_DOWNLOAD_CONCURRENCY or 3))
-    slots = limit - len(_INFLIGHT_REQUESTS)
-    if slots <= 0:
-        return 0
+    raw_limit = int(settings.PV_DOWNLOAD_CONCURRENCY or 0)
+    limit = raw_limit if raw_limit > 0 else 0  # 0 = unlimited
+    if limit > 0:
+        slots = limit - len(_INFLIGHT_REQUESTS)
+        if slots <= 0:
+            return 0
+    else:
+        slots = 0
+    stmt = (
+        select(PvDownloadRequest.id)
+        .where(PvDownloadRequest.status == "downloading")
+        .order_by(PvDownloadRequest.created_at.asc())
+    )
+    if limit > 0:
+        stmt = stmt.limit(max(limit * 4, limit + len(_INFLIGHT_REQUESTS)))
     async with AsyncSessionLocal() as db:
-        rows = (
-            await db.execute(
-                select(PvDownloadRequest.id)
-                .where(PvDownloadRequest.status == "downloading")
-                .order_by(PvDownloadRequest.created_at.asc())
-                .limit(limit * 4)
-            )
-        ).scalars().all()
-    candidates = [str(r) for r in rows if str(r) not in _INFLIGHT_REQUESTS][:slots]
+        rows = (await db.execute(stmt)).scalars().all()
+    candidates = [str(r) for r in rows if str(r) not in _INFLIGHT_REQUESTS]
+    if limit > 0:
+        candidates = candidates[:slots]
     for request_id in candidates:
         _INFLIGHT_REQUESTS.add(request_id)
         task = asyncio.ensure_future(_download_request_task(request_id, engine))
@@ -3709,9 +3727,10 @@ async def _worker_loop() -> None:
     try:
         while not _WORKER_STOP:
             try:
-                # Multi-queue: start up to PV_DOWNLOAD_CONCURRENCY downloads in
-                # parallel tasks (each with its own session) and return at once
-                # so a slow download never blocks new ones or the outbox.
+                # Multi-task: every waiting request gets its own independent
+                # download lane (own task/session/process, unlimited by default)
+                # and the loop returns at once so a slow download never blocks
+                # new requests or the outbox.
                 await _spawn_download_tasks(engine)
                 async with AsyncSessionLocal() as db:
                     await reconcile_download_items(db, commit=True)
@@ -3731,7 +3750,9 @@ async def _worker_loop() -> None:
             except Exception as exc:  # pragma: no cover - background safety
                 logger.warning("PV download worker cycle failed: %s", exc)
             try:
-                await asyncio.sleep(5.0)
+                # Short cadence so a freshly committed request gets its own lane
+                # promptly (each lane then runs independently of this loop).
+                await asyncio.sleep(2.0)
             except asyncio.CancelledError:
                 break
     finally:

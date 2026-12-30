@@ -204,10 +204,21 @@ class Settings(BaseSettings):
     # outright (bounded by PV_DOWNLOAD_MAX_RETRIES).
     PV_DOWNLOAD_RATE_LIMIT_RETRY_SECONDS: int = Field(300, ge=30, le=3600)
     PV_DOWNLOAD_MAX_RETRIES: int = Field(6, ge=1, le=50)
-    # How many download *requests* run at the same time (multi-queue).  Items
-    # inside one request stay ordered; different users/posts download in
-    # parallel so one long queue no longer blocks everyone else.
-    PV_DOWNLOAD_CONCURRENCY: int = Field(3, ge=1, le=20)
+    # Multi-task downloader: every download *request* gets its own independent
+    # worker lane (its own task + session + per-request download folder), so one
+    # long queue never delays other requests.  0 = unlimited (one lane for every
+    # request, the default); a positive number caps how many request lanes run at
+    # the same time.  Items inside one request stay ordered.
+    PV_DOWNLOAD_CONCURRENCY: int = Field(0, ge=0, le=200)
+    # The PV webhook answers the bridge within this many seconds.  When a step is
+    # slow (e.g. a channel-link probe/enumeration that takes minutes) the webhook
+    # returns an immediate acknowledgement and the real reply is queued to the
+    # bridge outbox when it finishes, so a long probe can never time out the
+    # bridge HTTP call and silently lose the reply.
+    PV_WEBHOOK_REPLY_WAIT_SECONDS: float = Field(30.0, ge=0.05, le=170.0)
+    # Budget for reading a channel link's long/short counts before falling back
+    # to the honest "counts unavailable, pick a kind" flow.
+    PV_CHANNEL_COUNT_BUDGET_SECONDS: int = Field(45, ge=5, le=170)
     # Eitaa rejects a single file/video message above ~20 MB.  A downloaded
     # file bigger than this is split into parts (ffmpeg) before delivery; the
     # user is asked how they want the parts (auto / N minutes / N MB).

@@ -12,7 +12,10 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.deps import get_db
 from app.bot.instance import bot, dp
 from app.bot.services.group_chat import process_group_event
-from app.bot.services.private_chat import process_private_event
+from app.bot.services.private_chat import (
+    process_private_event,
+    process_private_event_deferred,
+)
 from app.bot.services.ai import OllamaEngine
 from app.core.config import settings
 from app.models.group import Group
@@ -192,11 +195,14 @@ async def _handle_inbound_private(
     if not peer.isdigit() or int(peer) <= 0:
         raise HTTPException(status_code=400, detail="peer_id must be a positive numeric id")
 
-    ollama = OllamaEngine()
-    try:
-        return await process_private_event(db, peer, payload, ollama)
-    finally:
-        await ollama.close()
+    # Answer the bridge quickly even for slow steps (channel-link probes,
+    # full channel enumerations, long topic searches, web-search chat): the
+    # normal handler runs in an independent task with its own session, returns
+    # the same result when it finishes within the wait budget, and otherwise
+    # the real reply is delivered through the bridge outbox when ready.  This
+    # prevents the bridge's HTTP timeout from dropping a reply that the app
+    # already recorded in the dashboard.
+    return await process_private_event_deferred(peer, payload)
 
 
 @router.post("/webhook/eitaa/pv")

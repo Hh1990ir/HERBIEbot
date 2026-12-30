@@ -2941,12 +2941,29 @@ class BridgeRunner:
                 "کلید وب‌هوک (EITAA_WEBHOOK_SECRET / DASHBOARD_SECRET) تنظیم نشده است.",
             )
         url = f"{self.api_base}/api/v1/webhook/eitaa/pv/{int(peer_id)}"
-        try:
-            resp = await self.http.post(
-                url, json=payload, headers={"X-Herby-Secret": self.secret}
-            )
-        except Exception as exc:
-            return 0, {}, f"ارتباط با هربی برقرار نشد: {exc}"
+        # A fresh httpx POST can rarely fail on a stale keep-alive connection
+        # (the server closed the idle socket) or a transient read error before
+        # the app answers.  Retry once with a fresh connection; the app's
+        # in-flight/duplicate guards make a retry safe and idempotent.
+        resp = None
+        last_exc: Optional[Exception] = None
+        for attempt in range(2):
+            try:
+                resp = await self.http.post(
+                    url, json=payload, headers={"X-Herby-Secret": self.secret}
+                )
+                break
+            except Exception as exc:
+                last_exc = exc
+                # Never retry a real read timeout (the app had 180 s to answer
+                # and the deferred/outbox path already owns delivery); only
+                # retry immediate connection-level failures.
+                if attempt == 0 and "Timeout" not in type(exc).__name__:
+                    await asyncio.sleep(0.5)
+                    continue
+                break
+        if resp is None:
+            return 0, {}, f"ارتباط با هربی برقرار نشد: {last_exc!r}"
         try:
             data = resp.json()
         except Exception:

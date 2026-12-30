@@ -4495,3 +4495,319 @@ def test_pv_addon_gates_caption_and_destination(tmp_path, monkeypatch, db_factor
 
 
 
+
+
+# ---------------------------------------------------------------------------
+# Multi-task downloader + deferred PV reply (never lose a slow reply)
+# ---------------------------------------------------------------------------
+
+
+def test_pv_multitask_spawns_one_lane_per_request(monkeypatch):
+    """PV_DOWNLOAD_CONCURRENCY=0 gives every waiting request its own lane."""
+
+    from sqlalchemy import delete
+
+    from app.bot.services import pv_downloader
+    from app.core.config import settings
+    from app.core.database import AsyncSessionLocal
+    from app.models.private_chat import PrivateChatContact, PvDownloadRequest
+
+    monkeypatch.setattr(settings, "PV_DOWNLOADER_ENABLED", True)
+    monkeypatch.setattr(settings, "PV_DOWNLOAD_CONCURRENCY", 0)
+    assert pv_downloader.tool_status()["concurrency_unlimited"] is True
+
+    spawned = []
+
+    async def fake_task(request_id, engine):
+        spawned.append(request_id)
+        pv_downloader._INFLIGHT_REQUESTS.discard(request_id)
+
+    monkeypatch.setattr(pv_downloader, "_download_request_task", fake_task)
+    monkeypatch.setattr(pv_downloader, "_INFLIGHT_REQUESTS", set())
+    monkeypatch.setattr(pv_downloader, "_WORKER_TASKS", set())
+
+    ids = [str(uuid.uuid4()) for _ in range(3)]
+    tag = "multitask-" + uuid.uuid4().hex[:6]
+    contact_id = str(uuid.uuid4())
+
+    async def scenario():
+        async with AsyncSessionLocal() as db:
+            db.add(PrivateChatContact(id=contact_id, user_id=tag, peer_id="1"))
+            await db.flush()
+            for rid in ids:
+                db.add(
+                    PvDownloadRequest(
+                        id=rid,
+                        contact_id=contact_id,
+                        user_id=tag,
+                        peer_id="1",
+                        status="downloading",
+                        source_kind="url",
+                        source_ref="https://youtu.be/chan",
+                    )
+                )
+            await db.commit()
+        try:
+            started = await pv_downloader._spawn_download_tasks(None)
+            tasks = list(pv_downloader._WORKER_TASKS)
+            if tasks:
+                await asyncio.gather(*tasks)
+            # Unlimited: all three requests started their own lane at once.
+            assert started >= 3
+            for rid in ids:
+                assert rid in spawned
+
+            # A positive cap still limits how many lanes start at the same time.
+            monkeypatch.setattr(settings, "PV_DOWNLOAD_CONCURRENCY", 1)
+            spawned.clear()
+            pv_downloader._INFLIGHT_REQUESTS.clear()
+            capped = await pv_downloader._spawn_download_tasks(None)
+            assert capped <= 1
+            for task in list(pv_downloader._WORKER_TASKS):
+                if not task.done():
+                    await task
+        finally:
+            async with AsyncSessionLocal() as db:
+                await db.execute(
+                    delete(PvDownloadRequest).where(PvDownloadRequest.id.in_(ids))
+                )
+                await db.execute(
+                    delete(PrivateChatContact).where(
+                        PrivateChatContact.id == contact_id
+                    )
+                )
+                await db.commit()
+
+    asyncio.run(scenario())
+
+
+def test_pv_deferred_reply_delivers_via_outbox_when_slow(tmp_path, monkeypatch):
+    """A slow PV step answers the webhook fast and sends the real reply by outbox."""
+
+    from sqlalchemy import select
+
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+    from app.core.database import AsyncSessionLocal
+    from app.models.private_chat import PrivateChatContact, PrivateChatMessage
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    class _Payload:
+        private_chat = True
+
+        def __init__(self, peer, mid, text="سلام"):
+            self.peer_id = peer
+            self.user_id = peer
+            self.bridge_mid = str(mid)
+            self.message_id = int(mid)
+            self.text = text
+
+        def model_dump(self):
+            return {
+                "bridge_mid": self.bridge_mid,
+                "text": self.text,
+                "peer_id": self.peer_id,
+            }
+
+    class _Engine:
+        async def close(self):
+            return None
+
+    release = asyncio.Event()
+    real_reply = "📊 این کانال ۲ ویدیوی بلند و ۳ شورت دارد."
+
+    async def slow_inner(db, peer_ref, payload, engine):
+        await release.wait()
+        return {
+            "ok": True,
+            "private_chat": True,
+            "handled": True,
+            "ignored": False,
+            "intent": "download_kind_menu",
+            "reply": real_reply,
+            "detail": {},
+        }
+
+    async def fast_inner(db, peer_ref, payload, engine):
+        return {
+            "ok": True,
+            "private_chat": True,
+            "handled": True,
+            "ignored": False,
+            "intent": "chat",
+            "reply": "پاسخ سریع",
+            "detail": {},
+        }
+
+    peer = "7411" + str(uuid.uuid4().int % 10000).zfill(4)
+    monkeypatch.setattr(pv, "_process_private_event_inner", slow_inner)
+
+    async def scenario():
+        # An outbound message row recorded by the handler (returned_to_bridge).
+        contact_id = str(uuid.uuid4())
+        async with AsyncSessionLocal() as db:
+            db.add(PrivateChatContact(id=contact_id, user_id=peer, peer_id=peer))
+            await db.flush()
+            db.add(
+                PrivateChatMessage(
+                    contact_id=contact_id,
+                    user_id=peer,
+                    peer_id=peer,
+                    direction="out",
+                    text=real_reply,
+                    status="returned_to_bridge",
+                    intent="download_kind_menu",
+                )
+            )
+            await db.commit()
+
+        ack = await pv.process_private_event_deferred(
+            peer, _Payload(peer, 501), wait_seconds=0.05, engine_factory=lambda: _Engine()
+        )
+        # The webhook answers immediately with an honest ack; the real work runs on.
+        assert ack["deferred"] is True
+        assert ack["intent"] == "processing"
+        assert "پیامت رسید" in ack["reply"]
+        tasks = list(pv._PV_DEFERRED_TASKS)
+        assert tasks, "the background deferred task must be kept alive by a reference"
+        release.set()
+        await asyncio.gather(*tasks)
+
+        items = [
+            it
+            for it in bridge_service.read_outbox_items()
+            if it.get("text") == real_reply
+        ]
+        assert len(items) == 1
+        assert items[0]["pv_user_id"] == peer
+        assert int(items[0]["peer_id"]) == int(peer)
+        assert items[0].get("reply_to_mid") == 501
+
+        async with AsyncSessionLocal() as db:
+            row = (
+                await db.execute(
+                    select(PrivateChatMessage).where(
+                        PrivateChatMessage.user_id == peer,
+                        PrivateChatMessage.direction == "out",
+                    )
+                )
+            ).scalars().one()
+            assert row.status == "queued"
+
+        # A fast handler returns its own reply directly and queues no outbox item.
+        monkeypatch.setattr(pv, "_process_private_event_inner", fast_inner)
+        fast = await pv.process_private_event_deferred(
+            peer, _Payload(peer, 502), wait_seconds=5.0, engine_factory=lambda: _Engine()
+        )
+        assert fast["reply"] == "پاسخ سریع"
+        assert not fast.get("deferred")
+        assert not any(
+            it.get("text") == "پاسخ سریع"
+            for it in bridge_service.read_outbox_items()
+        )
+
+    asyncio.run(scenario())
+
+
+def test_pv_channel_count_budget_timeout_falls_back(tmp_path, monkeypatch, db_factory):
+    """A slow channel count read times out honestly (no invented counts)."""
+
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from app.core.config import settings
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    async def _slow_counts(_url):
+        await asyncio.sleep(5)
+        return {"ok": True, "long": 100, "short": 200}
+
+    probe_calls = []
+
+    async def _probe_kind(_url, *, kind="any", limit=None):
+        probe_calls.append(kind)
+        await asyncio.sleep(5)
+        return {"ok": True, "entries": []}
+
+    monkeypatch.setattr(pv_downloader, "channel_kind_counts", _slow_counts)
+    monkeypatch.setattr(pv_downloader, "probe_kind", _probe_kind)
+    monkeypatch.setattr(settings, "PV_CHANNEL_COUNT_BUDGET_SECONDS", 0.05)
+    user = f"74{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db,
+                user,
+                type("P", (), {"first_name": "ت", "last_name": None, "username": None})(),
+            )
+            reply, intent = await pv._start_download_request(
+                db,
+                contact,
+                "https://www.youtube.com/@SinShinTV",
+                await pv.get_settings_row(db),
+            )
+            assert intent == "download_kind_menu"
+            # Honest "counts unavailable" flow, never invented counts, no slow probe.
+            assert "ویدیوهای بلند" in reply and "شورت" in reply
+            assert "نتوانستم تعداد" in reply
+            assert "100" not in reply and "200" not in reply
+            assert probe_calls == []
+            req = await pv._active_download_request(db, contact)
+            assert (req.entries or {}).get("long_count") is None
+            assert (req.entries or {}).get("counts_unavailable")
+
+    asyncio.run(scenario())
+
+
+def test_bridge_pv_webhook_retries_connection_error_not_timeout(monkeypatch):
+    """A transient PV webhook connection error is retried once; a timeout is not."""
+
+    bridge_mod = _load_bridge_module("pv_webhook_retry")
+
+    class _Resp:
+        status_code = 200
+        text = "{}"
+
+        def json(self):
+            return {"ok": True, "reply": ""}
+
+    calls = []
+
+    class _HttpOK:
+        async def post(self, url, **kwargs):
+            calls.append(url)
+            if len(calls) == 1:
+                raise ConnectionError("stale keep-alive connection")
+            return _Resp()
+
+    class _Fake:
+        secret = "s"
+        api_base = "http://127.0.0.1:8000"
+        http = _HttpOK()
+
+    code, data, err = asyncio.run(
+        bridge_mod.BridgeRunner.post_private_webhook(_Fake(), 123, {"text": "x"})
+    )
+    assert len(calls) == 2
+    assert code == 200 and err is None
+
+    timeout_calls = []
+
+    class _HttpTimeout:
+        async def post(self, url, **kwargs):
+            timeout_calls.append(url)
+            raise TimeoutError("read timed out")
+
+    class _FakeTimeout(_Fake):
+        http = _HttpTimeout()
+
+    code, data, err = asyncio.run(
+        bridge_mod.BridgeRunner.post_private_webhook(_FakeTimeout(), 123, {"text": "x"})
+    )
+    assert len(timeout_calls) == 1
+    assert code == 0 and err

@@ -18,6 +18,7 @@ delivered; a bridge result file with ``ok=true`` is required for ``sent``.
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -61,6 +62,10 @@ logger = logging.getLogger("herby.private_chat")
 # duplicate ``processed_events`` rows (which then broke the dedup lookup with
 # ``MultipleResultsFound`` and returned HTTP 500 for every later re-post).
 _PV_INFLIGHT: "set[str]" = set()
+# Strong references to background deferred PV tasks.  Without this the event
+# loop only holds a weak reference and a slow task can be garbage-collected
+# mid-flight, silently losing the real reply.
+_PV_DEFERRED_TASKS: "set[asyncio.Task]" = set()
 
 PV_SETTINGS_ID = "global"
 PV_CHAT_INTENT = "chat"
@@ -2580,21 +2585,44 @@ async def _start_download_request(
             # long videos and how many shorts the channel has before asking.
             # No entry list is fetched here — the chosen kind is enumerated at
             # the range step, so we never enumerate the channel twice.
+            # X #2: bound the count read so a slow/bot-walled channel cannot
+            # keep the user waiting for many minutes.  On timeout the honest
+            # "counts unavailable, pick a kind" flow is used instead.
+            budget = float(
+                getattr(settings, "PV_CHANNEL_COUNT_BUDGET_SECONDS", 45) or 45
+            )
+            count_timed_out = False
             try:
-                kind_counts = await pv_downloader.channel_kind_counts(url)
+                kind_counts = await asyncio.wait_for(
+                    pv_downloader.channel_kind_counts(url), timeout=budget
+                )
+            except asyncio.TimeoutError:
+                kind_counts = {"ok": False, "error": "count_timeout"}
+                count_timed_out = True
             except Exception:  # noqa: BLE001 - never break on a count error
                 kind_counts = None
             if kind_counts and kind_counts.get("ok"):
                 probe = {"ok": True, "title": kind_counts.get("title")}
-            else:
+            elif not count_timed_out:
                 # The counts could not be read (bot wall / transient).  Do NOT
                 # dead-end: fall back to a plain probe so the user can still
-                # pick a kind, keeping the honest reason for the message.
-                probe = await pv_downloader.probe_kind(url, kind="any")
+                # pick a kind, keeping the honest reason for the message.  The
+                # fallback shares the same budget so a slow channel can never
+                # hold the reply for minutes.
+                try:
+                    probe = await asyncio.wait_for(
+                        pv_downloader.probe_kind(url, kind="any"), timeout=budget
+                    )
+                except asyncio.TimeoutError:
+                    probe = {"ok": False, "error": "probe_timeout"}
                 if not probe.get("ok"):
                     message = str((kind_counts or {}).get("message") or "").strip()
                     if message:
                         probe["count_failed_message"] = message
+            else:
+                # Counts timed out: skip the plain-probe fallback entirely so the
+                # reply is not held hostage by the same slow/bot-walled channel.
+                probe = {"ok": False, "error": "count_timeout"}
         else:
             probe = await pv_downloader.probe_kind(url, kind=kind_hint or "any")
     elif topic_query:
@@ -4164,6 +4192,186 @@ async def process_private_event(
         return await _process_private_event_inner(db, peer_ref, payload, engine)
     finally:
         _PV_INFLIGHT.discard(event_key)
+
+
+def _payload_reply_to_mid(payload: Any) -> Optional[int]:
+    raw = getattr(payload, "bridge_mid", None) or getattr(payload, "message_id", None)
+    try:
+        value = int(str(raw).strip())
+    except (TypeError, ValueError):
+        return None
+    return value if value > 0 else None
+
+
+async def _mark_latest_outbound_queued(db: AsyncSession, user_id: str) -> None:
+    """Honest status for a deferred reply: it is queued to the bridge outbox."""
+
+    row = (
+        await db.execute(
+            select(PrivateChatMessage)
+            .where(
+                PrivateChatMessage.user_id == str(user_id),
+                PrivateChatMessage.direction == "out",
+                PrivateChatMessage.status == "returned_to_bridge",
+            )
+            .order_by(PrivateChatMessage.created_at.desc())
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+    if row is not None:
+        row.status = "queued"
+        await db.commit()
+
+
+async def _pv_deferred_worker(
+    peer_ref: str,
+    payload: Any,
+    engine_factory: Any = None,
+    state: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    """Finish one slow PV message in the background and send its reply via outbox.
+
+    The app's PV webhook must not keep the bridge's HTTP call open for minutes
+    (a channel-link probe/enumeration can exceed the bridge's 180 s timeout, and
+    the bridge then drops the reply even though the app recorded it in the
+    dashboard).  This worker owns its own DB session.  When the webhook already
+    timed out (``state["deferred"]`` is set) the real reply is queued to the
+    bridge outbox so the signed-in bridge sends it as a normal private message
+    and writes a real result file; when the webhook is still waiting the reply
+    travels back in the HTTP response instead (never both — that would send the
+    same message twice).
+    """
+
+    state = state if isinstance(state, dict) else {}
+
+    from app.core.database import AsyncSessionLocal
+
+    peer_text = str(getattr(payload, "peer_id", None) or peer_ref or "").strip()
+    user_id = peer_text or str(getattr(payload, "user_id", None) or "").strip()
+    engine = None
+    try:
+        try:
+            engine = engine_factory() if callable(engine_factory) else OllamaEngine()
+        except Exception:  # pragma: no cover - engine must not block the reply
+            engine = None
+        async with AsyncSessionLocal() as db:
+            try:
+                res = await process_private_event(db, peer_ref, payload, engine)
+            except Exception as exc:  # noqa: BLE001 - report honestly, never silent
+                logger.warning("Deferred PV processing failed: %s", exc)
+                res = {
+                    "ok": False,
+                    "private_chat": True,
+                    "handled": True,
+                    "ignored": False,
+                    "intent": "error",
+                    "reply": "⚠️ پردازش پیام با خطا مواجه شد؛ لطفاً دوباره تلاش کن.",
+                    "detail": {"error": str(exc)[:300]},
+                }
+            reply = str(res.get("reply") or "").strip()
+            if not reply or res.get("ignored") or not res.get("handled"):
+                return res
+            if not state.get("deferred"):
+                # The webhook response still carries this reply directly to the
+                # bridge.  Do not also queue it to the outbox (double send).
+                return res
+            try:
+                peer_int = int(user_id)
+            except (TypeError, ValueError):
+                return res
+            if peer_int <= 0:
+                return res
+            queued = bridge_service.enqueue_private_text(
+                peer_int, reply, reply_to_mid=_payload_reply_to_mid(payload)
+            )
+            res["delivery"] = {
+                "via": "outbox",
+                "queued": bool(queued.get("queued")),
+                "outbox_id": queued.get("id"),
+            }
+            if queued.get("queued"):
+                try:
+                    await _mark_latest_outbound_queued(db, user_id)
+                except Exception as exc:  # pragma: no cover - status only
+                    logger.debug("Deferred PV status update failed: %s", exc)
+            return res
+    finally:
+        if engine is not None:
+            try:
+                await engine.close()
+            except Exception:
+                pass
+
+
+async def process_private_event_deferred(
+    peer_ref: str,
+    payload: Any,
+    *,
+    wait_seconds: Optional[float] = None,
+    engine_factory: Any = None,
+) -> Dict[str, Any]:
+    """Answer the PV webhook quickly; continue slow work in the background.
+
+    Runs the normal handler in an independent task and waits at most
+    ``PV_WEBHOOK_REPLY_WAIT_SECONDS``.  If it finishes in time the exact same
+    result is returned to the bridge as before.  If not, an immediate honest
+    acknowledgement is returned (so the bridge sends it and never times out)
+    while the background task keeps running and delivers the real reply through
+    the bridge outbox when done.
+    """
+
+    wait = (
+        float(wait_seconds)
+        if wait_seconds is not None
+        else float(getattr(settings, "PV_WEBHOOK_REPLY_WAIT_SECONDS", 30.0) or 30.0)
+    )
+    wait = max(0.05, wait)
+    state: Dict[str, Any] = {"deferred": False}
+    task = asyncio.ensure_future(
+        _pv_deferred_worker(peer_ref, payload, engine_factory, state)
+    )
+    _PV_DEFERRED_TASKS.add(task)
+
+    def _log_done(done: "asyncio.Future[Any]") -> None:
+        _PV_DEFERRED_TASKS.discard(done)  # type: ignore[arg-type]
+        try:
+            exc = done.exception()
+        except asyncio.CancelledError:
+            return
+        except Exception:  # pragma: no cover - callback guard
+            return
+        if exc is not None:  # pragma: no cover - worker already catches
+            logger.warning("Deferred PV task failed: %s", exc)
+
+    task.add_done_callback(_log_done)
+    done, _pending = await asyncio.wait({task}, timeout=wait)
+    if task in done:
+        try:
+            return task.result()
+        except Exception as exc:  # pragma: no cover - worker already catches
+            logger.warning("PV webhook handler failed: %s", exc)
+            return {
+                "ok": False,
+                "private_chat": True,
+                "handled": True,
+                "ignored": False,
+                "intent": "error",
+                "reply": "⚠️ پردازش پیام با خطا مواجه شد؛ لطفاً دوباره تلاش کن.",
+                "detail": {"error": str(exc)[:300]},
+            }
+    # The handler did not finish in time: tell the background worker to deliver
+    # the real reply through the bridge outbox once it is ready.
+    state["deferred"] = True
+    return {
+        "ok": True,
+        "private_chat": True,
+        "handled": True,
+        "ignored": False,
+        "intent": "processing",
+        "reply": "⏳ پیامت رسید؛ دارم بررسی می‌کنم و نتیجه را همین‌جا برایت می‌فرستم…",
+        "deferred": True,
+        "detail": {"reason": "processing_in_background"},
+    }
 
 
 async def _process_private_event_inner(
