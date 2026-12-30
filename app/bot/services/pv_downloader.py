@@ -388,11 +388,45 @@ _DOWNLOAD_NOUNS = (
     "youtube", "اینستاگرام", "instagram", "لینک", "link", "آپارات", "aparat",
 )
 
+# A message that merely *mentions* «دانلود/ویدیو» while asking a question must
+# never start the download flow (that is how ordinary chat used to get trapped
+# at the kind menu).  A wholesale question mark or any of these standalone
+# question words marks the message as a question, not an imperative request.
+_QUESTION_MARKS = ("?", "؟")
+_QUESTION_WORDS = frozenset({
+    "چرا", "چیه", "چیست", "چی", "چطور", "چطوره", "چگونه", "آیا", "کجا",
+    "کی", "کِی", "چقدر", "چنده", "میشه", "می‌شه", "میتونم", "می‌تونم",
+    "میتوانم", "می‌توانم", "بتونم", "میتونی", "می‌تونی", "نشد", "نشده",
+})
+# Persian/Arabic letters+digits+ZWNJ, used to tokenise for exact word checks.
+_WORD_RE = re.compile(r"[\w\u0600-\u06FF\u200c]+")
+
+
+def _is_question(text: str) -> bool:
+    """True when ``text`` reads as a question rather than an imperative."""
+
+    raw = str(text or "")
+    if any(mark in raw for mark in _QUESTION_MARKS):
+        return True
+    low = raw.casefold()
+    tokens = set(_WORD_RE.findall(low))
+    return bool(tokens & _QUESTION_WORDS)
+
 
 def looks_like_download_request(text: str) -> bool:
+    """A *command* to download media, not a question that mentions it.
+
+    A real link always counts.  Otherwise the message must carry a download
+    verb plus a media noun **and** must not be phrased as a question — so
+    «کی دوباره می‌تونم ویدیو بگیرم؟» or «چرا دانلود ویدیو نشد» is ordinary chat.
+    """
+
     if extract_url(text):
         return True
-    low = str(text or "").casefold()
+    raw = str(text or "")
+    if _is_question(raw):
+        return False
+    low = raw.casefold()
     has_verb = any(word in low for word in _DOWNLOAD_VERBS)
     has_noun = any(word in low for word in _DOWNLOAD_NOUNS)
     return has_verb and has_noun

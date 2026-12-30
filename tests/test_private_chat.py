@@ -704,9 +704,63 @@ def test_download_intent_detection():
     assert pv_downloader.extract_url("www.youtube.com/watch?v=abc") == "https://www.youtube.com/watch?v=abc"
     assert pv_downloader.looks_like_download_request("https://youtu.be/xyz") is True
     assert pv_downloader.looks_like_download_request("لطفاً این کانال یوتیوب را دانلود کن") is True
+    assert pv_downloader.looks_like_download_request("برام چند تا پست تمرین فوتبال دانلود کن") is True
     # A plain chat message must not be treated as a download request.
     assert pv_downloader.looks_like_download_request("سلام حالت چطوره؟") is False
     assert pv_downloader.looks_like_download_request("ویدیو چیه؟") is False
+    # Questions that merely mention «download/video» must stay ordinary chat
+    # (these exact shapes used to start the flow and get trapped at the menu).
+    assert pv_downloader.looks_like_download_request("کی دوباره می‌تونم ویدیو بگیرم؟") is False
+    assert pv_downloader.looks_like_download_request("چرا دانلود ویدیو نشد") is False
+    assert pv_downloader.looks_like_download_request("چطور یوتیوب دانلود کنم؟") is False
+    assert pv_downloader.looks_like_download_request("میشه یه ویدیو بگیرم؟") is False
+
+
+def test_download_menu_invalid_answers_auto_escape(tmp_path, monkeypatch, db_factory):
+    """Three unrecognised menu answers in a row close the form by themselves."""
+
+    from app.bot.services import private_chat as pv
+    from app.models.private_chat import PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    user = f"67{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            req = PvDownloadRequest(
+                contact_id=contact.id,
+                user_id=contact.user_id,
+                peer_id=contact.peer_id,
+                status="awaiting_kind",
+                source_kind="url",
+                source_ref="https://youtu.be/x",
+            )
+            db.add(req)
+            await db.commit()
+
+            # Unrecognised answers keep the form open, now with an escape hint.
+            r1, i1 = await pv._handle_download_menu(db, contact, req, "بدون عدد")
+            await db.commit()
+            assert i1 == "download_kind_invalid" and req.status == "awaiting_kind"
+            assert "لغو" in r1
+
+            r2, i2 = await pv._handle_download_menu(db, contact, req, "؟؟؟")
+            await db.commit()
+            assert i2 == "download_kind_invalid" and req.status == "awaiting_kind"
+
+            # The third closes the form so the chat can never get stuck.
+            r3, i3 = await pv._handle_download_menu(db, contact, req, "بلا")
+            await db.commit()
+            assert i3 == "download_flow_escaped" and req.status == "cancelled"
+            assert await pv._active_download_request(db, contact) is None
+
+    asyncio.run(scenario())
 
 
 def test_download_kind_count_and_tag_helpers():

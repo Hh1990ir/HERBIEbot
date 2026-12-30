@@ -2566,7 +2566,7 @@ async def _run_link_queue(
     return reply, intent
 
 
-async def _handle_download_menu(
+async def _handle_download_menu_step(
     db: AsyncSession,
     contact: PrivateChatContact,
     request: PvDownloadRequest,
@@ -3041,6 +3041,65 @@ async def _handle_download_menu(
         request.entries["tag_gap"] = blank + 1
         return _commit_items()
     return ("این درخواست قابل ادامه نیست؛ دوباره لینک را بفرست.", "download_menu_unknown")
+
+
+# A menu step that could not understand the answer.  After a few of these in a
+# row the form *auto-closes* so the chat can never get stuck replying
+# «گزینهٔ معتبری انتخاب نشد؛ یکی از شماره‌های منو را بفرست» forever.
+_DOWNLOAD_MENU_INVALID_INTENTS = frozenset({
+    "download_kind_invalid",
+    "download_range_invalid",
+    "download_selection_invalid",
+    "download_selection_out_of_range",
+    "download_count_invalid",
+    "download_quality_invalid",
+    "download_parts_invalid",
+    "download_language_invalid",
+    "download_header_invalid",
+    "download_destination_invalid",
+    "download_tag_gap_invalid",
+})
+_DOWNLOAD_MENU_MAX_INVALID = 3
+_ESCAPE_HINT = "برای خروج از فرم «لغو» را بفرست."
+
+
+async def _handle_download_menu(
+    db: AsyncSession,
+    contact: PrivateChatContact,
+    request: PvDownloadRequest,
+    text: str,
+) -> Tuple[str, str]:
+    """Run one download-form step, tracking invalid answers as an escape hatch.
+
+    Every menu accepts «لغو»; if the user sends three unrecognised answers in a
+    row the form closes by itself and the next message is ordinary chat again.
+    """
+
+    reply, intent = await _handle_download_menu_step(db, contact, request, text)
+    entries = request.entries if isinstance(request.entries, dict) else {}
+    attempts = int(entries.get("invalid_attempts") or 0)
+    if intent in _DOWNLOAD_MENU_INVALID_INTENTS:
+        attempts += 1
+        if attempts >= _DOWNLOAD_MENU_MAX_INVALID:
+            request.entries = dict(entries)
+            request.entries["invalid_attempts"] = 0
+            request.status = "cancelled"
+            request.error = "به دلیل پاسخ‌های نامعتبر مکرر بسته شد."
+            return (
+                "چند بار پاسخت با گزینه‌های منو جور نشد، پس این فرم را بستم تا "
+                "حالت عادی برگردد. 🌱\nهر وقت خواستی دوباره لینک یا موضوع را بفرست، "
+                "یا «کمک» بگیر.",
+                "download_flow_escaped",
+            )
+        request.entries = dict(entries)
+        request.entries["invalid_attempts"] = attempts
+        if _ESCAPE_HINT not in reply:
+            reply = f"{reply}\n({_ESCAPE_HINT})"
+        return (reply, intent)
+    if attempts:
+        request.entries = dict(entries)
+        request.entries["invalid_attempts"] = 0
+    return (reply, intent)
 
 
 # ---------------------------------------------------------------------------
