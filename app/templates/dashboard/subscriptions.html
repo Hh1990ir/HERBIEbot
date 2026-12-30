@@ -23,6 +23,18 @@
   }
   .sub-plan-card h3 { margin: 0 0 6px; font-size: 1rem; }
   .sub-plan-card ul { margin: 8px 0 0; padding-inline-start: 18px; font-size: 0.85rem; line-height: 1.9; color: var(--muted); }
+  .pv-addons { display: flex; flex-direction: column; gap: 6px; min-width: 250px; }
+  .pv-addon-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 10px;
+    padding: 6px 8px; border-radius: 10px;
+    background: rgba(124, 108, 255, 0.06); border: 1px solid rgba(124, 108, 255, 0.14);
+  }
+  .pv-addon-name { display: flex; flex-direction: column; gap: 1px; font-size: 0.8rem; line-height: 1.5; }
+  .pv-addon-row select {
+    background: #0d1330; color: var(--text); border: 1px solid rgba(124, 108, 255, 0.3);
+    border-radius: 8px; padding: 5px 8px; font: inherit; font-size: 0.78rem; min-width: 104px;
+  }
+  .pv-addon-row select option { background: #0d1330; color: var(--text); }
   .tabs { margin-bottom: 14px; }
 </style>
 
@@ -99,6 +111,13 @@
     ارسال واقعی به‌اندازهٔ فهرست قیمت پایین کم می‌شود. در ستون «ویرایش سقف» عدد سقف را دستی
     ثبت کن (۰ = نامحدود)، با ➖/➕ کم و زیاد کن، با ↺ به سقف پلن برگردان یا با ۰ مصرف این ماه
     را صفر کن. در «کیف پول توکن» هم می‌توانی موجودی را شارژ/کم کنی.
+  </p>
+  <p class="muted">
+    <b>🧩 افزودنی‌های مستقل:</b> چهار قابلیت «جست‌وجوی موضوعی»، «ارسال به مخزن»،
+    «ایجاد کپشن» و «ارسال به مخزن مورد نظر» از بدنهٔ دانلودر جدا شده‌اند و در ستون
+    «افزودنی‌ها» می‌توانی هرکدام را برای هر کاربر جداگانه روشن/خاموش کنی. گزینهٔ
+    «پیش‌فرض پلن» یعنی همان مقداری که پلن فعلی تعیین کرده؛ برای دادن یا گرفتنِ یک
+    افزودنی جدا از پلن، آن را روی «فعال» یا «غیرفعال» بگذار.
   </p>
   <div class="sub-bulk">
     <label class="muted" style="display:flex; align-items:center; gap:8px;">
@@ -309,23 +328,42 @@
       "</div></div>";
   }
 
-  // Per-user add-ons + usage mode (Section 2).  Each add-on is a three-state
-  // select: «پیش‌فرض پلن» (NULL override) / فعال / غیرفعال.
+  // Per-user add-ons + usage mode (Section 2).  Each of the four detached
+  // capabilities is a three-state select: «پیش‌فرض پلن» (NULL override) /
+  // «فعال» / «غیرفعال», shown next to its live (effective) state so the admin
+  // can see exactly what the bot will do for this user right now.
+  var PV_ADDON_HELP = {
+    topic_search: "جست‌وجوی موضوعی: کاربر بتواند فقط با نوشتن موضوع (بدون لینک) در یوتیوب جست‌وجو و انتخاب کند.",
+    repo_post: "ارسال به مخزن: فایل به‌جای پیویِ کاربر، به گروه/کانال مقصد ارسال شود.",
+    caption: "ایجاد کپشن: ساخت خودکار کپشن (هوشمند/ساده) برای فایل ارسالی.",
+    repo_target: "ارسال به مخزن مورد نظر: کاربر خودش بتواند گروه/کانال مقصد را انتخاب کند."
+  };
+
   function pvAddonsCell(c) {
     var addons = SUBS.addons || [];
     var eff = c.addons || {};
     var ov = c.addon_overrides || {};
     var id = escapeHtml(c.id);
-    var selects = addons.map(function (a) {
+    var rows = addons.map(function (a) {
       var raw = ov[a.key];
       var state = (raw === null || raw === undefined) ? "" : (raw ? "on" : "off");
-      var effBadge = eff[a.key] ? "✅" : "⛔";
-      return "<div style='white-space:nowrap;margin-bottom:3px;'>" + effBadge + " " +
-        "<span style='font-size:.8rem;'>" + escapeHtml(a.label) + "</span> " +
+      var isOn = !!eff[a.key];
+      var help = PV_ADDON_HELP[a.key] || a.label;
+      var origin = state === ""
+        ? "<span class='badge' style='background:rgba(148,163,184,.18);'>از پلن</span>"
+        : (state === "on"
+            ? "<span class='badge on'>دستی: روشن</span>"
+            : "<span class='badge off'>دستی: خاموش</span>");
+      return "<div class='pv-addon-row' title='" + escapeHtml(help) + "'>" +
+        "<div class='pv-addon-name'>" +
+          "<span>" + (isOn ? "✅" : "⛔") + " " + escapeHtml(a.label) + "</span>" +
+          "<span class='muted' style='font-size:.72rem;'>الان: " +
+            (isOn ? "فعال" : "غیرفعال") + " • " + origin + "</span>" +
+        "</div>" +
         "<select data-pv-addon='" + id + "' data-addon-key='" + escapeHtml(a.key) + "'>" +
-        "<option value=''" + (state === "" ? " selected" : "") + ">پیش‌فرض پلن</option>" +
-        "<option value='on'" + (state === "on" ? " selected" : "") + ">فعال</option>" +
-        "<option value='off'" + (state === "off" ? " selected" : "") + ">غیرفعال</option>" +
+          "<option value=''" + (state === "" ? " selected" : "") + ">پیش‌فرض پلن</option>" +
+          "<option value='on'" + (state === "on" ? " selected" : "") + ">فعال</option>" +
+          "<option value='off'" + (state === "off" ? " selected" : "") + ">غیرفعال</option>" +
         "</select></div>";
     }).join("");
     var modes = SUBS.billing_modes || [];
@@ -339,7 +377,7 @@
           escapeHtml(m.label) + "</option>";
       }).join("") +
       "</select></div>";
-    return "<div class='pv-token-edit'>" + selects + modeSel + "</div>";
+    return "<div class='pv-addons'>" + rows + modeSel + "</div>";
   }
 
   function subSetAddon(id, key, value) {
