@@ -1,0 +1,434 @@
+{% extends "base.html" %}
+
+{% block title %}مدیریت گروه — داشبورد هربی{% endblock %}
+
+{% block content %}
+
+<div class="page-hero">
+  <div>
+    <h2>🎛 مدیریت گروه‌های هربی</h2>
+    <p class="muted">
+      اینجا همهٔ گپ‌های هربی را می‌بینی: افزودن و اتصال گروه/کانال ایتا،
+      مدیریت تک‌به‌تک هر گروه و ارسال پیام همگانی.
+    </p>
+  </div>
+  <div class="actions">
+    <a class="btn btn-outline" href="/dashboard">⬅️ بازگشت به داشبورد</a>
+  </div>
+</div>
+
+<div id="groupsTopAlert" class="alert"></div>
+
+<!-- Groups -->
+<div class="card" data-jump="👥 گروه‌های هربی">
+  <h2>👥 گروه‌های هربی</h2>
+  <p class="muted">برای تنظیم مجوزها، قوانین، فیلترها و مدیریت اعضا، روی «مدیریت گروه» کلیک کنید.</p>
+  <table id="groupsTable">
+    <thead>
+      <tr>
+        <th>نام گروه</th>
+        <th>شناسه / لینک</th>
+        <th>وضعیت اتصال</th>
+        <th>اعضا</th>
+        <th>عملیات</th>
+      </tr>
+    </thead>
+    <tbody>
+      {% for g in groups %}
+      <tr data-group-id="{{ g.id }}">
+        <td><strong>{{ g.title }}</strong></td>
+        <td style="direction:ltr; font-size:0.85rem; word-break:break-all;">{{ g.telegram_id }}</td>
+        <td data-conn-cell>
+          <span class="badge {{ 'on' if g.bot_is_admin else 'warn' }}">
+            {{ '✅ متصل' if g.bot_is_admin else '⏳ نیاز به تست' }}
+          </span>
+        </td>
+        <td>{{ g.member_count if g.member_count is not none else '–' }}</td>
+        <td>
+          <div class="actions">
+            <a class="btn btn-outline btn-sm" href="/dashboard/groups/{{ g.id }}">⚙️ مدیریت گروه</a>
+            <button class="btn btn-outline btn-sm" onclick="testGroup('{{ g.id }}', this)">📨 پیام تست</button>
+            <button class="btn btn-danger btn-sm" onclick="deleteGroup('{{ g.id }}', this)">🗑️ حذف</button>
+          </div>
+        </td>
+      </tr>
+      {% endfor %}
+      {% if not groups %}
+      <tr>
+        <td colspan="5" class="muted">
+          هنوز گروهی ثبت نشده است. از بخش «افزودن گروه ایتا» شروع کنید. 🌱
+        </td>
+      </tr>
+      {% endif %}
+    </tbody>
+  </table>
+  <div id="groupsAlert" class="alert"></div>
+</div>
+
+<!-- Add Group -->
+<details class="card" id="addGroupCard" open data-jump="➕ افزودن گروه ایتا">
+  <summary>➕ افزودن و اتصال گروه ایتا به هربی</summary>
+  <p class="muted" style="margin-top:10px;">
+    هر گروه یا کانال ایتا را می‌توانید به هربی اضافه کنید و دقیقاً همان پنل مدیریتی کامل
+    (قوانین، ۷ مجوز ایتا، امنیت، پاک‌سازی کلمات زشت، هوش مصنوعی و چت) را داشته باشید.
+    هربی از طریق حساب ایتای شما در «پل ایتا وب» کار می‌کند و حساب شما باید در گروه/کانال مدیر باشد.
+  </p>
+  <p class="muted" style="margin-top:6px;">
+    سریع‌ترین راه: اگر پل ایتا وب روشن و وارد حساب شماست، روی «🔄 دریافت گفتگوها از ایتا وب» بزنید و
+    گروه را از لیست انتخاب کنید تا نام و شناسه خودکار پر شود. در غیر این صورت می‌توانید
+    <strong>لینک دعوت</strong> (مثل <code>https://eitaa.com/joinchat/…</code>)،
+    <strong>یوزرنیم بدون @</strong> یا <strong>آیدی عددی</strong> را دستی وارد کنید. پس از ثبت،
+    در صفحهٔ گروه گفتگوی همان گروه را به هربی متصل کنید.
+  </p>
+  <form id="addGroupForm" style="margin-top:10px;">
+    <div class="row" style="margin-bottom:10px; align-items:flex-end;">
+      <div class="field" style="flex:2.5; min-width:240px;">
+        <label for="groupDialogPicker">انتخاب از گفتگوهای حساب واردشدهٔ ایتا وب (اختیاری)</label>
+        <select id="groupDialogPicker">
+          <option value="">— ابتدا روی «دریافت گفتگوها» بزنید —</option>
+        </select>
+      </div>
+      <button type="button" class="btn btn-outline" id="loadGroupDialogsBtn" onclick="loadGroupDialogs(this)">🔄 دریافت گفتگوها از ایتا وب</button>
+    </div>
+    <div id="groupDialogHint" class="muted" style="font-size:0.82rem; margin-bottom:10px;"></div>
+    <div class="row">
+      <div class="field" style="flex:2;">
+        <label for="groupChatId">لینک دعوت یا شناسه گروه *</label>
+        <input id="groupChatId" placeholder="https://eitaa.com/joinchat/… یا @group" required>
+      </div>
+      <div class="field" style="flex:1.5;">
+        <label for="groupTitle">نام گروه *</label>
+        <input id="groupTitle" placeholder="مثلاً نام گروه جدید" required>
+      </div>
+      <div class="field" style="flex:1;">
+        <label for="groupMembers">تعداد اعضا (اختیاری)</label>
+        <input id="groupMembers" type="number" min="0" placeholder="مثلاً 120">
+      </div>
+      <button type="submit" class="btn" id="addGroupSubmit">➕ ثبت گروه و رفتن به پنل مدیریت</button>
+    </div>
+  </form>
+  <div id="addGroupAlert" class="alert"></div>
+</details>
+
+<!-- Broadcast -->
+<div class="card" data-jump="📢 پیام همگانی">
+  <h2>📢 پیام همگانی به همه گروه‌ها</h2>
+  <p class="muted">این پیام از طریق حساب ایتای شما به همه گروه‌های فعال متصل به پل ایتا وب فرستاده می‌شود.</p>
+  <div class="row" style="align-items: stretch;">
+    <div class="field" style="flex:1;">
+      <textarea id="broadcastText" rows="2" placeholder="متن پیام همگانی…"></textarea>
+    </div>
+    <button class="btn" onclick="sendBroadcast()">📣 ارسال به همه گروه‌ها</button>
+  </div>
+  <div id="broadcastAlert" class="alert"></div>
+</div>
+
+{% endblock %}
+
+{% block scripts %}
+<script>
+  /* ------------------------------------------------------------------ */
+  /* Group management: list, connection cells, add-group, broadcast      */
+  /* ------------------------------------------------------------------ */
+  let groupDialogOptions = [];
+
+  function updateGroupConnectionCells(bridge) {
+    const groupsObj = (bridge && bridge.groups) || [];
+    const list = Array.isArray(groupsObj) ? groupsObj : Object.values(groupsObj);
+    const byId = {};
+    list.forEach(g => { if (g && g.group_id) byId[String(g.group_id)] = g; });
+    document.querySelectorAll("tr[data-group-id]").forEach(row => {
+      const cell = row.querySelector("[data-conn-cell]");
+      if (!cell) return;
+      const g = byId[row.getAttribute("data-group-id")];
+      if (!g) return;
+      if (g.binding) {
+        const title = g.binding.title || g.bound_title || g.binding.peer_id;
+        const connectedLive = !!(g.binding && g.running);
+        cell.innerHTML =
+          '<span class="badge ' + (connectedLive ? "on" : "warn") + '">' +
+            (connectedLive ? "🌉 متصل به پل" : "🌉 متصل به گفتگو (پل خاموش)") +
+          '</span>' +
+          '<div class="muted" style="font-size:0.78rem; margin-top:5px;">' +
+            escapeHtml(title) + ' • <code dir="ltr">' + escapeHtml(String(g.binding.peer_id)) + '</code>' +
+          '</div>';
+      } else {
+        cell.innerHTML =
+          '<span class="badge ' + (g.bot_is_admin ? "info" : "warn") + '">' +
+            (g.bot_is_admin ? "⏳ بدون اتصال به گفتگوی پل" : "⏳ نیاز به اتصال پل") +
+          '</span>' +
+          '<div class="muted" style="font-size:0.78rem; margin-top:5px;">در صفحهٔ گروه، گفتگوی ایتا وب را متصل کنید.</div>';
+      }
+    });
+  }
+
+  async function loadGroupsBridgeStatus() {
+    try {
+      const res = await apiFetch("/api/system/status");
+      const data = await readJson(res);
+      updateGroupConnectionCells(data.bridge || {});
+    } catch (e) { /* keep last state */ }
+  }
+
+  function addGroupAlert(message, kind) {
+    const el = document.getElementById("addGroupAlert");
+    if (typeof window.showAlert === "function") {
+      window.showAlert("addGroupAlert", message, kind);
+      return;
+    }
+    if (!el) return;
+    el.className = "alert show " + (kind || "ok");
+    el.textContent = message;
+  }
+
+  async function addGroupFetch(url, options) {
+    if (typeof window.apiFetch === "function") return window.apiFetch(url, options);
+    const opts = Object.assign({ credentials: "same-origin" }, options || {});
+    const timeoutMs = Number(opts.timeoutMs) > 0 ? Number(opts.timeoutMs) : 25000;
+    delete opts.timeoutMs;
+    const method = String(opts.method || "GET").toUpperCase();
+    if (method !== "GET" && method !== "HEAD") {
+      const match = document.cookie.match(/(?:^|; )herby_csrf=([^;]+)/);
+      if (match) {
+        opts.headers = Object.assign({}, opts.headers || {}, {
+          "X-CSRF-Token": decodeURIComponent(match[1]),
+        });
+      }
+    }
+    let timer = null;
+    if (typeof AbortController !== "undefined" && !opts.signal) {
+      const controller = new AbortController();
+      opts.signal = controller.signal;
+      timer = setTimeout(function () { controller.abort(); }, timeoutMs);
+    }
+    let res;
+    try {
+      res = await fetch(url, opts);
+    } catch (err) {
+      if (err && err.name === "AbortError") {
+        throw new Error("زمان انتظار برای پاسخ سرور تمام شد؛ دوباره تلاش کنید.");
+      }
+      throw new Error("ارتباط با سرور برقرار نشد؛ اتصال سرور محلی را بررسی کنید.");
+    } finally {
+      if (timer) clearTimeout(timer);
+    }
+    if (res.status === 401) {
+      window.location.href = "/dashboard";
+      throw new Error("نشست شما منقضی شده است؛ دوباره وارد شوید.");
+    }
+    return res;
+  }
+
+  async function addGroupJson(res) {
+    if (typeof window.readJson === "function") return window.readJson(res);
+    let data = null;
+    try { data = await res.json(); } catch (e) { data = null; }
+    if (!res.ok) {
+      const detail = data && (data.detail || data.message);
+      throw new Error(typeof detail === "string" ? detail : "خطای سرور: " + res.status);
+    }
+    return data;
+  }
+
+  function fillDialogPicker(dialogs) {
+    const picker = document.getElementById("groupDialogPicker");
+    if (!picker) return;
+    picker.innerHTML = "";
+    const first = document.createElement("option");
+    first.value = "";
+    first.textContent = dialogs.length
+      ? "— یکی از گروه‌ها/کانال‌ها را انتخاب کنید —"
+      : "— گفتگویی پیدا نشد —";
+    picker.appendChild(first);
+    dialogs.forEach(d => {
+      const opt = document.createElement("option");
+      opt.value = String(d.peer_id);
+      const parts = [d.title || String(d.peer_id)];
+      parts.push(d.type === "channel" ? "کانال" : "گروه");
+      if (d.username) parts.push("@" + String(d.username).replace(/^@/, ""));
+      if (d.member_count !== undefined && d.member_count !== null) parts.push(d.member_count + " عضو");
+      opt.textContent = parts.join(" • ");
+      picker.appendChild(opt);
+    });
+  }
+
+  async function loadGroupDialogs(btn) {
+    const hint = document.getElementById("groupDialogHint");
+    if (btn) btn.disabled = true;
+    if (hint) hint.textContent = "⏳ در حال خواندن گفتگوهای حساب ایتا وب…";
+    try {
+      const res = await addGroupFetch("/api/bridge/dialogs", { timeoutMs: 20000 });
+      const data = await addGroupJson(res);
+      groupDialogOptions = Array.isArray(data.dialogs) ? data.dialogs : [];
+      fillDialogPicker(groupDialogOptions);
+      if (hint) {
+        if (groupDialogOptions.length) {
+          const self = data.self || {};
+          const who = self.name || self.username || "حساب ایتا";
+          hint.textContent = "✅ " + groupDialogOptions.length + " گروه/کانال برای " + who +
+            " پیدا شد. یکی را انتخاب کنید تا نام و شناسه خودکار پر شود؛ پس از ثبت، همان گفتگو به‌صورت خودکار به گروه متصل می‌شود.";
+        } else if (!data.running) {
+          hint.textContent = "⏹ پل ایتا وب خاموش است. ابتدا می‌توانید گروه را دستی ثبت کنید؛ سپس در صفحهٔ گروه پنجرهٔ ورود ایتا وب را باز کنید و به اینجا برگردید.";
+        } else if (!data.logged_in) {
+          hint.textContent = "⏳ پل روشن است اما هنوز وارد حساب ایتا وب نشده‌اید. پنجرهٔ ورود را از صفحهٔ گروه باز کنید، وارد شوید و دوباره اینجا «دریافت گفتگوها» را بزنید.";
+        } else {
+          hint.textContent = "هیچ گروه یا کانالی در گفتگوهای حساب پیدا نشد. " + (data.message || "مطمئن شوید حساب شما عضو گروه است.");
+        }
+      }
+    } catch (err) {
+      groupDialogOptions = [];
+      fillDialogPicker([]);
+      if (hint) hint.textContent = "❌ " + err.message;
+    } finally {
+      if (btn) btn.disabled = false;
+    }
+  }
+
+  function bindDialogPicker() {
+    const picker = document.getElementById("groupDialogPicker");
+    if (!picker) return;
+    picker.addEventListener("change", () => {
+      const chosen = groupDialogOptions.find(d => String(d.peer_id) === picker.value);
+      if (!chosen) return;
+      const chatEl = document.getElementById("groupChatId");
+      const titleEl = document.getElementById("groupTitle");
+      const membersEl = document.getElementById("groupMembers");
+      if (chatEl) chatEl.value = String(chosen.peer_id);
+      if (titleEl) titleEl.value = chosen.title || String(chosen.peer_id);
+      if (membersEl && chosen.member_count !== undefined && chosen.member_count !== null) {
+        membersEl.value = String(chosen.member_count);
+      }
+    });
+  }
+
+  function bindAddGroupForm() {
+    const form = document.getElementById("addGroupForm");
+    if (!form) return;
+    form.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      const chatEl = document.getElementById("groupChatId");
+      const titleEl = document.getElementById("groupTitle");
+      const membersEl = document.getElementById("groupMembers");
+      const submitBtn = document.getElementById("addGroupSubmit");
+      const originalLabel = submitBtn ? submitBtn.textContent : "";
+      let chatId = (chatEl && chatEl.value || "").trim();
+      const title = (titleEl && titleEl.value || "").trim();
+      const membersRaw = (membersEl && membersEl.value || "").trim();
+      if (!chatId || !title) {
+        addGroupAlert("لینک/شناسه گروه و نام گروه ضروری است.", "err");
+        return;
+      }
+      if (/^(?:www\.)?eitaa\.com\//i.test(chatId)) {
+        chatId = "https://" + chatId;
+      }
+      const members = membersRaw === "" ? null : parseInt(membersRaw, 10);
+      if (members !== null && (!Number.isFinite(members) || members < 0)) {
+        addGroupAlert("تعداد اعضا باید عدد صحیح و نامنفی باشد.", "err");
+        return;
+      }
+      const picker = document.getElementById("groupDialogPicker");
+      const chosenPeer = picker && picker.value ? picker.value : "";
+      const chosen = chosenPeer
+        ? groupDialogOptions.find(d => String(d.peer_id) === chosenPeer)
+        : null;
+      if (submitBtn) {
+        submitBtn.disabled = true;
+        submitBtn.textContent = "⏳ در حال ثبت گروه…";
+      }
+      addGroupAlert(chosenPeer
+        ? "⏳ در حال ثبت گروه و اتصال به گفتگوی انتخاب‌شده…"
+        : "⏳ در حال ثبت گروه…", "info");
+      let navigating = false;
+      try {
+        const res = await addGroupFetch("/api/groups", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            chat_id: chatId,
+            title,
+            username: chosen && chosen.username ? chosen.username : null,
+            member_count: members,
+            bot_is_admin: false,
+          }),
+          timeoutMs: 30000,
+        });
+        const group = await addGroupJson(res);
+        if (!group || !group.id) {
+          throw new Error("پاسخ سرور شناسهٔ گروه را برنگرداند؛ دوباره تلاش کنید.");
+        }
+        let bound = false;
+        let bindError = "";
+        if (chosenPeer) {
+          try {
+            const bindRes = await addGroupFetch(`/api/groups/${group.id}/bridge/bind`, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ peer_id: chosenPeer }),
+              timeoutMs: 30000,
+            });
+            await addGroupJson(bindRes);
+            bound = true;
+          } catch (err) {
+            bindError = err.message;
+          }
+        }
+        const params = new URLSearchParams();
+        params.set("new", "1");
+        if (bound) params.set("bound", "1");
+        if (bindError) params.set("bind_error", bindError);
+        navigating = true;
+        window.location.href = `/dashboard/groups/${group.id}?${params.toString()}`;
+      } catch (err) {
+        addGroupAlert("❌ " + (err && err.message ? err.message : "ثبت گروه ناموفق بود."), "err");
+      } finally {
+        if (submitBtn && !navigating) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = originalLabel || "➕ ثبت گروه و رفتن به پنل مدیریت";
+        }
+      }
+    });
+  }
+
+  async function testGroup(id, btn) {
+    const alertEl = document.getElementById("groupsAlert");
+    alertEl.className = "alert show info"; alertEl.textContent = "⏳ در حال ارسال پیام تست…";
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/groups/${id}/test`, { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({}) });
+      const data = await readJson(res);
+      if (data.ok) { alertEl.className = "alert show ok"; alertEl.textContent = "✅ پیام تست با موفقیت ارسال شد."; }
+      else { alertEl.className = "alert show err"; alertEl.textContent = "❌ ناموفق: " + (data.description || "خطا"); }
+    } catch (err) { alertEl.className = "alert show err"; alertEl.textContent = "❌ " + err.message; } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function deleteGroup(id, btn) {
+    const row = btn ? btn.closest("tr") : null;
+    const title = row ? row.querySelector("strong").textContent : "این گروه";
+    if (!confirm(`گروه «${title}» حذف شود؟`)) return;
+    try {
+      const res = await apiFetch(`/api/groups/${id}`, { method: "DELETE" });
+      await readJson(res); location.reload();
+    } catch (err) {
+      const alertEl = document.getElementById("groupsAlert");
+      alertEl.className = "alert show err"; alertEl.textContent = "❌ " + err.message;
+    }
+  }
+
+  async function sendBroadcast() {
+    const text = document.getElementById("broadcastText").value.trim();
+    const alertEl = document.getElementById("broadcastAlert");
+    if (!text) { alertEl.className = "alert show err"; alertEl.textContent = "لطفاً متن پیام را وارد کنید."; return; }
+    alertEl.className = "alert show info"; alertEl.textContent = "⏳ در حال ارسال…";
+    try {
+      const res = await apiFetch("/api/broadcast", { method: "POST", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ text }) });
+      const data = await readJson(res);
+      alertEl.className = "alert show ok"; alertEl.textContent = data.message || "ارسال شد.";
+    } catch (err) { alertEl.className = "alert show err"; alertEl.textContent = "❌ " + err.message; }
+  }
+
+  bindDialogPicker();
+  bindAddGroupForm();
+  loadGroupsBridgeStatus();
+  setInterval(function () { if (!document.hidden) loadGroupsBridgeStatus(); }, 3000);
+</script>
+{% endblock %}

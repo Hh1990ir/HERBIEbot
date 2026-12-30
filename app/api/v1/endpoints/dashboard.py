@@ -2607,6 +2607,57 @@ async def dashboard_private(request: Request, db: AsyncSession = Depends(get_db)
     )
 
 
+@router.get("/dashboard/groups", response_class=HTMLResponse)
+async def dashboard_groups(request: Request, db: AsyncSession = Depends(get_db)):
+    """Group management page: add/connect/list every Eitaa group + broadcast."""
+
+    principal = await optional_principal(request, db)
+    if principal is None:
+        return RedirectResponse("/dashboard", status_code=303)
+    result = await db.execute(select(Group).order_by(Group.created_at.desc()))
+    groups = [
+        group for group in result.scalars().all()
+        if principal.can_access_group(group.id)
+    ]
+    return templates.TemplateResponse(
+        request,
+        "groups.html",
+        {
+            "title": "مدیریت گروه — داشبورد هربی",
+            "groups": groups,
+            "principal": principal,
+            "ollama_model": settings.OLLAMA_MODEL,
+        },
+    )
+
+
+@router.get("/dashboard/downloader", response_class=HTMLResponse)
+async def dashboard_downloader(request: Request, db: AsyncSession = Depends(get_db)):
+    """Dedicated downloader tab: queue, presets, cookies, plugins, tool status."""
+
+    principal = await optional_principal(request, db)
+    if principal is None:
+        return RedirectResponse("/dashboard", status_code=303)
+    if not principal.can_manage_global:
+        raise HTTPException(
+            status_code=403,
+            detail="تب دانلودر فقط برای مدیر/مالک سامانه مجاز است.",
+        )
+    overview = await private_chat_service.build_overview(
+        db, message_limit=1, job_limit=1
+    )
+    return templates.TemplateResponse(
+        request,
+        "downloader.html",
+        {
+            "title": "دانلودر — داشبورد هربی",
+            "principal": principal,
+            "overview": overview,
+            "ollama_model": settings.OLLAMA_MODEL,
+        },
+    )
+
+
 @router.get(
     "/api/private",
     dependencies=[Depends(verify_dashboard_secret)],

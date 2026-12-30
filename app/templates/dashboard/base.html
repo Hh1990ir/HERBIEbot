@@ -41,11 +41,15 @@
     </span>
   </h1>
   <nav>
-    <a href="/dashboard">🏠 داشبورد</a>
+    {% if principal is defined and principal and principal.can_manage_global %}
+    <a href="/dashboard/downloader">⬇️ دانلودر</a>
+    {% endif %}
+    <a href="/dashboard/groups">🎛 مدیریت گروه</a>
     {% if principal is defined and principal and principal.can_manage_global %}
     <a href="/dashboard/private">💬 پیوی‌ها</a>
     <a href="/dashboard/subscriptions">🏆 اشتراک‌ها</a>
     {% endif %}
+    <a href="/dashboard">🏠 داشبورد</a>
     <a href="/dashboard/account">👤 حساب من</a>
     <a href="/docs">📚 مستندات API</a>
     <a href="/dashboard/logout">🚪 خروج</a>

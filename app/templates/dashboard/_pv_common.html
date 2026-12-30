@@ -1,0 +1,45 @@
+<script>
+  /* Shared PV / downloader helpers. `escapeHtml`, `showAlert`, `apiFetch`
+     and `readJson` come from the shared /static/js/herbie.js bundle. */
+  var $ = function (id) { return document.getElementById(id); };
+
+  function pvShow(message, kind) { showAlert("pvAlert", message, kind); }
+
+  function pvFmt(value) {
+    if (!value) return "—";
+    try {
+      var d = new Date(value);
+      if (isNaN(d.getTime())) return "—";
+      return d.toLocaleString("fa-IR", {
+        year: "numeric", month: "2-digit", day: "2-digit",
+        hour: "2-digit", minute: "2-digit",
+      });
+    } catch (e) { return "—"; }
+  }
+
+  function pvStatusBadge(status) {
+    var map = {
+      awaiting_kind: ["warn", "🎞 انتخاب نوع (شورت/بلند)"],
+      awaiting_range: ["warn", "🎯 انتخاب بازهٔ پست"],
+      awaiting_count: ["warn", "🔢 انتخاب تعداد پست"],
+      awaiting_selection: ["warn", "⏳ انتخاب پست"],
+      awaiting_quality: ["warn", "⏳ انتخاب کیفیت"],
+      awaiting_language: ["warn", "⏳ انتخاب زبان"],
+      awaiting_header: ["warn", "🔗 پیام لینک؟"],
+      awaiting_destination: ["warn", "📤 انتخاب مقصد؟"],
+      awaiting_destination_link: ["warn", "🔗 لینک مقصد"],
+      awaiting_tag: ["warn", "🏷 انتخاب تگ"],
+      downloading: ["info", "⬇️ در حال دانلود"],
+      downloaded: ["info", "📦 دانلود شد"],
+      pending: ["warn", "⏳ در نوبت"],
+      retrying: ["warn", "🔁 تلاش دوباره (محدودیت درخواست)"],
+      queued: ["info", "📤 در صف ارسال"],
+      uploading: ["info", "📤 در حال ارسال"],
+      sent: ["on", "✅ ارسال‌شده"],
+      failed: ["off", "❌ ناموفق"],
+      cancelled: ["off", "🚫 لغو‌شده"],
+    };
+    var item = map[status] || ["info", status || "—"];
+    return "<span class='badge " + item[0] + "'>" + escapeHtml(item[1]) + "</span>";
+  }
+</script>

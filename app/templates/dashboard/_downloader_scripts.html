@@ -1,0 +1,570 @@
+<script>
+  /* -------- Downloader page scripts (queue, presets, cookies, plugins) -------- */
+  var DL_INITIAL = {{ overview|tojson }};
+</script>
+<script>
+  var PV_QUEUE_TIMER = null;
+
+  function pvRenderDownloaderStatus(status) {
+    status = status || {};
+    var el = $("pvDownloaderStatus");
+    if (!el) return;
+    var parts = [];
+    parts.push(status.yt_dlp_available
+      ? ("yt-dlp: ✅ " + (status.yt_dlp_version || "نصب‌شده"))
+      : "yt-dlp: ❌ نصب نیست");
+    parts.push(status.ffmpeg_available
+      ? "ffmpeg: ✅ موجود (کیفیت‌های ترکیبی)"
+      : "ffmpeg: ⚠️ موجود نیست (فقط فایل‌های آماده)");
+    if (status.js_runtime) {
+      parts.push("موتور JS: ✅ " + (status.ejs_available ? "EJS+" : "") + "node");
+    } else {
+      parts.push("موتور JS: ⚠️ پیدا نشد (برخی ویدیوهای یوتیوب ممکن است دانلود نشوند)");
+    }
+    parts.push(status.cookies_configured
+      ? "کوکی‌ها: ✅ تنظیم‌شده (ضدخطای ربات)"
+      : "کوکی‌ها: ⚠️ تنظیم نشده (در صورت خطای «ربات» یک cookies.txt یا نام مرورگر بده)");
+    if (status.curl_cffi_available) parts.push("جعل مرورگر: ✅");
+    el.textContent = parts.join(" • ");
+  }
+
+  function pvQueueUserDebounced() {
+    if (PV_QUEUE_TIMER) clearTimeout(PV_QUEUE_TIMER);
+    PV_QUEUE_TIMER = setTimeout(pvLoadQueue, 350);
+  }
+
+  function pvRequestProgressCell(c) {
+    var counts = c.item_counts || {};
+    var total = counts.total || 0;
+    if (!total) return "<span class='muted'>— (بدون فایل)</span>";
+    var sent = counts.sent || 0, failed = counts.failed || 0;
+    var cancelled = counts.cancelled || 0, active = counts.active || 0;
+    var bits = ["✅ " + sent];
+    if (active) bits.push("⏳ " + active);
+    if (failed) bits.push("❌ " + failed);
+    if (cancelled) bits.push("🚫 " + cancelled);
+    return "<span dir='ltr'>" + escapeHtml(sent + "/" + total) + "</span>" +
+      "<div class='muted' style='font-size:.72rem;'>" + bits.join(" • ") + "</div>";
+  }
+
+  function pvRenderQueueRequests(requests) {
+    var wrap = $("pvQueueRequestsWrap");
+    if (!wrap) return;
+    if (!requests.length) {
+      wrap.innerHTML = "<p class='muted'>درخواستی با این فیلتر پیدا نشد.</p>";
+      return;
+    }
+    var html = "<table><thead><tr><th>کاربر</th><th>منبع</th><th>وضعیت</th><th>پیشرفت</th><th>کیفیت</th><th>خطا</th><th>زمان</th><th>عملیات</th></tr></thead><tbody>";
+    requests.forEach(function (r) {
+      var source = r.source_title || r.source_ref || r.source_kind || "—";
+      var actions = "";
+      if (r.cancellable) {
+        actions += "<button type='button' class='btn btn-outline btn-sm' data-queue-cancel-request='" +
+          escapeHtml(r.id) + "' data-queue-label='" + escapeHtml(source) + "'>🚫 لغو کل</button> ";
+      }
+      if (r.retryable) {
+        actions += "<button type='button' class='btn btn-outline btn-sm' data-queue-retry-request='" +
+          escapeHtml(r.id) + "'>🔁 تلاش دوبارهٔ ناموفق‌ها</button>";
+      }
+      if (r.complete) actions = "<span class='badge on'>✅ کامل</span> " + actions;
+      if (!actions) actions = "<span class='muted'>—</span>";
+      html += "<tr data-request-id='" + escapeHtml(r.id) + "'>" +
+        "<td dir='ltr'>" + escapeHtml(r.user_id || "—") + "</td>" +
+        "<td>" + escapeHtml(source) + "</td>" +
+        "<td>" + pvStatusBadge(r.status) + "</td>" +
+        "<td>" + pvRequestProgressCell(r) + "</td>" +
+        "<td>" + escapeHtml(r.quality || "—") + "</td>" +
+        "<td>" + escapeHtml(r.error || "—") + "</td>" +
+        "<td>" + escapeHtml(pvFmt(r.created_at)) + "</td>" +
+        "<td style='white-space:nowrap;'>" + actions + "</td></tr>";
+    });
+    wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  function pvRenderQueueItems(items) {
+    var wrap = $("pvDownloadsWrap");
+    if (!wrap) return;
+    if (!items.length) {
+      wrap.innerHTML = "<p class='muted'>فایلی با این فیلتر پیدا نشد.</p>";
+      return;
+    }
+    var html = "<table><thead><tr><th>کاربر</th><th>#</th><th>عنوان</th><th>کیفیت</th><th>کپشن</th><th>حجم</th><th>وضعیت</th><th>زمان</th><th>خطا</th><th>عملیات</th></tr></thead><tbody>";
+    items.forEach(function (it) {
+      var mb = it.size_bytes ? (Math.round(it.size_bytes / (1024 * 1024) * 10) / 10 + " MB") : "—";
+      var action = "";
+      if (it.cancellable) {
+        action += "<button type='button' class='btn btn-outline btn-sm' data-cancel-item='" +
+          escapeHtml(it.id) + "' data-cancel-label='" +
+          escapeHtml((it.title || it.source_url || ("#" + (it.position || "")))) + "'>🚫 لغو</button> ";
+      }
+      if (it.retryable) {
+        action += "<button type='button' class='btn btn-outline btn-sm' data-retry-item='" +
+          escapeHtml(it.id) + "'>🔁 تلاش دوباره</button>";
+      }
+      if (!action) action = "<span class='muted'>—</span>";
+      var errText = it.error || "—";
+      var errCell = it.rate_limited
+        ? ("<span class='badge off'>🔥 محدودیت درخواست</span> <span style='color:#fda4af;'>" + escapeHtml(errText) + "</span>")
+        : escapeHtml(errText);
+      html += "<tr>" +
+        "<td dir='ltr'>" + escapeHtml(it.user_id) + "</td>" +
+        "<td>" + escapeHtml(String(it.position || "—")) + "</td>" +
+        "<td>" + escapeHtml(it.title || it.source_url || "—") + "</td>" +
+        "<td>" + escapeHtml(it.quality || "—") + "</td>" +
+        "<td>" + escapeHtml(it.caption || "—") + "</td>" +
+        "<td>" + escapeHtml(mb) + "</td>" +
+        "<td>" + pvStatusBadge(it.status) + "</td>" +
+        "<td>" + escapeHtml(pvFmt(it.sent_at || it.created_at)) + "</td>" +
+        "<td>" + errCell + "</td>" +
+        "<td style='white-space:nowrap;'>" + action + "</td></tr>";
+    });
+    wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  function pvRenderQueue(data) {
+    var requests = (data && data.requests) || [];
+    var items = (data && data.items) || [];
+    var counts = (data && data.counts) || {};
+    var info = $("pvQueueInfo");
+    if (info) {
+      info.textContent = "کل صف: " + (counts.total_requests || 0) + " درخواست • " +
+        (counts.total_items || 0) + " فایل — نمایش " + requests.length + " درخواست و " +
+        items.length + " فایل با فیلتر فعلی.";
+    }
+    pvRenderQueueRequests(requests);
+    pvRenderQueueItems(items);
+  }
+
+  async function pvLoadQueue() {
+    var status = ($("pvQueueStatus") && $("pvQueueStatus").value) || "";
+    var istatus = ($("pvQueueItemStatus") && $("pvQueueItemStatus").value) || "";
+    var user = ($("pvQueueUser") && ($("pvQueueUser").value || "").trim()) || "";
+    var url = "/api/private/downloads?limit=300&rstatus=" + encodeURIComponent(status) +
+      "&istatus=" + encodeURIComponent(istatus) + "&user=" + encodeURIComponent(user);
+    try {
+      var data = await readJson(await apiFetch(url));
+      pvRenderQueue(data);
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    }
+  }
+
+  function pvPresetSettingsText(settings) {
+    settings = settings || {};
+    var parts = [];
+    var map = {
+      quality: "کیفیت", caption_lang: "زبان", part_mode: "پارت",
+      header: "پیام لینک", destination: "مقصد", tag: "تگ",
+    };
+    Object.keys(map).forEach(function (key) {
+      var value = settings[key];
+      if (value === undefined || value === null || value === "") return;
+      if (key === "header") value = value ? "بله" : "نه";
+      if (key === "destination" && typeof value === "object") value = value.title || value.peer_id;
+      parts.push(map[key] + ": " + value);
+    });
+    return parts.length ? parts.join(" • ") : "—";
+  }
+
+  function pvRenderPresets(presets) {
+    presets = presets || [];
+    var wrap = $("pvPresetsWrap");
+    if (!wrap) return;
+    if (!presets.length) {
+      wrap.innerHTML = "<p class='muted'>هنوز پریستی ثبت نشده است.</p>";
+      return;
+    }
+    var html = "<table><thead><tr><th>نام</th><th>منبع</th><th>تعداد</th><th>تنظیمات</th><th>مالک</th><th>پیش‌فرض</th><th>وضعیت</th><th>اجرا</th><th>عملیات</th></tr></thead><tbody>";
+    presets.forEach(function (p) {
+      var owner = p.global ? "<span class='badge info'>عمومی</span>" : escapeHtml(p.owner_user_id);
+      var def = p.is_default ? "<span class='badge on'>⭐ پیش‌فرض</span>" : "—";
+      var enabled = p.enabled ? "<span class='badge on'>فعال</span>" : "<span class='badge off'>غیرفعال</span>";
+      html += "<tr>" +
+        "<td>" + escapeHtml(p.name) + "</td>" +
+        "<td dir='ltr'>" + escapeHtml(p.source_ref || "—") + "</td>" +
+        "<td>" + escapeHtml(p.count_spec || "—") + "</td>" +
+        "<td>" + escapeHtml(pvPresetSettingsText(p.settings)) + "</td>" +
+        "<td dir='ltr'>" + owner + "</td>" +
+        "<td>" + def + "</td>" +
+        "<td>" + enabled + "</td>" +
+        "<td>" + escapeHtml(String(p.run_count || 0)) + "</td>" +
+        "<td style='white-space:nowrap;'>" +
+        "<button class='btn btn-sm btn-outline' data-pv-preset-default='" + escapeHtml(p.id) + "'>⭐</button> " +
+        "<button class='btn btn-sm btn-outline' data-pv-preset-toggle='" + escapeHtml(p.id) + "'>" + (p.enabled ? "⏸️" : "▶️") + "</button> " +
+        "<button class='btn btn-sm btn-danger' data-pv-preset-delete='" + escapeHtml(p.id) + "'>🗑️</button>" +
+        "</td></tr>";
+    });
+    wrap.innerHTML = html + "</tbody></table>";
+  }
+
+  async function pvLoadPresets() {
+    try {
+      var data = await readJson(await apiFetch("/api/private/presets"));
+      pvRenderPresets(data.presets || []);
+    } catch (err) { /* keep old table */ }
+  }
+
+  function pvRenderCookiesStatus(data) {
+    var el = $("pvCookiesStatus");
+    if (!el) return;
+    data = data || {};
+    if (data.configured && data.source) {
+      el.textContent = "کوکی فعال: " + data.source;
+    } else if (data.auto_browser && data.browser) {
+      el.textContent = "کوکی از مرورگر به‌صورت خودکار برداشته می‌شود: " + data.browser;
+    } else {
+      el.textContent = "⚠️ هیچ کوکی‌ای تنظیم نشده؛ در صورت خطای «ربات» یک cookies.txt بچسبان.";
+    }
+  }
+
+  async function pvLoadCookies() {
+    try {
+      var data = await readJson(await apiFetch("/api/private/cookies"));
+      pvRenderCookiesStatus(data);
+    } catch (err) { /* ignore */ }
+  }
+
+  function pvPluginBadge(p) {
+    if (p.key === "pot_provider") {
+      var running = p.server && p.server.running;
+      if (p.available && running) return "<span class='badge on'>✅ نصب؛ سرور روشن</span>";
+      if (p.available && p.configured) return "<span class='badge on'>✅ نصب و تنظیم</span>";
+      if (p.available) return "<span class='badge warn'>⚠️ نصب؛ provider اجرا نیست</span>";
+      return "<span class='badge off'>❌ نصب نیست</span>";
+    }
+    return p.available
+      ? "<span class='badge on'>✅ فعال</span>"
+      : "<span class='badge off'>❌ غیرفعال</span>";
+  }
+
+  function pvRenderPlugins(data) {
+    data = data || {};
+    var wrap = $("pvPluginsWrap");
+    if (wrap) {
+      var plugins = data.plugins || [];
+      if (!plugins.length) {
+        wrap.innerHTML = "<p class='muted'>افزونه‌ای گزارش نشد.</p>";
+      } else {
+        var html = "<table><thead><tr><th>افزونه</th><th>وضعیت</th><th>توضیح</th></tr></thead><tbody>";
+        plugins.forEach(function (p) {
+          var detail = p.detail || p.description || "—";
+          if (p.key === "pot_provider" && p.server) {
+            detail += " (" + (p.server.built ? "سرور ساخته شده" : "سرور ساخته نشده") +
+              "، پورت " + p.server.port + ")";
+          }
+          html += "<tr><td>" + escapeHtml(p.label || p.key) + "</td>" +
+            "<td>" + pvPluginBadge(p) + "</td>" +
+            "<td>" + escapeHtml(detail) + "</td></tr>";
+        });
+        wrap.innerHTML = html + "</tbody></table>";
+      }
+    }
+    var potUrl = $("pvPotUrl");
+    if (potUrl && data.plugins) {
+      var pot = data.plugins.filter(function (p) { return p.key === "pot_provider"; })[0];
+      if (pot && pot.provider_url && !potUrl.value) potUrl.value = pot.provider_url;
+    }
+    var potScript = $("pvPotScript");
+    if (potScript && data.plugins) {
+      var pot2 = data.plugins.filter(function (p) { return p.key === "pot_provider"; })[0];
+      if (pot2 && pot2.provider_script && !potScript.value) potScript.value = pot2.provider_script;
+    }
+    var st = $("pvHarvestStatus");
+    if (st) {
+      var h = data.harvest || {};
+      var c = data.cookies || {};
+      var srv = data.pot_server || {};
+      if (h.running) st.textContent = "⏳ " + (h.message || "در حال برداشت کوکی…");
+      else if (h.ok === true) st.textContent = "✅ " + (h.message || "کوکی ورود ذخیره شد.");
+      else if (h.ok === false) st.textContent = "⚠️ " + (h.message || "برداشت کوکی ناموفق بود.");
+      else if (c.logged_in) st.textContent = "✅ کوکی ذخیره‌شده مربوط به یک اکانت واردشده است (" + (c.auth_keys || []).join(", ") + ").";
+      else st.textContent = "ℹ️ کوکی ورود ذخیره نشده؛ دکمهٔ «ورود به یوتیوب» را بزن.";
+      if (srv.built && !srv.running) {
+        st.textContent += " | سرور provider ساخته شده ولی خاموش است؛ دکمهٔ «روشن کردن سرور provider» را بزن.";
+      } else if (!srv.built) {
+        st.textContent += " | سرور provider ساخته نشده (در پوشهٔ tools/bgutil-pot-provider/server باید npm ci و npx tsc اجرا شود).";
+      }
+    }
+  }
+
+  async function pvLoadPlugins() {
+    try {
+      var data = await readJson(await apiFetch("/api/private/plugins"));
+      pvRenderPlugins(data);
+    } catch (err) { /* keep old */ }
+  }
+
+  function dlRenderAll(data) {
+    if (!data) return;
+    DL_INITIAL = data;
+    pvRenderDownloaderStatus(data.downloader);
+    pvLoadQueue();
+  }
+
+  async function dlRefresh() {
+    try {
+      var data = await readJson(await apiFetch("/api/private"));
+      dlRenderAll(data);
+    } catch (err) { /* keep last */ }
+  }
+
+  async function pvReconcile(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch("/api/private/reconcile", { method: "POST" }));
+      pvShow("✅ بررسی انجام شد؛ " + (data.updated || 0) + " کار بروزرسانی شد.", "ok");
+      await dlRefresh();
+      await pvLoadPresets();
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
+  /* Delegated download-queue actions (cancel/retry — chat + dashboard parity) */
+  var queueCard = $("pvQueueCard");
+  if (queueCard) {
+    queueCard.addEventListener("click", async function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var cancelItem = target.getAttribute("data-cancel-item");
+      var retryItem = target.getAttribute("data-retry-item");
+      var cancelRequest = target.getAttribute("data-queue-cancel-request");
+      var retryRequest = target.getAttribute("data-queue-retry-request");
+      if (!cancelItem && !retryItem && !cancelRequest && !retryRequest) return;
+      target.disabled = true;
+      try {
+        if (cancelItem) {
+          var label = target.getAttribute("data-cancel-label") || "";
+          if (!window.confirm("لغو دانلود «" + label + "»؟ اگر هنوز ارسال نشده باشد، از صف ارسال حذف می‌شود.")) {
+            target.disabled = false; return;
+          }
+          var d1 = await readJson(await apiFetch(
+            "/api/private/downloads/items/" + encodeURIComponent(cancelItem) + "/cancel",
+            { method: "POST" }
+          ));
+          pvShow("🚫 مورد لغو شد" + (d1.was_downloading ? " (دانلود در حال اجرا متوقف شد)" : "") + ".", "ok");
+        } else if (retryItem) {
+          await readJson(await apiFetch(
+            "/api/private/downloads/items/" + encodeURIComponent(retryItem) + "/retry",
+            { method: "POST" }
+          ));
+          pvShow("🔁 مورد دوباره به صف دانلود برگشت.", "ok");
+        } else if (cancelRequest) {
+          var rlabel = target.getAttribute("data-queue-label") || "";
+          if (!window.confirm("لغو کل درخواست «" + rlabel + "»؟ همهٔ فایل‌های ارسال‌نشده از صف حذف می‌شوند.")) {
+            target.disabled = false; return;
+          }
+          var d3 = await readJson(await apiFetch(
+            "/api/private/downloads/" + encodeURIComponent(cancelRequest) + "/cancel",
+            { method: "POST" }
+          ));
+          pvShow("🚫 درخواست لغو شد (" + (d3.cancelled_items || 0) + " مورد متوقف شد).", "ok");
+        } else if (retryRequest) {
+          var d4 = await readJson(await apiFetch(
+            "/api/private/downloads/" + encodeURIComponent(retryRequest) + "/retry",
+            { method: "POST" }
+          ));
+          pvShow("🔁 " + (d4.requeued || 0) + " مورد ناموفق دوباره به صف برگشت.", "ok");
+        }
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally {
+        target.disabled = false;
+        await pvLoadQueue();
+      }
+    });
+  }
+
+  /* Saved presets ("ready list") */
+  var presetForm = $("pvPresetForm");
+  if (presetForm) {
+    presetForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var name = ($("pvPresetName").value || "").trim();
+      if (!name) { pvShow("نام پریست را وارد کنید.", "err"); return; }
+      var settings = {};
+      var quality = ($("pvPresetQuality").value || "").trim();
+      var lang = ($("pvPresetLang").value || "").trim();
+      var tag = ($("pvPresetTag").value || "").trim();
+      var parts = ($("pvPresetParts").value || "").trim();
+      if (quality) settings.quality = quality;
+      if (lang) settings.caption_lang = lang;
+      if (tag) settings.tag = tag;
+      if (parts) {
+        var mb = parts.match(/^(\d+)\s*(m|mb|مگ)$/i);
+        var minute = parts.match(/^(\d+)\s*(min|m|دقیقه)$/i);
+        if (mb) { settings.part_mode = "mb"; settings.part_mb = parseInt(mb[1], 10); }
+        else if (minute) { settings.part_mode = "minutes"; settings.part_minutes = parseInt(minute[1], 10); }
+        else { settings.part_mode = parts; }
+      }
+      var btn = presetForm.querySelector("button[type='submit']");
+      if (btn) btn.disabled = true;
+      try {
+        await readJson(await apiFetch("/api/private/presets", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            name: name,
+            source_ref: ($("pvPresetSource").value || "").trim() || null,
+            count_spec: ($("pvPresetCount").value || "").trim() || null,
+            settings: settings,
+            owner_user_id: ($("pvPresetOwner").value || "").trim() || null,
+            is_default: $("pvPresetDefault").checked,
+            enabled: true,
+          }),
+        }));
+        presetForm.reset();
+        pvShow("✅ پریست ذخیره شد.", "ok");
+        await pvLoadPresets();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { if (btn) btn.disabled = false; }
+    });
+  }
+
+  var presetsWrap = $("pvPresetsWrap");
+  if (presetsWrap) {
+    presetsWrap.addEventListener("click", async function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var defId = target.getAttribute("data-pv-preset-default");
+      var toggleId = target.getAttribute("data-pv-preset-toggle");
+      var deleteId = target.getAttribute("data-pv-preset-delete");
+      var tr = target.closest ? target.closest("tr") : null;
+      target.disabled = true;
+      try {
+        if (defId) {
+          var isDefault = tr && tr.textContent.indexOf("پیش‌فرض") !== -1;
+          await readJson(await apiFetch("/api/private/presets/" + encodeURIComponent(defId), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ is_default: !isDefault }),
+          }));
+          pvShow("✅ پریست پیش‌فرض به‌روزرسانی شد.", "ok");
+        } else if (toggleId) {
+          var on = tr && tr.querySelector(".badge.on");
+          await readJson(await apiFetch("/api/private/presets/" + encodeURIComponent(toggleId), {
+            method: "PATCH",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ enabled: !on }),
+          }));
+          pvShow("✅ وضعیت پریست به‌روزرسانی شد.", "ok");
+        } else if (deleteId) {
+          if (!window.confirm("این پریست حذف شود؟")) { target.disabled = false; return; }
+          await readJson(await apiFetch("/api/private/presets/" + encodeURIComponent(deleteId), { method: "DELETE" }));
+          pvShow("✅ پریست حذف شد.", "ok");
+        } else {
+          target.disabled = false;
+          return;
+        }
+        await pvLoadPresets();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { target.disabled = false; }
+    });
+  }
+
+  var cookiesForm = $("pvCookiesForm");
+  if (cookiesForm) {
+    cookiesForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      var content = ($("pvCookiesContent").value || "").trim();
+      if (!content) { pvShow("محتوای کوکی را بچسبانید.", "err"); return; }
+      var btn = cookiesForm.querySelector("button[type='submit']");
+      if (btn) btn.disabled = true;
+      try {
+        var data = await readJson(await apiFetch("/api/private/cookies", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ content: content }),
+        }));
+        pvShow("✅ کوکی ذخیره شد (" + (data.lines || "?") + " خط).", "ok");
+        cookiesForm.reset();
+        await pvLoadCookies();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { if (btn) btn.disabled = false; }
+    });
+  }
+
+  /* Downloader plugins */
+  var harvestBtn = $("pvHarvestBtn");
+  if (harvestBtn) {
+    harvestBtn.addEventListener("click", async function () {
+      harvestBtn.disabled = true;
+      try {
+        await readJson(await apiFetch("/api/private/cookies/harvest", { method: "POST" }));
+        pvShow("🔓 پنجرهٔ مرورگر باز شد؛ وارد اکانت یوتیوب شو.", "ok");
+        await pvLoadPlugins();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { harvestBtn.disabled = false; }
+    });
+  }
+  var harvestRefresh = $("pvHarvestRefresh");
+  if (harvestRefresh) {
+    harvestRefresh.addEventListener("click", function () { pvLoadPlugins(); });
+  }
+  var installPotBtn = $("pvInstallPotBtn");
+  if (installPotBtn) {
+    installPotBtn.addEventListener("click", async function () {
+      installPotBtn.disabled = true;
+      try {
+        var data = await readJson(await apiFetch("/api/private/plugins/install-pot", { method: "POST" }));
+        pvShow("✅ " + (data.message || "افزونهٔ POT نصب شد."), "ok");
+        await pvLoadPlugins();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { installPotBtn.disabled = false; }
+    });
+  }
+  var savePotBtn = $("pvSavePotBtn");
+  if (savePotBtn) {
+    savePotBtn.addEventListener("click", async function () {
+      savePotBtn.disabled = true;
+      try {
+        await readJson(await apiFetch("/api/private/plugins/pot-provider", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ url: $("pvPotUrl").value, script: $("pvPotScript").value }),
+        }));
+        pvShow("✅ تنظیمات provider ذخیره شد.", "ok");
+        await pvLoadPlugins();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { savePotBtn.disabled = false; }
+    });
+  }
+  var potStartBtn = $("pvPotStartBtn");
+  if (potStartBtn) {
+    potStartBtn.addEventListener("click", async function () {
+      potStartBtn.disabled = true;
+      try {
+        var data = await readJson(await apiFetch("/api/private/plugins/pot-server/start", { method: "POST" }));
+        pvShow((data.ok ? "✅ " : "⚠️ ") + (data.message || "سرور provider"), data.ok ? "ok" : "err");
+        await pvLoadPlugins();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { potStartBtn.disabled = false; }
+    });
+  }
+  var potStopBtn = $("pvPotStopBtn");
+  if (potStopBtn) {
+    potStopBtn.addEventListener("click", async function () {
+      potStopBtn.disabled = true;
+      try {
+        var data = await readJson(await apiFetch("/api/private/plugins/pot-server/stop", { method: "POST" }));
+        pvShow((data.ok ? "✅ " : "⚠️ ") + (data.message || "سرور provider"), data.ok ? "ok" : "err");
+        await pvLoadPlugins();
+      } catch (err) {
+        pvShow("❌ " + err.message, "err");
+      } finally { potStopBtn.disabled = false; }
+    });
+  }
+
+  /* Initial render */
+  dlRenderAll(DL_INITIAL);
+  pvLoadPresets();
+  pvLoadCookies();
+  pvLoadPlugins();
+</script>

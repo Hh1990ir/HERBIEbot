@@ -1,0 +1,165 @@
+<!-- Downloader status -->
+<div class="card">
+  <h2>🧰 وضعیت دانلودر</h2>
+  <p class="muted">وضعیت واقعی ابزارهای دانلود (yt-dlp / ffmpeg / کوکی / موتور JS). هیچ‌کدام هرگز جعلی گزارش نمی‌شود.</p>
+  <div id="pvDownloaderStatus" class="muted" style="font-size:0.85rem;">در حال بررسی…</div>
+</div>
+
+<!-- Download queue management -->
+<div class="card" id="pvQueueCard" data-jump="🎛 مدیریت صف دانلود">
+  <h2>🎛 مدیریت صف دانلود</h2>
+  <p class="muted">
+    صف کامل دانلودها این‌جاست: هر درخواست (کاربر + منبع) و فایل‌هایش با وضعیت واقعی. می‌توانی
+    کل یک درخواست را لغو کنی، یک فایل را جدا لغو کنی، یا فایل‌های ناموفق را دوباره به صف دانلود
+    بفرستی. «ارسال‌شده» فقط با فایل نتیجهٔ واقعی پل تأیید می‌شود؛ «در صف» یا «در حال دانلود»
+    یعنی هنوز ارسال نشده.
+  </p>
+  <div class="actions" style="margin-bottom:10px; flex-wrap:wrap;">
+    <button type="button" class="btn btn-outline" onclick="pvReconcile(this)">🔄 بررسی نتیجهٔ ارسال‌ها</button>
+    <button type="button" class="btn btn-outline" onclick="pvLoadQueue()">🔄 به‌روزرسانی صف</button>
+  </div>
+  <div class="form-row" style="flex-wrap:wrap;gap:10px;align-items:flex-end;">
+    <div class="field" style="flex:1.2;min-width:200px;">
+      <label for="pvQueueStatus">وضعیت درخواست</label>
+      <select id="pvQueueStatus" onchange="pvLoadQueue()">
+        <option value="">همه</option>
+        <option value="active">در جریان (منتظر کاربر / در حال دانلود)</option>
+        <option value="awaiting_kind">منتظر انتخاب نوع</option>
+        <option value="awaiting_range">منتظر انتخاب بازه</option>
+        <option value="awaiting_count">منتظر انتخاب تعداد</option>
+        <option value="awaiting_selection">منتظر انتخاب پست</option>
+        <option value="awaiting_quality">منتظر انتخاب کیفیت</option>
+        <option value="awaiting_language">منتظر زبان</option>
+        <option value="awaiting_header">منتظر پیام لینک</option>
+        <option value="awaiting_destination">منتظر مقصد</option>
+        <option value="awaiting_tag">منتظر تگ</option>
+        <option value="downloading">در حال دانلود</option>
+        <option value="queued">در صف ارسال</option>
+        <option value="failed">ناموفق</option>
+        <option value="cancelled">لغو‌شده</option>
+      </select>
+    </div>
+    <div class="field" style="flex:1;min-width:170px;">
+      <label for="pvQueueItemStatus">وضعیت فایل</label>
+      <select id="pvQueueItemStatus" onchange="pvLoadQueue()">
+        <option value="">همه</option>
+        <option value="active">فعال (قابل لغو)</option>
+        <option value="pending">در نوبت</option>
+        <option value="downloading">در حال دانلود</option>
+        <option value="downloaded">دانلود شد</option>
+        <option value="queued">در صف ارسال</option>
+        <option value="uploading">در حال ارسال</option>
+        <option value="retrying">تلاش دوباره</option>
+        <option value="sent">ارسال‌شده</option>
+        <option value="failed">ناموفق</option>
+        <option value="cancelled">لغو‌شده</option>
+      </select>
+    </div>
+    <div class="field" style="flex:1.6;min-width:190px;">
+      <label for="pvQueueUser">کاربر (شناسه)</label>
+      <input id="pvQueueUser" dir="ltr" placeholder="user_id" oninput="pvQueueUserDebounced()">
+    </div>
+  </div>
+  <div id="pvQueueInfo" class="muted" style="margin:10px 0;"></div>
+  <h3 style="font-size:.95rem;margin:10px 0 4px;">درخواست‌های دانلود</h3>
+  <div id="pvQueueRequestsWrap" class="table-wrap">در حال بارگذاری…</div>
+  <h3 style="font-size:.95rem;margin:16px 0 4px;">فایل‌های دانلود</h3>
+  <div id="pvDownloadsWrap" class="table-wrap">در حال بارگذاری…</div>
+</div>
+
+<!-- Ready list: saved presets -->
+<div class="card" data-jump="⭐ لیست آماده و پریست‌های دانلود">
+  <h2>⭐ لیست آماده و پریست‌های دانلود</h2>
+  <p class="muted">
+    یک «دستور آماده» بساز (منبع + تعداد + کیفیت + زبان + تگ). کاربر فقط نام پریست را در چت
+    می‌فرستد (یا «دانلود ۱») و ربات بدون پرسیدن منو، همه را با همان تنظیمات دانلود می‌کند.
+    اگر یک پریست را «پیش‌فرض» کنی، وقتی کاربر چند لینک را یک‌جا بفرستد همه با تنظیمات آن دانلود می‌شوند.
+  </p>
+  <form id="pvPresetForm" class="form-row" style="flex-wrap:wrap;gap:10px;">
+    <div class="field" style="flex:1.4;">
+      <label for="pvPresetName">نام پریست</label>
+      <input id="pvPresetName" placeholder="مثلاً: شورت‌های کانال من" required>
+    </div>
+    <div class="field" style="flex:2;">
+      <label for="pvPresetSource">منبع (لینک/نام کانال — برای پریست «تنظیمات» خالی بگذار)</label>
+      <input id="pvPresetSource" dir="ltr" placeholder="https://youtube.com/@channel">
+    </div>
+    <div class="field" style="flex:0.8;">
+      <label for="pvPresetCount">تعداد/بازه</label>
+      <input id="pvPresetCount" placeholder="5 یا همه">
+    </div>
+    <div class="field" style="flex:1;">
+      <label for="pvPresetQuality">کیفیت</label>
+      <input id="pvPresetQuality" placeholder="best / 1080 / 720 / audio">
+    </div>
+    <div class="field" style="flex:1;">
+      <label for="pvPresetLang">زبان کپشن</label>
+      <input id="pvPresetLang" placeholder="fa / en / off">
+    </div>
+    <div class="field" style="flex:1;">
+      <label for="pvPresetTag">تگ (اختیاری)</label>
+      <input id="pvPresetTag" placeholder="متن تگ">
+    </div>
+    <div class="field" style="flex:0.9;">
+      <label for="pvPresetParts">پارت (اختیاری)</label>
+      <input id="pvPresetParts" placeholder="auto / 15m / 18mb">
+    </div>
+    <div class="field" style="flex:1.4;">
+      <label for="pvPresetOwner">برای کاربر (اختیاری)</label>
+      <input id="pvPresetOwner" dir="ltr" placeholder="user_id — خالی = عمومی">
+    </div>
+    <div class="field" style="flex:0.7;align-self:flex-end;">
+      <label><input type="checkbox" id="pvPresetDefault"> پیش‌فرض</label>
+    </div>
+    <button type="submit" class="btn" style="align-self:flex-end;">➕ ثبت پریست</button>
+  </form>
+  <div id="pvPresetsWrap" class="table-wrap" style="margin-top:14px;">در حال بارگذاری…</div>
+</div>
+
+<!-- YouTube cookies -->
+<div class="card" data-jump="🍪 کوکی یوتیوب">
+  <h2>🍪 کوکی یوتیوب (رفع خطای «تأیید ربات»)</h2>
+  <p class="muted">
+    اگر یوتیوب پیام «Sign in to confirm you're not a bot» یا خطای ۴۰۳ می‌دهد، یک فایل
+    <code>cookies.txt</code> (فرمت Netscape) از یک مرورگرِ وارد‌شده استخراج و این‌جا بچسبان.
+    این واقعی‌ترین راه عبور از محدودیت سمت یوتیوب است؛ بدون آن، ربات هم می‌تواند از مرورگر
+    نصب‌شده روی سرور به‌صورت خودکار کوکی بردارد.
+  </p>
+  <div id="pvCookiesStatus" class="muted" style="margin-bottom:10px;">در حال بررسی…</div>
+  <form id="pvCookiesForm">
+    <div class="field">
+      <label for="pvCookiesContent">محتوای cookies.txt</label>
+      <textarea id="pvCookiesContent" rows="5" dir="ltr" placeholder="# Netscape HTTP Cookie File&#10;.youtube.com	TRUE	/	TRUE	...	NAME	VALUE"></textarea>
+    </div>
+    <button type="submit" class="btn">💾 ذخیرهٔ کوکی</button>
+  </form>
+</div>
+
+<!-- Downloader plugins (backends + YouTube auth) -->
+<div class="card" data-jump="🧩 افزونه‌های دانلودر">
+  <h2>🧩 افزونه‌های دانلودر (رفع قطعی خطای «تأیید ربات» یوتیوب)</h2>
+  <p class="muted">
+    افزونه‌ها به ترتیب اولویت اجرا می‌شوند. برای عبور از دیوار ربات یوتیوب یا
+    <b>یک‌بار در پنجرهٔ «ورود به یوتیوب» وارد اکانت شو</b> (کوکی ذخیره می‌شود)، یا افزونهٔ
+    <code>POT Provider</code> (bgutil) را نصب و سرور محلی‌اش را روشن کن.
+    هیچ‌کدام اجباری نیست و وضعیت هر افزونه واقعی گزارش می‌شود.
+  </p>
+  <div id="pvPluginsWrap" class="muted" style="margin-bottom:10px;">در حال بررسی…</div>
+  <div style="display:flex;flex-wrap:wrap;gap:8px;align-items:flex-end;margin-bottom:10px;">
+    <button type="button" id="pvHarvestBtn" class="btn">🔓 ورود به یوتیوب و برداشت کوکی</button>
+    <button type="button" id="pvInstallPotBtn" class="btn btn-outline">⬇️ نصب افزونهٔ POT</button>
+    <button type="button" id="pvPotStartBtn" class="btn btn-outline">▶️ روشن کردن سرور provider</button>
+    <button type="button" id="pvPotStopBtn" class="btn btn-sm btn-outline">⏹️ خاموش کردن</button>
+    <button type="button" id="pvHarvestRefresh" class="btn btn-sm btn-outline">↻ به‌روزرسانی وضعیت</button>
+  </div>
+  <div id="pvHarvestStatus" class="muted" style="margin-bottom:10px;"></div>
+  <div class="field">
+    <label for="pvPotUrl">آدرس سرور provider توکن PO (bgutil HTTP) — پیش‌فرض http://127.0.0.1:4416</label>
+    <input type="text" id="pvPotUrl" dir="ltr" placeholder="http://127.0.0.1:4416">
+  </div>
+  <div class="field">
+    <label for="pvPotScript">یا مسیر اسکریپت provider (bgutil script)</label>
+    <input type="text" id="pvPotScript" dir="ltr" placeholder="...\server\build\generate_once.js">
+  </div>
+  <button type="button" id="pvSavePotBtn" class="btn">💾 ذخیرهٔ provider</button>
+</div>
