@@ -73,6 +73,7 @@ PV_MENU_STATUSES = (
     "awaiting_quality",
     "awaiting_ratio",
     "awaiting_parts",
+    "awaiting_part_gap",
     "awaiting_language",
     "awaiting_caption_length",
     "awaiting_header",
@@ -1278,6 +1279,18 @@ def _parts_menu_text() -> str:
         "۳) بر اساس حجم — مثال: «18 مگ»\n"
         f"شماره، یا مستقیم مثل «10 دقیقه» / «18 مگ» / «خودکار» را بفرست "
         f"(هر پارت همیشه زیر {cap} مگ نگه داشته می‌شود). برای لغو «لغو»."
+    )
+
+
+def _part_gap_menu_text() -> str:
+    return (
+        "↕️ چقدر بین پیام پارت («📦 پارت i از N») و کپشن/تگ فاصله بگذارم؟ "
+        "(تعداد خط خالی)\n"
+        "۰) بدون خط خالی (چسبیده)\n"
+        "۱) یک خط خالی\n"
+        "۲) دو خط خالی\n"
+        "۳) سه خط خالی\n"
+        "عدد ۰ تا ۳ را بفرست. برای لغو «لغو»."
     )
 
 
@@ -3084,6 +3097,8 @@ async def _handle_download_menu_step(
             return (_ratio_menu_text(), "download_ratio_menu")
         if status == "awaiting_parts":
             return (_parts_menu_text(), "download_parts_menu")
+        if status == "awaiting_part_gap":
+            return (_part_gap_menu_text(), "download_part_gap_menu")
         if status == "awaiting_language":
             return (_language_menu_text(), "download_language_menu")
         if status == "awaiting_caption_length":
@@ -3469,9 +3484,20 @@ async def _handle_download_menu_step(
             request.entries["part_minutes"] = parts["part_minutes"]
         if parts.get("part_mb"):
             request.entries["part_mb"] = parts["part_mb"]
+        # Ask how much space to leave around the «📦 پارت i از N» note.
         _record_stage(request)
-        request.status = "awaiting_language"
-        return (_language_menu_text(), "download_language_menu")
+        request.status = "awaiting_part_gap"
+        return (_part_gap_menu_text(), "download_part_gap_menu")
+    if request.status == "awaiting_part_gap":
+        blank = _resolve_blank_lines(text)
+        if blank is None:
+            return (
+                "یک عدد بین ۰ تا ۳ بفرست (تعداد خط خالی بین پیام پارت و کپشن/تگ).",
+                "download_part_gap_invalid",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["part_gap"] = blank + 1
+        return _goto_language()
     if request.status == "awaiting_language":
         lang = _match_option(text, pv_downloader.LANGUAGE_OPTIONS)
         if not lang and _is_skip(text):
@@ -3592,6 +3618,7 @@ _DOWNLOAD_MENU_INVALID_INTENTS = frozenset({
     "download_quality_invalid",
     "download_ratio_invalid",
     "download_parts_invalid",
+    "download_part_gap_invalid",
     "download_language_invalid",
     "download_header_invalid",
     "download_destination_invalid",

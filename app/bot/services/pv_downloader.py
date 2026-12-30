@@ -2868,37 +2868,45 @@ def _queue_file(
     )
 
 
-def _part_caption(base_caption: str, index: int, total: int, tag: str = "", gap: int = 2) -> str:
+def _part_caption(
+    base_caption: str,
+    index: int,
+    total: int,
+    tag: str = "",
+    gap: int = 2,
+    part_gap: Optional[int] = None,
+) -> str:
     """Build a file caption in order: base caption, then «پارت i از N», then tag.
 
     The user's tag always stays last; the «پارت» note sits between the caption
     and the tag so a split post reads caption → part → tag.  ``gap`` sets the
     number of line breaks before the tag (the user's chosen spacing).
+
+    ``part_gap`` (also a number of line breaks) is the spacing the user chose
+    **around the part note** — between the caption and the note, and between the
+    note and the tag (a single value keeps the note evenly separated from both).
+    When it is ``None`` the tag gap ``gap`` is reused, which keeps the historic
+    ``\\n\\n`` behaviour.
     """
 
     head = str(base_caption or "").strip()
     if total > 1:
+        sep = part_gap if part_gap is not None else gap
+        sep = max(1, int(sep))
         note = f"📦 پارت {index} از {total}"
-        head = f"{head}\n\n{note}" if head else note
+        head = f"{head}{chr(10) * sep}{note}" if head else note
+        return _join_with_gap(head, tag, sep)
     return _join_with_gap(head, tag, gap)
 
 
-def _queue_parts(
-    item: PvDownloadItem,
-    destination: Optional[Dict[str, Any]],
+def _part_records(
     parts: List[Dict[str, Any]],
     base_caption: str,
     tag: str = "",
     gap: int = 2,
+    part_gap: Optional[int] = None,
 ) -> List[Dict[str, Any]]:
-    """Queue one bridge file per part and return per-part queue records.
-
-    ``parts`` entries carry ``path``/``name``/``mime`` and optional ``index`` /
-    ``total`` (kept when re-sending only some parts).  Each part gets its own
-    outbox item so the bridge uploads them as separate file messages, and the
-    caption is built in order (caption → «پارت i از N» → tag); if a part already
-    carries a caption (a re-send) that exact caption is reused.
-    """
+    """Build a per-part record list (caption in order); queue nothing yet."""
 
     total = max(len(parts), max((int(p.get("total") or 0) for p in parts), default=0))
     records: List[Dict[str, Any]] = []
@@ -2906,14 +2914,8 @@ def _queue_parts(
         index = int(part.get("index") or position)
         part_total = int(part.get("total") or total or len(parts))
         stored_caption = str(part.get("caption") or "").strip()
-        caption = stored_caption or _part_caption(base_caption, index, part_total, tag, gap)
-        queued = _queue_file(
-            item,
-            caption,
-            destination,
-            path=part.get("path"),
-            name=part.get("name"),
-            mime=part.get("mime"),
+        caption = stored_caption or _part_caption(
+            base_caption, index, part_total, tag, gap, part_gap
         )
         records.append(
             {
@@ -2923,11 +2925,80 @@ def _queue_parts(
                 "name": part.get("name"),
                 "mime": part.get("mime"),
                 "caption": caption,
-                "queued": bool(queued.get("queued")),
-                "outbox_id": str(queued.get("id")) if queued.get("id") else None,
-                "error": queued.get("error"),
+                "ok": bool(part.get("ok")),
+                "queued": False,
+                "outbox_id": None,
+                "error": None,
             }
         )
+    return records
+
+
+def _queue_one_part(
+    item: PvDownloadItem,
+    destination: Optional[Dict[str, Any]],
+    part: Dict[str, Any],
+) -> Dict[str, Any]:
+    """Queue a single part record (its caption/path are already resolved)."""
+
+    return _queue_file(
+        item,
+        str(part.get("caption") or ""),
+        destination,
+        path=part.get("path"),
+        name=part.get("name"),
+        mime=part.get("mime"),
+    )
+
+
+def _queue_next_pending_part(
+    item: PvDownloadItem,
+    destination: Optional[Dict[str, Any]],
+    parts: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Queue the first not-yet-confirmed, not-yet-queued part. Returns it.
+
+    This is the heart of chained part sending: exactly one part is queued at a
+    time, and the next part is queued only after the previous one is confirmed
+    by a real bridge result (see ``reconcile_download_items``).
+    """
+
+    for part in parts:
+        if not isinstance(part, dict) or part.get("ok") or part.get("outbox_id"):
+            continue
+        queued = _queue_one_part(item, destination, part)
+        part["queued"] = bool(queued.get("queued"))
+        part["outbox_id"] = str(queued.get("id")) if queued.get("id") else None
+        part["error"] = queued.get("error")
+        return part
+    return None
+
+
+def _queue_parts(
+    item: PvDownloadItem,
+    destination: Optional[Dict[str, Any]],
+    parts: List[Dict[str, Any]],
+    base_caption: str,
+    tag: str = "",
+    gap: int = 2,
+    part_gap: Optional[int] = None,
+) -> List[Dict[str, Any]]:
+    """Build per-part records and queue **only the first** part now.
+
+    ``parts`` entries carry ``path``/``name``/``mime`` and optional ``index`` /
+    ``total`` (kept when re-sending only some parts).  Each part gets its own
+    outbox item so the bridge uploads them as separate file messages, and the
+    caption is built in order (caption → «پارت i از N» → tag); if a part already
+    carries a caption (a re-send) that exact caption is reused.
+
+    Chained sending: only the lowest-index not-yet-confirmed part is written to
+    the bridge outbox here.  The next part is queued later, once the previous one
+    is confirmed sent with a real ``ok=true`` result, so part N+1 is never
+    uploaded before part N is delivered.
+    """
+
+    records = _part_records(parts, base_caption, tag, gap, part_gap)
+    _queue_next_pending_part(item, destination, records)
     return records
 
 
@@ -3022,6 +3093,13 @@ async def process_download_queue(
             tag_gap = int((request.entries or {}).get("tag_gap") or 2)
         except (TypeError, ValueError):
             tag_gap = 2
+        part_gap_raw = (request.entries or {}).get("part_gap")
+        try:
+            part_gap = int(part_gap_raw) if part_gap_raw is not None else None
+        except (TypeError, ValueError):
+            part_gap = None
+        if part_gap is not None:
+            part_gap = max(1, min(4, part_gap))
         part_mode = str((request.entries or {}).get("part_mode") or "auto")
         part_minutes = (request.entries or {}).get("part_minutes")
         part_mb = (request.entries or {}).get("part_mb")
@@ -3073,7 +3151,8 @@ async def process_download_queue(
                     if tag and resend_base.endswith(tag):
                         resend_base = resend_base[: -len(tag)].rstrip()
                 queued_parts = _queue_parts(
-                    item, destination, payload, resend_base, tag=tag, gap=tag_gap
+                    item, destination, payload, resend_base, tag=tag, gap=tag_gap,
+                    part_gap=part_gap,
                 )
             else:
                 item.status = "downloading"
@@ -3214,15 +3293,24 @@ async def process_download_queue(
                 if header_enabled:
                     _queue_header(item, destination)
                 queued_parts = _queue_parts(
-                    item, destination, parts_payload, base_caption, tag=tag_text, gap=tag_gap
+                    item, destination, parts_payload, base_caption, tag=tag_text,
+                    gap=tag_gap, part_gap=part_gap,
                 )
             # A cancel may have arrived while we were splitting/queueing; never
             # mark a cancelled item as queued.
             if await _item_is_cancelled(db, item):
                 continue
-            all_queued = bool(queued_parts) and all(p.get("queued") for p in queued_parts)
+            # Chained sending: only the first not-yet-confirmed part is queued
+            # now, so "queued" means that leading part was written to the bridge
+            # outbox.  The remaining parts are queued one-by-one by
+            # ``reconcile_download_items`` as each earlier part is confirmed.
+            lead_part = next(
+                (p for p in queued_parts if isinstance(p, dict) and not p.get("ok")),
+                None,
+            )
+            all_queued = bool(lead_part) and bool(lead_part.get("queued"))
             if all_queued:
-                item.outbox_item_id = str(queued_parts[0].get("outbox_id") or "")
+                item.outbox_item_id = str(lead_part.get("outbox_id") or "")
                 item.status = "queued"
                 item.error = None
                 new_detail = _item_detail(item)
@@ -3434,31 +3522,59 @@ async def reconcile_download_items(
     request_ids = set()
     for item in items:
         detail = _item_detail(item)
-        parts = detail.get("parts") if isinstance(detail.get("parts"), list) else None
+        raw_parts = detail.get("parts") if isinstance(detail.get("parts"), list) else None
+        # Work on fresh copies of the part dicts so mutating them (as parts are
+        # confirmed/queued one-by-one) produces a genuinely different
+        # ``result_detail`` value that SQLAlchemy will actually persist — a
+        # shallow copy sharing the nested dicts would compare equal and the
+        # advance would be silently dropped.
+        parts = (
+            [dict(p) if isinstance(p, dict) else p for p in raw_parts]
+            if raw_parts
+            else None
+        )
         if parts:
-            # A split item is sent only when EVERY part has a real ok result.
+            # Chained part sending: only one part is queued at a time.  A part
+            # is confirmed by a real bridge ``ok=true`` result; the next part is
+            # queued the moment the previous one is confirmed, so part N+1 is
+            # never uploaded before part N is delivered.
+            request = await db.get(PvDownloadRequest, item.request_id)
+            destination = _request_destination(request) if request is not None else None
             pending = False
             failed_error: Optional[str] = None
+            advanced = False
             for part in parts:
                 if not isinstance(part, dict) or part.get("ok"):
                     continue
                 oid = str(part.get("outbox_id") or "")
                 if not oid:
-                    failed_error = failed_error or str(
-                        part.get("error") or "ارسال یک پارت از پل ناموفق بود."
-                    )
-                    continue
+                    # Not queued yet: an earlier part is still awaiting its
+                    # result, so wait rather than queue ahead.
+                    pending = True
+                    break
                 result = bridge_service.read_outbox_result(oid)
                 if not isinstance(result, dict):
                     pending = True
-                    continue
-                if result.get("ok"):
-                    part["ok"] = True
-                    part["mid"] = result.get("mid")
-                else:
-                    failed_error = failed_error or str(
+                    break
+                if not result.get("ok"):
+                    failed_error = str(
                         result.get("error") or "ارسال یک پارت از پل ناموفق بود."
                     )
+                    break
+                # This part is confirmed: release it and queue the next one.
+                part["ok"] = True
+                part["mid"] = result.get("mid")
+                part["outbox_id"] = None
+                part["queued"] = False
+                advanced = True
+                nxt = _queue_next_pending_part(item, destination, parts)
+                if nxt is not None and not nxt.get("outbox_id"):
+                    failed_error = str(
+                        nxt.get("error") or "نوشتن صف ارسال پارت بعدی ناموفق بود."
+                    )
+                elif nxt is not None:
+                    pending = True
+                break
             item.result_detail = {**detail, "parts": parts}
             if failed_error:
                 if _schedule_retry(item, failed_error, resend=True):
@@ -3470,6 +3586,11 @@ async def reconcile_download_items(
                 changed += 1
                 continue
             if pending:
+                # Persist the advance (a part got confirmed / the next queued)
+                # but the item is not finished yet.
+                if advanced:
+                    request_ids.add(item.request_id)
+                    changed += 1
                 continue
             item.status = "sent"
             item.sent_at = _now()

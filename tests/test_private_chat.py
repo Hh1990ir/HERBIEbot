@@ -1894,12 +1894,18 @@ def test_pv_download_long_parts_flow_and_reconcile(tmp_path, monkeypatch, db_fac
             await db.commit()
             assert intent == "download_parts_menu" and req.status == "awaiting_parts"
 
-            # Choose MB sizing -> caption language.
+            # Choose MB sizing -> the part-gap question (spacing around the part note).
             _, intent = await pv._handle_download_menu(db, contact, req, "18 مگ")
             await db.commit()
-            assert intent == "download_language_menu"
+            assert intent == "download_part_gap_menu" and req.status == "awaiting_part_gap"
             assert (req.entries or {}).get("part_mode") == "mb"
             assert (req.entries or {}).get("part_mb") == 18.0
+
+            # Part gap -> caption language.
+            _, intent = await pv._handle_download_menu(db, contact, req, "۲")
+            await db.commit()
+            assert intent == "download_language_menu"
+            assert (req.entries or {}).get("part_gap") == 3
 
             await pv._handle_download_menu(db, contact, req, "رد کردن")  # skip caption
             _, intent = await pv._handle_download_menu(db, contact, req, "نه")  # no header
@@ -1929,20 +1935,29 @@ def test_pv_download_long_parts_flow_and_reconcile(tmp_path, monkeypatch, db_fac
             assert item.status == "queued"
             parts = (item.result_detail or {}).get("parts")
             assert isinstance(parts, list) and len(parts) == 2
-            assert all(p.get("outbox_id") for p in parts)
+            # Chained sending: only the FIRST part is queued now.
+            assert parts[0].get("outbox_id")
+            assert not parts[1].get("outbox_id")
+            assert not parts[1].get("queued")
             file_items = [o for o in bridge_service.read_outbox_items() if o.get("kind") == "file"]
-            assert len(file_items) == 2
+            assert len(file_items) == 1
             assert all(o.get("media_path") for o in file_items)
+            first_outbox_id = parts[0]["outbox_id"]
 
-            # A single confirmed part is NOT enough: the item stays queued.
+            # Confirming part 1 queues part 2 (and never more than one at a time).
             bridge_service.write_outbox_result(
-                {"id": parts[0]["outbox_id"], "ok": True, "mid": "1", "kind": "file"}
+                {"id": first_outbox_id, "ok": True, "mid": "1", "kind": "file"}
             )
             changed = await pv_downloader.reconcile_download_items(db, commit=True)
             await db.refresh(item)
-            assert changed == 0 and item.status == "queued"
+            assert changed == 1 and item.status == "queued"
+            parts = (item.result_detail or {}).get("parts")
+            assert parts[0].get("ok") is True
+            assert parts[1].get("outbox_id")
+            file_items = [o for o in bridge_service.read_outbox_items() if o.get("kind") == "file"]
+            assert len(file_items) == 2
 
-            # Only after every part has a real ok result is it marked sent.
+            # Only after the second part also has a real ok result is it sent.
             bridge_service.write_outbox_result(
                 {"id": parts[1]["outbox_id"], "ok": True, "mid": "2", "kind": "file"}
             )
@@ -2504,6 +2519,23 @@ def test_pv_part_caption_order_caption_then_part_then_tag():
     assert pv_downloader._part_caption("کپشن", 1, 1, "#tag") == "کپشن\n\n#tag"
     # Tag only, no caption.
     assert pv_downloader._part_caption("", 1, 2, "#tag") == "📦 پارت 1 از 2\n\n#tag"
+
+
+def test_pv_part_caption_custom_part_gap():
+    from app.bot.services import pv_downloader
+
+    # part_gap=1 -> the note sits on the next line (no blank line) on both sides.
+    assert pv_downloader._part_caption("کپشن", 1, 2, "#تگ", gap=2, part_gap=1) == (
+        "کپشن\n📦 پارت 1 از 2\n#تگ"
+    )
+    # part_gap=3 -> two blank lines around the note.
+    assert pv_downloader._part_caption("کپشن", 2, 3, "#تگ", gap=2, part_gap=3) == (
+        "کپشن\n\n\n📦 پارت 2 از 3\n\n\n#تگ"
+    )
+    # A single (non-split) file ignores part_gap and keeps the caption → tag gap.
+    assert pv_downloader._part_caption("کپشن", 1, 1, "#تگ", gap=2, part_gap=3) == (
+        "کپشن\n\n#تگ"
+    )
 
 
 def test_pv_queue_parts_orders_caption_and_reuses_stored(tmp_path, monkeypatch):
