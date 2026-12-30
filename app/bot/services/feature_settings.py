@@ -82,6 +82,21 @@ DEFAULTS: Dict[str, Dict[str, Any]] = {
         "points": True,
         "ai": True,
     },
+    # Herby's in-group personality (Section 4.3): a preset plus an optional
+    # free-text persona written by the group owner.  ``enabled`` off restores the
+    # default neutral tone; the persona only changes wording, never behaviour.
+    "personality": {
+        "enabled": True,
+        "preset": "friendly",
+        "custom_text": "",
+    },
+    # «محرک» triggers (Section 4.4): a word in an inbound group message runs a
+    # bound capability (currently: an immediate reply/mention).  Editable from
+    # the dashboard; each item is {word, action, text, enabled}.
+    "triggers": {
+        "enabled": True,
+        "items": [],
+    },
 }
 
 

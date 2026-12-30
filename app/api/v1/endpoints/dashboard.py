@@ -103,7 +103,9 @@ from app.schemas.chatbot import (
     PvDownloadPresetUpdate,
     PvPotProviderUpdate,
     PvTokenUpdate,
+    PvAddonUpdate,
     SubscriptionAssign,
+    SubscriptionPricingUpdate,
 )
 from app.schemas.dashboard import (
     AiConfigUpdateRequest,
@@ -3863,6 +3865,13 @@ async def _subscriptions_overview(db: AsyncSession) -> Dict[str, Any]:
                 "token_remaining": remaining,
                 "token_balance": subscriptions_service.effective_token_balance(c),
                 "token_grant": subscriptions_service.token_grant(c),
+                "billing_mode": subscriptions_service.effective_billing_mode(c),
+                "billing_mode_explicit": getattr(c, "billing_mode", None),
+                "addons": subscriptions_service.effective_pv_addons(c),
+                "addon_overrides": {
+                    name: getattr(c, f"addon_{name}", None)
+                    for name in subscriptions_service.PV_ADDONS
+                },
             }
         )
 
@@ -3998,6 +4007,124 @@ async def api_subscriptions_assign_pv(
         "changed": changed,
         "message": f"پلن «{subscriptions_service.PV_PLANS[plan]['title_fa']}» برای {changed} کاربر پیوی ثبت شد.",
     }
+
+
+@router.post(
+    "/api/subscriptions/pv/addons",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_subscriptions_pv_addons(
+    request: Request,
+    payload: PvAddonUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Grant/revoke per-user downloader add-ons + set the usage mode (Section 2).
+
+    The four features detached from the downloader core (topic search, posting
+    to a repository, caption creation and posting to a specific repository target)
+    are stored per user; an admin can enable/disable each one after a fee without
+    changing the whole plan.  ``billing_mode`` picks the pay model (``plan`` =
+    ready presets/subscription, ``tokens`` = buy tokens).  Nothing else changes.
+    """
+
+    principal = _require_global_pv(request)
+    contacts = (await db.execute(select(PrivateChatContact))).scalars().all()
+    if payload.ids:
+        wanted = {str(i) for i in payload.ids}
+        contacts = [c for c in contacts if c.id in wanted or str(c.user_id) in wanted]
+    addons = payload.addons or {}
+    billing = payload.billing_mode
+    changed = 0
+    for contact in contacts:
+        result = await private_chat_service.set_contact_addons(
+            db,
+            contact.id,
+            addons=addons,
+            billing_mode=billing,
+            commit=False,
+        )
+        if result.get("ok"):
+            changed += 1
+    await audit_event(
+        db,
+        "subscriptions.pv_addons_updated",
+        actor=principal,
+        detail={
+            "targets": len(contacts),
+            "changed": changed,
+            "addons": {k: v for k, v in addons.items()},
+            "billing_mode": billing,
+        },
+        source="dashboard_subscriptions",
+    )
+    await db.commit()
+    return {
+        "ok": True,
+        "assigned": len(contacts),
+        "changed": changed,
+        "message": f"تنظیمات افزودنی/حالت مصرف برای {changed} کاربر پیوی ثبت شد.",
+    }
+
+
+@router.get(
+    "/api/subscriptions/pricing",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_subscriptions_pricing(request: Request, db: AsyncSession = Depends(get_db)):
+    """The current admin-editable rates (tokens per quality, add-on prices)."""
+
+    _require_global_pv(request)
+    row = await subscriptions_service.load_pricing(db)
+    payload = subscriptions_service.pricing_payload()
+    payload["addon_prices"] = getattr(row, "addon_prices", {}) or {}
+    payload["default_billing_mode"] = getattr(row, "default_billing_mode", "plan")
+    payload["updated_by"] = getattr(row, "updated_by", None)
+    await db.commit()
+    return payload
+
+
+@router.post(
+    "/api/subscriptions/pricing",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_subscriptions_pricing_update(
+    request: Request,
+    payload: SubscriptionPricingUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Persist admin-edited rates so the bot charges exactly what is shown.
+
+    Every rate the downloader uses (e.g. "each 1080 short costs 3 tokens") is
+    editable here.  Prices are validated/normalised by the service and applied
+    to the live in-memory pricing immediately.
+    """
+
+    principal = _require_global_pv(request)
+    row = await subscriptions_service.update_pricing(
+        db,
+        token_prices=payload.token_prices,
+        addon_prices=payload.addon_prices,
+        default_billing_mode=payload.default_billing_mode,
+        actor=principal,
+    )
+    await audit_event(
+        db,
+        "subscriptions.pricing_updated",
+        actor=principal,
+        detail={
+            "token_prices": payload.token_prices is not None,
+            "addon_prices": payload.addon_prices is not None,
+            "default_billing_mode": payload.default_billing_mode,
+        },
+        source="dashboard_subscriptions",
+    )
+    await db.commit()
+    result = subscriptions_service.pricing_payload()
+    result["addon_prices"] = getattr(row, "addon_prices", {}) or {}
+    result["default_billing_mode"] = getattr(row, "default_billing_mode", "plan")
+    result["updated_by"] = getattr(row, "updated_by", None)
+    result["message"] = "نرخ‌ها به‌روزرسانی شد."
+    return result
 
 
 # ---------------------------------------------------------------------------
@@ -4483,6 +4610,18 @@ async def api_update_feature_section(
         if "enabled" in updates:
             clean["enabled"] = bool(updates["enabled"])
         result = update_feature_settings(config, "calendar", clean)
+    elif section == "personality":
+        from app.bot.services.personality import clean_personality_update
+
+        result = update_feature_settings(
+            config, "personality", clean_personality_update(updates)
+        )
+    elif section == "triggers":
+        from app.bot.services.triggers import clean_triggers_update
+
+        result = update_feature_settings(
+            config, "triggers", clean_triggers_update(updates)
+        )
     else:
         result = update_feature_settings(config, section, updates)
 

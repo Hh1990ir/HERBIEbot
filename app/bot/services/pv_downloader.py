@@ -27,6 +27,7 @@ import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import quote_plus
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -118,6 +119,13 @@ LANGUAGE_OPTIONS: List[Tuple[str, str]] = [
     ("off", "بدون کپشن"),
 ]
 LANGUAGE_KEYS = [key for key, _ in LANGUAGE_OPTIONS]
+
+# Caption length choice (Section 4.1): a short one-liner or a richer caption.
+CAPTION_LENGTH_OPTIONS: List[Tuple[str, str]] = [
+    ("short", "✂️ کپشن کوتاه (یک جملهٔ موجز)"),
+    ("long", "📝 کپشن بلند (توضیح مفصل‌تر + ایموجی)"),
+]
+CAPTION_LENGTH_KEYS = [key for key, _ in CAPTION_LENGTH_OPTIONS]
 
 # Content-kind menu (shorts vs. long videos vs. everything).
 KIND_OPTIONS: List[Tuple[str, str]] = [
@@ -823,7 +831,24 @@ def _compact_entry(entry: Dict[str, Any], index: int) -> Optional[Dict[str, Any]
         "title": str(entry.get("title") or entry.get("id") or "بدون عنوان")[:300],
         "duration": duration,
         "is_short": _entry_is_short(entry),
+        # Popularity metadata (Section 3): a flat search/playlist result exposes
+        # view_count (and sometimes like/comment counts); kept so the topic
+        # search can sort by views/likes/comments and drop low-view items.
+        "channel": str(entry.get("channel") or entry.get("uploader") or "")[:200] or None,
+        "view_count": _opt_int(entry.get("view_count")),
+        "like_count": _opt_int(entry.get("like_count")),
+        "comment_count": _opt_int(entry.get("comment_count")),
+        "timestamp": _opt_int(entry.get("timestamp") or entry.get("release_timestamp")),
     }
+
+
+def _opt_int(value: Any) -> Optional[int]:
+    try:
+        if value is None:
+            return None
+        return int(value)
+    except (TypeError, ValueError):
+        return None
 
 
 async def probe(url: str, *, limit: Optional[int] = None) -> Dict[str, Any]:
@@ -1172,14 +1197,78 @@ async def probe_kind(
     return out
 
 
+# YouTube search-result filters (``sp`` URL parameter).  We build a real
+# ``results`` URL so a shorts topic search returns **only** Shorts (the Shorts
+# tab) and a long search returns videos, instead of a mixed relevance list.
+_YT_SP_SHORTS = "EgIYAQ%3D%3D"   # Type: Shorts
+_YT_SP_VIDEOS = "EgIAAQ%3D%3D"   # Type: Video
+
+# Popularity sort keys exposed to the topic-search flow (Section 3).
+SEARCH_SORTS = [
+    ("views", "👁 بیشترین بازدید"),
+    ("likes", "👍 بیشترین لایک"),
+    ("comments", "💬 بیشترین کامنت"),
+    ("newest", "🆕 جدیدترین"),
+    ("relevance", "🎯 مرتبط‌ترین"),
+]
+
+
+def _on_topic(title: str, query: str) -> bool:
+    """A cheap on-topic check: does the title share a query word?
+
+    YouTube search returns loosely related items; this drops a title that shares
+    no meaningful token with the query (kept only when the query has no usable
+    token, so behaviour never regresses to empty).
+    """
+
+    tokens = [
+        t for t in re.split(r"[\s\u200c\-–—_,.:;!?/\\|()\[\]{}«»\"']+", str(query or ""))
+        if len(t) >= 3
+    ]
+    if not tokens:
+        return True
+    haystack = str(title or "").casefold()
+    return any(t.casefold() in haystack for t in tokens)
+
+
+def _popularity(entry: Dict[str, Any], sort: str) -> float:
+    key = {"views": "view_count", "likes": "like_count", "comments": "comment_count"}.get(sort)
+    if key:
+        value = entry.get(key)
+        if value is None and sort in ("likes", "comments"):
+            # Likes/comments are frequently absent from a flat search result;
+            # fall back to view_count honestly rather than inventing numbers.
+            value = entry.get("view_count")
+        try:
+            return float(value or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    if sort == "newest":
+        try:
+            return float(entry.get("timestamp") or 0)
+        except (TypeError, ValueError):
+            return 0.0
+    return 0.0
+
+
 async def search(
-    query: str, *, limit: int = 8, kind: Optional[str] = None
+    query: str,
+    *,
+    limit: int = 8,
+    kind: Optional[str] = None,
+    sort: str = "relevance",
+    min_views: Optional[int] = None,
 ) -> Dict[str, Any]:
     """Search YouTube for the user's topic and return matching entries.
 
-    ``kind`` (``short``/``long``) filters the results so a topic search can
-    list only shorts or only long videos — YouTube's plain search returns a mix,
-    so more candidates than ``limit`` are fetched and then filtered down.
+    ``kind`` (``short``/``long``) restricts the search itself to the Shorts tab
+    (``sp=EgIYAQ``) or the plain video results, then filters again, so a shorts
+    request never returns a long video.  ``sort`` (``views``/``likes``/
+    ``comments``/``newest``/``relevance``) re-orders the candidates by the
+    popularity metadata YouTube exposes; low-view items are dropped when
+    ``min_views`` is set (or when sorting by popularity and enough candidates
+    exist).  Off-topic titles are filtered out.  Nothing is invented: a result
+    without a view count simply sorts last for popularity.
     """
 
     if not ytdlp_available():
@@ -1190,11 +1279,25 @@ async def search(
     key = str(kind or "").strip().casefold()
     if key not in ("short", "long"):
         key = ""
+    sort_key = str(sort or "relevance").strip().casefold()
+    if sort_key not in {s for s, _ in SEARCH_SORTS}:
+        sort_key = "relevance"
     want = max(1, min(int(limit or 8), 40))
-    # When filtering by kind, pull extra candidates so the filtered list is useful.
-    fetch = min(60, want * 4) if key else want
+    # Fetch extra candidates so filtering + popularity sorting still leaves a
+    # useful list (never fewer than the requested count when possible).
+    fetch = min(120, max(want * 4, 24))
+    if key == "short":
+        target = f"https://www.youtube.com/results?search_query={quote_plus(q)}&sp={_YT_SP_SHORTS}"
+    elif key == "long":
+        target = f"https://www.youtube.com/results?search_query={quote_plus(q)}&sp={_YT_SP_VIDEOS}"
+    else:
+        target = f"ytsearch{fetch}:{q}"
+    args = ["-J", "--flat-playlist"]
+    if key:
+        args += ["--playlist-end", str(fetch)]
+    args.append(target)
     code, out, err = await _run(
-        ["-J", "--flat-playlist", f"ytsearch{fetch}:{q}"],
+        args,
         timeout=90,
     )
     if code != 0 or not out.strip():
@@ -1217,6 +1320,26 @@ async def search(
             entries.append(compact)
     if key:
         entries = filter_entries_by_kind(entries, key)
+    # On-topic only: drop a title that shares no meaningful word with the query.
+    on_topic = [e for e in entries if _on_topic(e.get("title") or "", q)]
+    if on_topic:
+        entries = on_topic
+    # Popularity sort + low-view protection.
+    if sort_key in ("views", "likes", "comments", "newest"):
+        entries.sort(key=lambda e: _popularity(e, sort_key), reverse=True)
+        threshold = min_views
+        if threshold is None and sort_key in ("views", "likes", "comments"):
+            # Protect against low-view/低-like items only when there are clearly
+            # enough better candidates (never empty the list).
+            views = [int(e.get("view_count") or 0) for e in entries]
+            if len(views) > 4:
+                nonzero = sorted(v for v in views if v > 0)
+                if len(nonzero) > 4:
+                    threshold = nonzero[len(nonzero) // 5]  # ~20th percentile
+        if threshold:
+            filtered = [e for e in entries if int(e.get("view_count") or 0) >= int(threshold)]
+            if filtered:
+                entries = filtered
     entries = entries[:want]
     for i, entry in enumerate(entries, start=1):
         entry["index"] = i
@@ -1226,6 +1349,8 @@ async def search(
         "title": f"نتایج جستجو: {q}",
         "extractor": "ytsearch",
         "kind_filter": key or None,
+        "sort": sort_key,
+        "view_filter": bool(min_views) or sort_key in ("views", "likes", "comments"),
         "entries": entries,
     }
 
@@ -2031,6 +2156,78 @@ def compute_segment_seconds(
     return max(1.0, seg)
 
 
+# ---------------------------------------------------------------------------
+# Aspect-ratio conversion for shorts (Section 3)
+# ---------------------------------------------------------------------------
+# A Short is vertical (9:16); some users want the delivered clip re-framed to a
+# square or a landscape ratio.  This is a real ffmpeg crop (centred) + a
+# scale-to-even re-encode, applied to the downloaded file *before* the size
+# split.  ``original`` means no change (the default, so nothing is re-encoded).
+RATIO_OPTIONS: List[Tuple[str, str]] = [
+    ("original", "🎬 نسبت اصلی (بدون تغییر)"),
+    ("9:16", "📱 عمودی ۹:۱۶"),
+    ("1:1", "⬛ مربع ۱:۱"),
+    ("16:9", "🖥 افقی ۱۶:۹"),
+]
+RATIO_KEYS = [key for key, _ in RATIO_OPTIONS]
+_RATIO_VALUE = {"9:16": 9 / 16, "1:1": 1.0, "16:9": 16 / 9}
+
+
+async def apply_ratio(src: str, ratio: str) -> Dict[str, Any]:
+    """Re-frame a downloaded video to ``ratio`` (centred crop) via ffmpeg.
+
+    ``original``/empty returns the source unchanged.  Returns
+    ``{"ok": True, "path": ..., "file_name": ..., "size": ...}`` on success or
+    ``{"ok": False, "error": ...}``; a failure never breaks the download (the
+    caller keeps the original file).
+    """
+
+    key = str(ratio or "original").strip()
+    if key in ("", "original"):
+        return {"ok": True, "path": src, "unchanged": True}
+    value = _RATIO_VALUE.get(key)
+    if not value:
+        return {"ok": False, "error": "invalid_ratio", "message": "نسبت نامعتبر است."}
+    source = Path(str(src or ""))
+    if not source.exists():
+        return {"ok": False, "error": "missing_file", "message": "فایل مبدأ پیدا نشد."}
+    if not ffmpeg_available():
+        return {"ok": False, "error": "ffmpeg_unavailable", "message": "ffmpeg در دسترس نیست."}
+    out_path = source.with_name(f"{source.stem}-{key.replace(':', 'x')}{source.suffix}")
+    vf = (
+        f"crop=w='min(iw,ih*{value:.6f})':h='min(ih,iw/{value:.6f})',"
+        "scale=trunc(iw/2)*2:trunc(ih/2)*2"
+    )
+    code, _out, err = await _run_ffmpeg(
+        [
+            "-y", "-i", str(source),
+            "-vf", vf,
+            "-c:v", "libx264", "-preset", "veryfast", "-crf", "20",
+            "-c:a", "copy",
+            str(out_path),
+        ],
+        timeout=900,
+    )
+    if code != 0 or not out_path.exists() or out_path.stat().st_size <= 0:
+        try:
+            if out_path.exists():
+                out_path.unlink()
+        except Exception:  # noqa: BLE001
+            pass
+        return {
+            "ok": False,
+            "error": "ratio_failed",
+            "message": (err or "تبدیل نسبت ویدیو ناموفق بود.")[-300:],
+        }
+    return {
+        "ok": True,
+        "path": str(out_path),
+        "file_name": out_path.name,
+        "size": out_path.stat().st_size,
+        "ratio": key,
+    }
+
+
 async def _run_ffmpeg(args: List[str], *, timeout: int) -> Tuple[int, str, str]:
     exe = ffmpeg_path()
     if not exe:
@@ -2182,17 +2379,26 @@ async def generate_caption(
     subtitle_text: str = "",
     language: str = "fa",
     kind: str = "video",
+    length: str = "long",
 ) -> str:
-    """Produce a short caption for a downloaded post (honest on failure)."""
+    """Produce a caption for a downloaded post (honest on failure).
+
+    ``length`` is the user's choice: ``short`` -> a very brief one-liner,
+    ``long`` (default) -> a richer couple of sentences with emojis.
+    """
 
     if language == "off" or not getattr(engine, "enabled", False):
         return ""
     lang_label = {"fa": "فارسی", "en": "English", "orig": "زبان اصلی محتوا"}.get(language, "فارسی")
+    if str(length).strip().lower() == "short":
+        length_rule = "کپشن باید بسیار کوتاه و موجز باشد: فقط یک جمله و حداکثر یک یا دو ایموجی."
+    else:
+        length_rule = "کپشن باید دو جملهٔ جذاب باشد و چند ایموجی مرتبط داشته باشد (مثلاً 🎬🔥✨🎯)."
     prompt = (
-        f"یک کپشن کوتاه، جذاب و طبیعی به {lang_label} برای این پست "
+        f"یک کپشن جذاب و طبیعی به {lang_label} برای این پست "
         f"({'ویدیوی کوتاه (شورت)' if kind == 'short' else 'ویدیو'}) بنویس. "
-        "کپشن باید حتماً چند ایموجی مرتبط داشته باشد (مثلاً 🎬🔥✨🎯) و طبیعی به نظر برسد. "
-        "فقط متن کپشن را بنویس، بدون گیومه و بدون توضیح اضافه، حداکثر دو جمله.\n\n"
+        f"{length_rule} "
+        "فقط متن کپشن را بنویس، بدون گیومه و بدون توضیح اضافه.\n\n"
         f"عنوان: {str(title or '')[:300]}"
     )
     if subtitle_text:
@@ -2924,6 +3130,16 @@ async def process_download_queue(
                 item.title = str(result.get("title") or item.title or "")[:300]
                 if result.get("duration") is not None:
                     item.duration_seconds = float(result["duration"])
+                # Aspect-ratio conversion for a short (Section 3): a real ffmpeg
+                # re-frame, applied before the size split so the split acts on the
+                # final framing.  A failure keeps the original file (no dead end).
+                ratio = str((request.entries or {}).get("ratio") or "original").strip()
+                if ratio and ratio != "original":
+                    converted = await apply_ratio(item.file_path or "", ratio)
+                    if converted.get("ok") and not converted.get("unchanged"):
+                        item.file_path = converted.get("path")
+                        item.file_name = converted.get("file_name")
+                        item.size_bytes = converted.get("size")
                 actual_h = _as_int(result.get("height"))
                 if requested_h and actual_h and actual_h < requested_h:
                     under_quality.append(
@@ -2940,6 +3156,7 @@ async def process_download_queue(
                         subtitle_text=str(result.get("subtitle_text") or ""),
                         language=request.caption_lang or "fa",
                         kind="short" if item.is_short else "video",
+                        length=str((request.entries or {}).get("caption_length") or "long"),
                     )
                 tag_text = tag if caption_style != "none" else ""
                 # The stored caption keeps the tag, but each file's caption is

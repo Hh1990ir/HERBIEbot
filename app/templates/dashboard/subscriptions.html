@@ -122,6 +122,7 @@
           <th>وضعیت</th>
           <th>ویرایش سقف</th>
           <th>کیف پول توکن</th>
+          <th>افزودنی‌ها و حالت مصرف</th>
         </tr>
       </thead>
       <tbody id="subPvBody"></tbody>
@@ -129,6 +130,26 @@
   </div>
   <div id="subTokenPrices" class="sub-catalog"></div>
   <div id="subPvCatalog" class="sub-catalog"></div>
+</div>
+
+<!-- =========================== PRICING EDITOR =========================== -->
+<div class="card">
+  <h2>🪙 ویرایش نرخ‌ها (قیمت توکن و افزودنی‌ها)</h2>
+  <p class="muted">
+    اینجا همان نرخ‌هایی را که ربات واقعاً حساب می‌کند ویرایش می‌کنی. مثلاً اگر «هر
+    شورت ۱۰۸۰» را ۳ توکن بگذاری، از این پس ربات دقیقاً ۳ توکن بابت هر شورت ۱۰۸۰ کم
+    می‌کند. «ویدیوی بلند» به‌ازای هر پارت ارسالی حساب می‌شود.
+  </p>
+  <div id="subPricingEditor" class="sub-catalog"></div>
+  <div class="sub-bulk" style="margin-top:12px;">
+    <label class="muted">حالت مصرف پیش‌فرض کاربران تازه:</label>
+    <select id="subDefaultBilling">
+      <option value="plan">پلن اشتراک / پریست‌های آماده</option>
+      <option value="tokens">خرید توکن (پرداخت به‌ازای مصرف)</option>
+    </select>
+    <button type="button" class="btn" onclick="subSavePricing(this)">💾 ذخیرهٔ نرخ‌ها</button>
+    <button type="button" class="btn btn-outline" onclick="subResetPricing(this)">↺ بازگشت به نرخ پیش‌فرض</button>
+  </div>
 </div>
 
 {% endblock %}
@@ -243,8 +264,64 @@
       "</div></div>";
   }
 
-  function subTokenPriceHtml() {
-    var prices = SUBS.token_prices || [];
+  // Per-user add-ons + usage mode (Section 2).  Each add-on is a three-state
+  // select: «پیش‌فرض پلن» (NULL override) / فعال / غیرفعال.
+  function pvAddonsCell(c) {
+    var addons = SUBS.addons || [];
+    var eff = c.addons || {};
+    var ov = c.addon_overrides || {};
+    var id = escapeHtml(c.id);
+    var selects = addons.map(function (a) {
+      var raw = ov[a.key];
+      var state = (raw === null || raw === undefined) ? "" : (raw ? "on" : "off");
+      var effBadge = eff[a.key] ? "✅" : "⛔";
+      return "<div style='white-space:nowrap;margin-bottom:3px;'>" + effBadge + " " +
+        "<span style='font-size:.8rem;'>" + escapeHtml(a.label) + "</span> " +
+        "<select data-pv-addon='" + id + "' data-addon-key='" + escapeHtml(a.key) + "'>" +
+        "<option value=''" + (state === "" ? " selected" : "") + ">پیش‌فرض پلن</option>" +
+        "<option value='on'" + (state === "on" ? " selected" : "") + ">فعال</option>" +
+        "<option value='off'" + (state === "off" ? " selected" : "") + ">غیرفعال</option>" +
+        "</select></div>";
+    }).join("");
+    var modes = SUBS.billing_modes || [];
+    var bm = c.billing_mode_explicit || "";
+    var modeSel = "<div style='white-space:nowrap;margin-top:6px;'>💰 حالت مصرف: " +
+      "<select data-pv-billing='" + id + "'>" +
+      "<option value=''" + (bm ? "" : " selected") + ">پیش‌فرض سامانه (" +
+        escapeHtml(c.billing_mode || "plan") + ")</option>" +
+      modes.map(function (m) {
+        return "<option value='" + m.key + "'" + (bm === m.key ? " selected" : "") + ">" +
+          escapeHtml(m.label) + "</option>";
+      }).join("") +
+      "</select></div>";
+    return "<div class='pv-token-edit'>" + selects + modeSel + "</div>";
+  }
+
+  function subSetAddon(id, key, value) {
+    var patch = {};
+    patch.addons = {};
+    patch.addons[key] = (value === "") ? "default" : (value === "on");
+    return subPatchPv(id, patch);
+  }
+
+  function subSetBilling(id, value) {
+    return subPatchPv(id, { billing_mode: value === "" ? "default" : value });
+  }
+
+  async function subPatchPv(id, patch) {
+    patch.ids = [id];
+    try {
+      var data = await readJson(await apiFetch("/api/subscriptions/pv/addons", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(patch),
+      }));
+      subShow("✅ " + (data.message || "ثبت شد."), "ok");
+      await subReload(true);
+    } catch (err) { subShow("❌ " + err.message, "err"); }
+  }
+
+  function subTokenPriceHtml() {    var prices = SUBS.token_prices || [];
     if (!prices.length) return "";
     return prices.map(function (group) {
       var rows = (group.rows || []).map(function (r) {
@@ -303,6 +380,7 @@
             (c.plan_explicit ? "" : "<div class='muted' style='font-size:.75rem;'>پیش‌فرض</div>") + "</td>" +
           "<td>" + pvTokenEditCell(c) + "</td>" +
           "<td>" + pvWalletCell(c) + "</td>" +
+          "<td>" + pvAddonsCell(c) + "</td>" +
           "</tr>";
       }).join("");
       $("subPvCount").textContent = "(" + CONTACTS.length + ")";
@@ -474,6 +552,85 @@
     try { await subReload(); } finally { if (btn) btn.disabled = false; }
   }
 
+  /* ---- pricing editor (Section 2) ---- */
+  var PRICING = null;
+
+  function tierLabel(t) {
+    if (t === "best") return "بهترین (۱۰۸۰)";
+    if (t === "audio") return "فقط صدا";
+    return t + "p";
+  }
+
+  function subPricingHtml() {
+    if (!PRICING) return "";
+    var prices = PRICING.token_prices || {};
+    var kinds = [["short", "کلیپ کوتاه (Short/Reel)"], ["long", "ویدیوی بلند (به‌ازای هر پارت)"]];
+    return kinds.map(function (k) {
+      var table = prices[k[0]] || {};
+      var rows = Object.keys(table).map(function (t) {
+        return "<div style='margin-bottom:4px;white-space:nowrap;'>" +
+          "<span style='display:inline-block;min-width:120px;'>" + escapeHtml(tierLabel(t)) + "</span> " +
+          "<input type='number' step='0.5' min='0' value='" + escapeHtml(String(table[t])) +
+            "' data-price-kind='" + k[0] + "' data-price-tier='" + escapeHtml(t) + "' style='width:80px;'> توکن" +
+          "</div>";
+      }).join("");
+      return "<div class='sub-plan-card'><h3>🪙 " + escapeHtml(k[1]) + "</h3>" + rows + "</div>";
+    }).join("");
+  }
+
+  function subCollectPricing() {
+    var out = { short: {}, long: {} };
+    document.querySelectorAll("input[data-price-kind]").forEach(function (inp) {
+      var kind = inp.getAttribute("data-price-kind");
+      var tier = inp.getAttribute("data-price-tier");
+      var v = parseFloat(inp.value);
+      if (!isNaN(v) && v >= 0) out[kind][tier] = v;
+    });
+    return out;
+  }
+
+  async function subLoadPricing() {
+    try {
+      PRICING = await readJson(await apiFetch("/api/subscriptions/pricing"));
+      if ($("subPricingEditor")) $("subPricingEditor").innerHTML = subPricingHtml();
+      if ($("subDefaultBilling")) $("subDefaultBilling").value = PRICING.default_billing_mode || "plan";
+    } catch (err) { /* non-fatal */ }
+  }
+
+  async function subSavePricing(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch("/api/subscriptions/pricing", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          token_prices: subCollectPricing(),
+          default_billing_mode: $("subDefaultBilling") ? $("subDefaultBilling").value : undefined,
+        }),
+      }));
+      PRICING = data;
+      subShow("✅ " + (data.message || "نرخ‌ها ذخیره شد."), "ok");
+      if ($("subPricingEditor")) $("subPricingEditor").innerHTML = subPricingHtml();
+      await subReload(true);
+    } catch (err) { subShow("❌ " + err.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  }
+
+  async function subResetPricing(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await readJson(await apiFetch("/api/subscriptions/pricing", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ token_prices: (PRICING && PRICING.default_token_prices) || {} }),
+      }));
+      PRICING = data;
+      subShow("✅ نرخ‌ها به پیش‌فرض بازگشت.", "ok");
+      if ($("subPricingEditor")) $("subPricingEditor").innerHTML = subPricingHtml();
+    } catch (err) { subShow("❌ " + err.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  }
+
   /* Per-user token controls (moved here from the PV page). */
   var pvBody = $("subPvBody");
   if (pvBody) {
@@ -500,11 +657,21 @@
       var tokId = target.getAttribute("data-pv-tok-input");
       if (tokId) { event.preventDefault(); subPvToken(tokId, "set", target); }
     });
+    pvBody.addEventListener("change", function (event) {
+      var target = event.target;
+      if (!target || !target.getAttribute) return;
+      var addonId = target.getAttribute("data-pv-addon");
+      var addonKey = target.getAttribute("data-addon-key");
+      if (addonId && addonKey) { subSetAddon(addonId, addonKey, target.value); return; }
+      var billId = target.getAttribute("data-pv-billing");
+      if (billId) { subSetBilling(billId, target.value); }
+    });
   }
 
   fillPlanSelects();
   subRender("groups");
   subRender("pv");
+  subLoadPricing();
   if ($("subGroupCatalog")) $("subGroupCatalog").innerHTML = subCatalogHtml("groups");
   if ($("subPvCatalog")) $("subPvCatalog").innerHTML = subCatalogHtml("pv");
   if ($("subTokenPrices")) $("subTokenPrices").innerHTML = subTokenPriceHtml();

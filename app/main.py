@@ -139,6 +139,15 @@ async def lifespan(app: FastAPI):
         bool(settings.OLLAMA_THINK),
     )
 
+    try:
+        from app.bot.services import subscriptions as subscriptions_service
+
+        async with AsyncSessionLocal() as session:
+            await subscriptions_service.load_pricing(session)
+        logger.info("Subscription pricing loaded.")
+    except Exception as exc:  # pragma: no cover - startup guard
+        logger.warning("Subscription pricing load failed: %s", exc)
+
     scheduler_task = None
     if settings.SCHEDULER_ENABLED:
         try:

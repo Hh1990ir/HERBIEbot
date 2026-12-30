@@ -117,6 +117,19 @@ class PrivateChatContact(Base, TimestampMixin):
     token_reset_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # Per-user add-on toggles (Section 2).  Each is a nullable boolean: NULL
+    # means "inherit the plan default", so an admin can grant (or revoke) one
+    # add-on for one user after a fee without changing the whole plan.  The four
+    # features detached from the downloader core are topic search, posting to a
+    # repository, caption creation and posting to a *specific* repository target.
+    addon_topic_search: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    addon_repo_post: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    addon_caption: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    addon_repo_target: Mapped[Optional[bool]] = mapped_column(Boolean, nullable=True)
+    # Usage mode (Section 2): ``plan`` (ready presets/subscription) or ``tokens``
+    # (pay-as-you-go with the token wallet).  NULL resolves to the configured
+    # system default.
+    billing_mode: Mapped[Optional[str]] = mapped_column(String(20), nullable=True)
     last_message_at: Mapped[Optional[datetime]] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
@@ -304,3 +317,27 @@ class PvDownloadPreset(Base, TimestampMixin):
         DateTime(timezone=True), nullable=True
     )
     note: Mapped[Optional[str]] = mapped_column(Text, nullable=True)
+
+
+class SubscriptionSetting(Base, TimestampMixin):
+    """Singleton subscription pricing/rate settings (``id='global'``).
+
+    Holds the admin-editable token price list (same shape as
+    ``subscriptions.TOKEN_PRICES``) plus optional per-add-on prices and the
+    system default usage mode, so the dashboard can edit every rate the bot
+    actually charges — e.g. "each 1080 short costs 3 tokens".  Additive and
+    independent from every other table.
+    """
+
+    __tablename__ = "subscription_settings"
+
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default="global")
+    # ``{"short": {"1080": 2.5, ...}, "long": {...}}`` — mirrors TOKEN_PRICES.
+    token_prices: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    # Optional per-add-on price metadata shown in the dashboard (no enforced
+    # charge beyond the token wallet).
+    addon_prices: Mapped[Dict[str, Any]] = mapped_column(JSON, default=dict, nullable=False)
+    default_billing_mode: Mapped[str] = mapped_column(
+        String(20), default="plan", nullable=False
+    )
+    updated_by: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)

@@ -318,7 +318,6 @@
     </div>
     <div id="curseCleanupResult" class="alert"></div>
   </details>
-  </details>
   <details open style="margin-top:14px;">
     <summary>🗑️ پاک‌سازی پیام‌ها (نیازمند تأیید صریح)</summary>
     <div class="row" style="margin-top:10px; align-items: stretch;">
@@ -562,7 +561,63 @@
   <div id="commandsAlert" class="alert"></div>
 </details>
 
+<!-- Herby personality (Section 4.3) -->
+<details class="card" id="personalityCard">
+  <summary>🎭 شخصیت هربی (احساس‌ها و لحن پاسخ‌گویی)</summary>
+  <p class="muted" style="margin-top:10px;">
+    لحن و احساس هربی را در این گروه تعیین کنید. یک <b>پیش‌فرض</b> انتخاب کنید یا متن
+    شخصیت سفارشی بنویسید. این تنظیم فقط روی <b>لحن پاسخ</b> اثر دارد و هیچ‌وقت باعث
+    توهین، فحش، ادعای دروغ یا تغییر دسترسی‌ها نمی‌شود.
+  </p>
+  <div class="row" style="margin-top:12px; align-items: stretch;">
+    <div class="field" style="flex:1; min-width: 200px;">
+      <label for="persEnabled">وضعیت</label>
+      <select id="persEnabled"><option value="true">✅ فعال</option><option value="false">⛔️ خاموش</option></select>
+    </div>
+    <div class="field" style="flex:2; min-width: 240px;">
+      <label for="persPreset">پیش‌فرض شخصیت</label>
+      <select id="persPreset"></select>
+    </div>
+  </div>
+  <div class="row" style="margin-top:12px;">
+    <div class="field" style="flex:1;">
+      <label for="persCustom">متن شخصیت سفارشی (اختیاری)</label>
+      <textarea id="persCustom" rows="3" placeholder="مثال: تو یک ربات مدیر شجاع، صمیمی و کمی شوخ هستی که به بچه‌های گپ حسابی انرژی می‌دهد."></textarea>
+    </div>
+  </div>
+  <div class="row" style="margin-top:12px;">
+    <button class="btn" onclick="savePersonalitySettings(this)">💾 ذخیره شخصیت</button>
+    <button class="btn btn-outline" onclick="loadPersonalitySettings(this)">🔄 بروزرسانی</button>
+    <span class="muted" style="align-self:center;">پیش‌فرض: دوستانه و صمیمی.</span>
+  </div>
+  <div id="personalityAlert" class="alert"></div>
+</details>
 
+<!-- «محرک» triggers (Section 4.4) -->
+<details class="card" id="triggersCard">
+  <summary>⚡ محرک‌ها (کلمه‌ای که یک کار را فعال می‌کند)</summary>
+  <div style="margin-top:10px;" class="muted">
+    برای هر محرک یک <b>کلمه</b> و <b>متن پاسخ</b> بگذارید. هر وقت آن کلمه در پیام
+    یک عضو دیده شود، هربی فوراً همان متن را می‌فرستد (مثلاً «ادپست» → ارسال پیام و منشن
+    <span dir="ltr">@HoseinChaman</span>). این بخش مستقل از دستورهاست.
+  </div>
+  <div class="row" style="margin-top:12px; align-items: stretch;">
+    <div class="field" style="flex:0 0 180px;">
+      <label for="trigEnabled">وضعیت محرک‌ها</label>
+      <select id="trigEnabled"><option value="true">✅ فعال</option><option value="false">⛔️ خاموش</option></select>
+    </div>
+  </div>
+  <div id="triggerRows" style="margin-top:12px;"></div>
+  <div class="row" style="margin-top:12px;">
+    <button class="btn btn-outline btn-sm" onclick="addTriggerRow(this)">➕ افزودن محرک</button>
+    <button class="btn" onclick="saveTriggerSettings(this)">💾 ذخیره محرک‌ها</button>
+    <button class="btn btn-outline" onclick="loadTriggerSettings(this)">🔄 بروزرسانی</button>
+  </div>
+  <div id="triggersAlert" class="alert"></div>
+</details>
+
+<!-- Internet / data / calendar / translation / rates -->
+<details class="card" id="servicesCard">
   <summary>🌐 اینترنت، داده‌ها، تقویم، ترجمه و نرخ‌ها</summary>
   <p class="muted" style="margin-top:10px;">جستجو/خبر/آب‌وهوا با کلیدهای محیطی و کش واقعی؛ تقویم شمسی/میلادی/قمری؛ نرخ‌ها با منبع و برچسب نوع بازار.</p>
   <div class="row" style="margin-top:12px; align-items: stretch;">
@@ -1494,6 +1549,127 @@
     } catch (err) { showAlert("commandsAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
   }
 
+  // --- Herby personality (Section 4.3) --------------------------------
+  async function loadPersonalitySettings(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/groups/{{ group.id }}/features/personality`);
+      const data = await readJson(res);
+      const s = (data && data.settings) || {};
+      const sel = document.getElementById("persPreset");
+      if (sel && !sel.dataset.loaded) {
+        // The presets are not exposed by the GET endpoint; keep a client list.
+        sel.innerHTML = "";
+        (window.__herbyPersonalityPresets || []).forEach((p) => {
+          const o = document.createElement("option");
+          o.value = p.code; o.textContent = p.label;
+          sel.appendChild(o);
+        });
+        sel.dataset.loaded = "1";
+      }
+      document.getElementById("persEnabled").value = (s.enabled === false) ? "false" : "true";
+      if (sel && s.preset) sel.value = s.preset;
+      document.getElementById("persCustom").value = s.custom_text || "";
+      showAlert("personalityAlert", "✅ شخصیت بارگذاری شد.", "ok");
+    } catch (err) { showAlert("personalityAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function savePersonalitySettings(btn) {
+    const updates = {
+      enabled: document.getElementById("persEnabled").value === "true",
+      preset: document.getElementById("persPreset").value,
+      custom_text: document.getElementById("persCustom").value || "",
+    };
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/groups/{{ group.id }}/features/personality`, { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ updates }) });
+      await readJson(res);
+      showAlert("personalityAlert", "✅ شخصیت هربی ذخیره شد.", "ok");
+    } catch (err) { showAlert("personalityAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
+  }
+
+  // --- «محرک» triggers (Section 4.4) ----------------------------------
+  function addTriggerRow(btn, item) {
+    const wrap = document.getElementById("triggerRows");
+    if (!wrap) return;
+    const row = document.createElement("div");
+    row.className = "row";
+    row.style.cssText = "margin-top:8px; align-items:stretch;";
+    row.innerHTML = `
+      <div class="field" style="flex:1; min-width:140px;"><label>کلمهٔ محرک</label>
+        <input class="trigWord" placeholder="مثال: ادپست"></div>
+      <div class="field" style="flex:0 0 170px;"><label>نوع کار</label>
+        <select class="trigAction">
+          <option value="reply">↩️ پاسخ (ریپلای)</option>
+          <option value="mention">🔔 پاسخ + منشن نویسنده</option>
+          <option value="send">📨 ارسال بدون ریپلای</option>
+        </select></div>
+      <div class="field" style="flex:2; min-width:200px;"><label>متن پاسخ</label>
+        <input class="trigText" placeholder="مثال: @HoseinChaman"></div>
+      <div class="field" style="flex:0 0 90px;"><label>فعال</label>
+        <select class="trigEnabled"><option value="true">✅</option><option value="false">⛔️</option></select></div>
+      <button class="btn btn-outline btn-sm" type="button" onclick="this.parentElement.remove()">✖</button>`;
+    wrap.appendChild(row);
+    if (item) {
+      row.querySelector(".trigWord").value = item.word || "";
+      row.querySelector(".trigAction").value = item.action || "reply";
+      row.querySelector(".trigText").value = item.text || "";
+      row.querySelector(".trigEnabled").value = (item.enabled === false) ? "false" : "true";
+    }
+  }
+
+  async function loadTriggerSettings(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/groups/{{ group.id }}/features/triggers`);
+      const data = await readJson(res);
+      const s = (data && data.settings) || {};
+      document.getElementById("trigEnabled").value = (s.enabled === false) ? "false" : "true";
+      const wrap = document.getElementById("triggerRows");
+      wrap.innerHTML = "";
+      (s.items || []).forEach((item) => addTriggerRow(null, item));
+      showAlert("triggersAlert", "✅ محرک‌ها بارگذاری شد.", "ok");
+    } catch (err) { showAlert("triggersAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
+  }
+
+  async function saveTriggerSettings(btn) {
+    const wrap = document.getElementById("triggerRows");
+    const items = [];
+    wrap.querySelectorAll(".row").forEach((row) => {
+      const word = (row.querySelector(".trigWord").value || "").trim();
+      if (!word) return;
+      items.push({
+        word,
+        action: row.querySelector(".trigAction").value,
+        text: row.querySelector(".trigText").value || "",
+        enabled: row.querySelector(".trigEnabled").value === "true",
+      });
+    });
+    const updates = { enabled: document.getElementById("trigEnabled").value === "true", items };
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch(`/api/groups/{{ group.id }}/features/triggers`, { method: "PATCH", headers: {"Content-Type":"application/json"}, body: JSON.stringify({ updates }) });
+      await readJson(res);
+      showAlert("triggersAlert", "✅ محرک‌ها ذخیره شد.", "ok");
+    } catch (err) { showAlert("triggersAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
+  }
+
+  // Preset list for the personality select (client-side; kept in sync with
+  // app/bot/services/personality.py).
+  window.__herbyPersonalityPresets = [
+    {code:"friendly", label:"🙂 دوستانه و صمیمی (پیش‌فرض)"},
+    {code:"emotional", label:"🥹 احساسی و عاطفی"},
+    {code:"excited", label:"🤩 هیجان‌زده و پرانرژی"},
+    {code:"funny", label:"😄 بامزه و شوخ"},
+    {code:"angry", label:"😠 جدی و عصبانی"},
+    {code:"sad", label:"😔 غمگین و دل‌گرفته"},
+    {code:"formal", label:"🎩 رسمی و مؤدب"},
+    {code:"romantic", label:"💕 عاشقانه و رمانتیک"},
+    {code:"flirty18", label:"🔞 شیطون و +۱۸"},
+    {code:"motivational", label:"🔥 انگیزشی و قاطع"},
+    {code:"poetic", label:"🪶 شاعرانه"},
+  ];
+
 
   async function saveWebServices(btn) {
     if (btn) btn.disabled = true;
@@ -1641,6 +1817,8 @@
     await loadImageSettings();
     await loadServices();
     await loadCanonicalRules();
+    await loadPersonalitySettings(null);
+    await loadTriggerSettings(null);
   }
   init();
 

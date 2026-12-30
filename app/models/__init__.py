@@ -45,6 +45,7 @@ from app.models.private_chat import (
     PrivateChatMessage,
     PrivateChatSetting,
     PvCannedMessage,
+    SubscriptionSetting,
 )
 
 __all__ = [
@@ -88,4 +89,5 @@ __all__ = [
     "PrivateChatContact",
     "PrivateChatMessage",
     "PvCannedMessage",
+    "SubscriptionSetting",
 ]

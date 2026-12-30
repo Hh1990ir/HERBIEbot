@@ -235,6 +235,34 @@ class SubscriptionAssign(BaseModel):
     ids: List[str] = Field(default_factory=list)
 
 
+class PvAddonUpdate(BaseModel):
+    """Per-user downloader add-ons + usage mode (Section 2).
+
+    ``addons`` maps an add-on name (``topic_search``/``repo_post``/``caption``/
+    ``repo_target``) to ``True``/``False`` (grant/revoke for this user) or
+    ``"default"``/``None`` (clear the override so the plan default applies).
+    ``billing_mode`` is ``plan``/``tokens`` or ``"default"``/``None`` to clear.
+    ``ids`` empty means "all PV users" (select-all).
+    """
+
+    ids: List[str] = Field(default_factory=list)
+    addons: Optional[Dict[str, Any]] = None
+    billing_mode: Optional[str] = Field(default=None, max_length=20)
+
+
+class SubscriptionPricingUpdate(BaseModel):
+    """Admin-edited subscription rates (Section 2/6).
+
+    ``token_prices`` mirrors ``subscriptions.TOKEN_PRICES`` (``{"short": {...},
+    "long": {...}}``); values are validated and clamped by the service.
+    ``default_billing_mode`` is ``plan`` or ``tokens``.
+    """
+
+    token_prices: Optional[Dict[str, Any]] = None
+    addon_prices: Optional[Dict[str, Any]] = None
+    default_billing_mode: Optional[str] = Field(default=None, max_length=20)
+
+
 class ChatbotSimulateRequest(BaseModel):
     """A fake group message typed in the dashboard simulator."""
 

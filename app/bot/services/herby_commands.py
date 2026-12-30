@@ -1422,6 +1422,78 @@ async def handle_text_command(
     actor_id = _actor_user_id(actor)
     has_group_db = group is not None and db is not None
 
+    # «محرک» triggers (Section 4.4): a word in the message fires a bound
+    # capability regardless of whether the text is a command.  It is a separate
+    # feature and is not gated by the per-command-group switches.
+    if has_group_db:
+        try:
+            from app.bot.services.feature_settings import get_feature_settings
+            from app.bot.services import triggers as triggers_service
+
+            _trig_conf = await _get_or_create_config(db, group)
+            _trig_item = triggers_service.match_trigger(
+                get_feature_settings(_trig_conf, "triggers"), text
+            )
+        except Exception:  # pragma: no cover - a trigger must never crash chat
+            _trig_item = None
+        if _trig_item is not None:
+            _reply = str(_trig_item.get("text") or "").strip()
+            if _trig_item.get("action") == "mention":
+                _handle = ""
+                if isinstance(actor, dict):
+                    _handle = str(actor.get("username") or "").strip().lstrip("@")
+                if _handle:
+                    _reply = (_reply + f"\n@{_handle}") if _reply else f"@{_handle}"
+            if not _reply:
+                _reply = "✅"
+            return CommandResult(
+                reply=_reply,
+                intent="trigger",
+                applied=True,
+                detail={
+                    "trigger": _trig_item.get("word"),
+                    "action": _trig_item.get("action"),
+                },
+            )
+
+    # Personality written by the owner via chat (Section 4.3): a management-level
+    # action, so only group admins may change it.
+    if has_group_db:
+        try:
+            from app.bot.services.personality import (
+                parse_personality_command,
+                preset_labels,
+            )
+
+            _pers_change = parse_personality_command(text)
+        except Exception:  # pragma: no cover - parsing must never crash chat
+            _pers_change = None
+        if _pers_change is not None:
+            if isinstance(context, dict) and context.get("is_admin") is False:
+                return CommandResult(
+                    reply="⛔️ فقط مدیران گروه می‌توانند شخصیت هربی را تغییر دهند.",
+                    intent="set_personality",
+                    applied=False,
+                )
+            from app.bot.services.feature_settings import update_feature_settings
+
+            _pers_conf = await _get_or_create_config(db, group)
+            update_feature_settings(_pers_conf, "personality", _pers_change)
+            await db.commit()
+            _pers_reply = "🎭 شخصیت هربی به‌روزرسانی شد."
+            if _pers_change.get("preset"):
+                _label = preset_labels().get(str(_pers_change["preset"]), "")
+                if _label:
+                    _pers_reply += f"\nحالت: {_label}"
+            if _pers_change.get("custom_text"):
+                _pers_reply += f"\nمتن: {str(_pers_change['custom_text'])[:200]}"
+            return CommandResult(
+                reply=_pers_reply,
+                intent="set_personality",
+                applied=True,
+                detail={"personality": _pers_change},
+            )
+
     # Per-group command switches (item 9): a closed master switch stops every
     # command group, and a closed group switch stops only its own commands.  Help
     # and ordinary AI chat are never gated (``command_group_for_intent`` returns

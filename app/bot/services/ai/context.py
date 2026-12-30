@@ -221,10 +221,21 @@ def build_agent_system_prompt(
     notes = memory_notes(config)
     rules_summary = (rules[:900] + "…") if len(rules) > 900 else (rules or "هنوز ثبت نشده")
     notes_summary = "\n".join(f"- {note}" for note in notes[-10:]) or "ندارد"
+    personality_prompt = ""
+    try:
+        from app.bot.services.feature_settings import get_feature_settings
+        from app.bot.services.personality import build_personality_prompt
+
+        personality_prompt = build_personality_prompt(
+            get_feature_settings(config, "personality")
+        )
+    except Exception:  # pragma: no cover - personality must never break the agent
+        personality_prompt = ""
     return (
         "تو «هربی» هستی؛ دستیار هوشمند فارسی‌زبان و مدیر واقعی گروه/کانال در ایتا.\n"
         "تو از طریق حساب کاربری مدیر در ایتا حضور داری و با ابزارهایت تغییرات واقعی اعمال می‌کنی.\n"
         + IDENTITY_PROMPT
+        + personality_prompt
         + "قوانین پاسخ‌گویی:\n"
         "۱) همیشه فارسی روان، محترمانه و کوتاه جواب بده (معمولاً ۲ تا ۵ جمله) و در جای مناسب ایموجی بگذار.\n"
         "۲) برای هر درخواست مدیریتی (تغییر نام گروه/کانال، نوشتن/ذخیره قوانین، تغییر توضیحات، قفل یا باز کردن گروه) "

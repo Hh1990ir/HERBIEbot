@@ -309,6 +309,9 @@ class Settings(BaseSettings):
     SUBSCRIPTION_ENFORCED: bool = True
     SUBSCRIPTION_DEFAULT_GROUP_PLAN: str = "gold"
     SUBSCRIPTION_DEFAULT_PV_PLAN: str = "gold"
+    # Default usage mode for a PV user without an explicit ``billing_mode``:
+    # ``plan`` (ready presets/subscription) or ``tokens`` (pay-as-you-go).
+    SUBSCRIPTION_DEFAULT_BILLING_MODE: str = "plan"
 
     # Background scheduler / retention (Phase 3)
     SCHEDULER_ENABLED: bool = True

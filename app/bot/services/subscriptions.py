@@ -25,6 +25,7 @@ Honesty notes
 
 from __future__ import annotations
 
+import copy
 from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
@@ -174,6 +175,10 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "chat_quota_daily": 10,
             "web_quota_daily": 0,
             "nontext_reply": True,
+            "addon_topic_search": True,
+            "addon_repo_post": False,
+            "addon_caption": False,
+            "addon_repo_target": False,
         },
         "catalog": [
             "چت پیوی محدود: پاسخ کوتاه هوش مصنوعی با سقف روزانه کم",
@@ -214,6 +219,10 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "chat_quota_daily": 50,
             "web_quota_daily": 20,
             "nontext_reply": True,
+            "addon_topic_search": True,
+            "addon_repo_post": False,
+            "addon_caption": True,
+            "addon_repo_target": False,
         },
         "catalog": [
             "چت پیوی با هوش مصنوعی محلی (Gemma 4) با سقف روزانه متعارف",
@@ -256,6 +265,10 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "chat_quota_daily": 150,
             "web_quota_daily": 60,
             "nontext_reply": True,
+            "addon_topic_search": True,
+            "addon_repo_post": True,
+            "addon_caption": True,
+            "addon_repo_target": True,
         },
         "catalog": [
             "همهٔ امکانات پلن برنزی",
@@ -298,6 +311,10 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "chat_quota_daily": 500,
             "web_quota_daily": 200,
             "nontext_reply": True,
+            "addon_topic_search": True,
+            "addon_repo_post": True,
+            "addon_caption": True,
+            "addon_repo_target": True,
         },
         "catalog": [
             "همهٔ امکانات پلن نقره‌ای",
@@ -402,6 +419,81 @@ def pv_feature(contact: Any, name: str, *, default: bool = False) -> Any:
         # When enforcement is off, behave as the top plan.
         return PV_PLANS["gold"]["features"].get(name, default)
     return pv_features(pv_plan_code(contact)).get(name, default)
+
+
+# ---------------------------------------------------------------------------
+# Per-user add-ons (Section 2)
+# ---------------------------------------------------------------------------
+# Four downloader features were detached from the plan into standalone per-user
+# add-ons: topic search, posting to a repository, caption creation and posting
+# to a *specific* repository target.  Each add-on is a nullable per-user toggle
+# (``addon_<name>`` on ``private_chat_contacts``); NULL inherits the plan default
+# (``addon_<name>`` in the plan features).  This preserves the current behaviour
+# by default while letting an admin grant/revoke one add-on per user.
+PV_ADDONS: Dict[str, str] = {
+    "topic_search": "جست‌وجوی موضوعی",
+    "repo_post": "ارسال به مخزن",
+    "caption": "ایجاد کپشن",
+    "repo_target": "ارسال به مخزن مورد نظر",
+}
+
+
+def _contact_attr(contact: Any, name: str) -> Any:
+    if contact is None:
+        return None
+    if isinstance(contact, dict):
+        return contact.get(name)
+    return getattr(contact, name, None)
+
+
+def plan_addon_default(contact: Any, name: str) -> bool:
+    key = f"addon_{name}"
+    if not enforcement_on():
+        return True
+    return bool(pv_features(pv_plan_code(contact)).get(key, False))
+
+
+def effective_pv_addon(contact: Any, name: str) -> bool:
+    """Resolve one add-on for a contact (per-user toggle wins over plan)."""
+
+    if not enforcement_on():
+        return True
+    toggle = _contact_attr(contact, f"addon_{name}")
+    if toggle is not None:
+        return bool(toggle)
+    return plan_addon_default(contact, name)
+
+
+def effective_pv_addons(contact: Any) -> Dict[str, bool]:
+    return {name: effective_pv_addon(contact, name) for name in PV_ADDONS}
+
+
+def normalize_billing_mode(value: Any) -> Optional[str]:
+    raw = _clean(value)
+    return raw if raw in ("plan", "tokens") else None
+
+
+_default_billing_mode_override: Optional[str] = None
+
+
+def set_default_billing_mode(value: Any) -> None:
+    global _default_billing_mode_override
+    _default_billing_mode_override = normalize_billing_mode(value)
+
+
+def effective_billing_mode(contact: Any) -> str:
+    """Usage mode for a contact: ``plan`` (subscription/presets) or ``tokens``.
+
+    A per-user ``billing_mode`` wins; otherwise the admin-edited system default
+    (loaded from ``subscription_settings``) applies; finally the config default.
+    """
+
+    mode = normalize_billing_mode(_contact_attr(contact, "billing_mode"))
+    if mode:
+        return mode
+    if _default_billing_mode_override:
+        return _default_billing_mode_override
+    return normalize_billing_mode(getattr(settings, "SUBSCRIPTION_DEFAULT_BILLING_MODE", "")) or "plan"
 
 
 # ---------------------------------------------------------------------------
@@ -577,6 +669,45 @@ TOKEN_PRICES: Dict[str, Dict[str, float]] = {
 }
 _TOKEN_TIERS = ("1080", "720", "480", "360", "240", "audio", "best")
 
+# The dashboard can edit every rate (Section 2).  ``TOKEN_PRICES`` stays as the
+# built-in default; an admin override is loaded from ``subscription_settings``
+# and kept in memory here so the (sync) ``download_cost`` always charges the
+# current, real rate.
+_DEFAULT_TOKEN_PRICES: Dict[str, Dict[str, float]] = copy.deepcopy(TOKEN_PRICES)
+_pricing_override: Optional[Dict[str, Dict[str, float]]] = None
+
+
+def normalize_token_prices(raw: Any) -> Dict[str, Dict[str, float]]:
+    """Validate/normalise an admin-edited price map (unknown keys ignored)."""
+
+    base = copy.deepcopy(_DEFAULT_TOKEN_PRICES)
+    if not isinstance(raw, dict):
+        return base
+    for kind in ("short", "long"):
+        table = raw.get(kind)
+        if not isinstance(table, dict):
+            continue
+        for tier in list(base[kind].keys()):
+            if tier in table:
+                try:
+                    value = float(table[tier])
+                except (TypeError, ValueError):
+                    continue
+                if value >= 0:
+                    base[kind][tier] = round(value, 2)
+    return base
+
+
+def set_token_prices(raw: Any) -> None:
+    """Apply an in-memory pricing override (``None``/empty restores defaults)."""
+
+    global _pricing_override
+    _pricing_override = normalize_token_prices(raw) if raw else None
+
+
+def current_token_prices() -> Dict[str, Dict[str, float]]:
+    return _pricing_override or TOKEN_PRICES
+
 
 def token_tier(quality: Any) -> str:
     """Normalise a quality key to a price tier (``360`` is the floor tier)."""
@@ -607,7 +738,7 @@ def download_cost(
     """
 
     is_long = str(kind or "").strip().lower() == "long"
-    table = TOKEN_PRICES["long"] if is_long else TOKEN_PRICES["short"]
+    table = current_token_prices()["long" if is_long else "short"]
     tier = token_tier(quality)
     base = float(table.get(tier, table["360"]))
     if is_long and tier in {"best", "1080"}:
@@ -681,31 +812,119 @@ def effective_token_balance(
 
 
 def token_price_list() -> List[Dict[str, Any]]:
-    """Ready-to-render price list for the dashboard (item 6)."""
+    """Ready-to-render price list for the dashboard (item 6).
 
+    Values come from ``current_token_prices()`` so the dashboard shows the real,
+    admin-edited rate (Section 2), not a hardcoded copy.
+    """
+
+    prices = current_token_prices()
+    short = prices["short"]
+    long_ = prices["long"]
     return [
         {
             "kind": "short",
             "label": "کلیپ کوتاه (Short / Reel)",
             "rows": [
-                {"quality": "۱۰۸۰p / بهترین", "cost": 2.5},
-                {"quality": "۷۲۰p", "cost": 2.0},
-                {"quality": "۴۸۰p", "cost": 1.5},
-                {"quality": "۳۶۰p و پایین‌تر", "cost": 1.0},
+                {"quality": "۱۰۸۰p / بهترین", "cost": short.get("best", 2.5)},
+                {"quality": "۷۲۰p", "cost": short.get("720", 2.0)},
+                {"quality": "۴۸۰p", "cost": short.get("480", 1.5)},
+                {"quality": "۳۶۰p و پایین‌تر", "cost": short.get("360", 1.0)},
             ],
         },
         {
             "kind": "long",
             "label": "ویدیوی بلند (به‌ازای هر پارت ارسالی)",
             "rows": [
-                {"quality": "۱۰۸۰p / بهترین (۲.۵ تا ۳ بر اساس حجم/زمان)", "cost": 3.0},
-                {"quality": "۷۲۰p", "cost": 2.0},
-                {"quality": "۴۸۰p", "cost": 1.5},
-                {"quality": "۳۶۰p و پایین‌تر", "cost": 1.0},
+                {"quality": "۱۰۸۰p / بهترین (۲.۵ تا ۳ بر اساس حجم/زمان)", "cost": long_.get("best", 3.0)},
+                {"quality": "۷۲۰p", "cost": long_.get("720", 2.0)},
+                {"quality": "۴۸۰p", "cost": long_.get("480", 1.5)},
+                {"quality": "۳۶۰p و پایین‌تر", "cost": long_.get("360", 1.0)},
             ],
         },
     ]
 
+
+
+# ---------------------------------------------------------------------------
+# Pricing settings persistence (dashboard-editable rates — Section 2)
+# ---------------------------------------------------------------------------
+
+
+async def get_subscription_settings(db: Any) -> Any:
+    """Return (creating if needed) the singleton pricing-settings row."""
+
+    from sqlalchemy import select
+
+    from app.models.private_chat import SubscriptionSetting
+
+    row = (
+        await db.execute(
+            select(SubscriptionSetting).where(SubscriptionSetting.id == "global")
+        )
+    ).scalar_one_or_none()
+    if row is None:
+        row = SubscriptionSetting(
+            id="global",
+            token_prices={},
+            addon_prices={},
+            default_billing_mode=normalize_billing_mode(
+                getattr(settings, "SUBSCRIPTION_DEFAULT_BILLING_MODE", "")
+            )
+            or "plan",
+        )
+        db.add(row)
+        await db.commit()
+        await db.refresh(row)
+    return row
+
+
+async def load_pricing(db: Any) -> Any:
+    """Load the persisted rates into memory (called at startup / on read)."""
+
+    row = await get_subscription_settings(db)
+    set_token_prices(row.token_prices if row.token_prices else None)
+    set_default_billing_mode(row.default_billing_mode)
+    return row
+
+
+async def update_pricing(
+    db: Any,
+    *,
+    token_prices: Optional[Dict[str, Any]] = None,
+    addon_prices: Optional[Dict[str, Any]] = None,
+    default_billing_mode: Optional[str] = None,
+    actor: Optional[str] = None,
+) -> Any:
+    """Persist edited rates and refresh the in-memory override."""
+
+    row = await get_subscription_settings(db)
+    if token_prices is not None:
+        normalised = normalize_token_prices(token_prices)
+        row.token_prices = normalised
+        set_token_prices(normalised)
+    if addon_prices is not None:
+        row.addon_prices = dict(addon_prices or {})
+    if default_billing_mode is not None:
+        mode = normalize_billing_mode(default_billing_mode)
+        if mode:
+            row.default_billing_mode = mode
+            set_default_billing_mode(mode)
+    row.updated_by = (str(actor)[:100] if actor else None)
+    await db.commit()
+    await db.refresh(row)
+    return row
+
+
+def pricing_payload() -> Dict[str, Any]:
+    """Editable-rate payload for the dashboard (current + defaults)."""
+
+    return {
+        "token_prices": current_token_prices(),
+        "default_token_prices": _DEFAULT_TOKEN_PRICES,
+        "token_tiers": list(_TOKEN_TIERS),
+        "price_rows": token_price_list(),
+    }
 
 
 # ---------------------------------------------------------------------------
@@ -726,6 +945,12 @@ def catalog_payload() -> Dict[str, Any]:
         "group_plans": group_plan_catalog(),
         "pv_plans": pv_plan_catalog(),
         "token_prices": token_price_list(),
+        "pricing": pricing_payload(),
+        "addons": [{"key": k, "label": v} for k, v in PV_ADDONS.items()],
+        "billing_modes": [
+            {"key": "plan", "label": "پلن اشتراک / پریست‌های آماده"},
+            {"key": "tokens", "label": "خرید توکن (پرداخت به‌ازای مصرف)"},
+        ],
         "default_group_plan": default_group_plan(),
         "default_pv_plan": default_pv_plan(),
         "enforced": enforcement_on(),

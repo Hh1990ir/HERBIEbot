@@ -2460,6 +2460,14 @@ class BridgeRunner:
                 "group_id": group_id,
                 "ok": False,
             }
+            # At the real send moment, clear any leftover heartbeat dot for the
+            # target group so the dot never appears beside Herby's message.
+            if (
+                peer_id is not None
+                and group_id
+                and not str(group_id).startswith(("pv:", "dest:"))
+            ):
+                await self._flush_heartbeat_deletes(str(group_id), peer_id)
             if peer_id is None:
                 result["error"] = (
                     "گروه به هیچ گفتگوی ایتا وب متصل نیست؛ ابتدا در کارت پل گفتگو را وصل کنید."
@@ -2630,10 +2638,68 @@ class BridgeRunner:
             return True
         return (time.time() - float(last)) >= HEARTBEAT_INTERVAL
 
+    def _outbox_pending_for_peer(self, peer_id: int) -> bool:
+        """True when the outbox holds an item for this peer (a real send)."""
+
+        try:
+            items = read_outbox_items()
+        except Exception:
+            return False
+        for item in items:
+            try:
+                _gid, _binding, item_peer = self._resolve_outbox_target(item)
+            except Exception:
+                continue
+            if item_peer is not None and int(item_peer) == int(peer_id):
+                return True
+        return False
+
+    async def _flush_heartbeat_deletes(self, group_id: str, peer_id: int) -> None:
+        """Delete any heartbeat dot still pending for a group, right now."""
+
+        mids = self._pending_heartbeat_deletes.pop(group_id, None)
+        if not mids:
+            return
+        try:
+            res = await self.js(JS_DELETE, {"peerId": peer_id, "mids": list(mids)})
+        except Exception as exc:
+            res = {"ok": False, "error": _preview(exc, 200)}
+        res = self._norm_js_result(res)
+        if res.get("ok"):
+            self._pending_delete_attempt_at.pop(group_id, None)
+            gstate = (self.state.get("groups") or {}).get(group_id)
+            if isinstance(gstate, dict):
+                gstate["heartbeat_error"] = None
+            logger.info(
+                "Heartbeat dot(s) flushed before send group=%s mids=%s",
+                group_id, mids,
+            )
+        else:
+            # Re-queue so the periodic retry still removes them.
+            self._pending_heartbeat_deletes.setdefault(group_id, []).extend(mids)
+            logger.warning(
+                "Heartbeat dot flush before send failed group=%s: %s",
+                group_id, res.get("error"),
+            )
+
     async def heartbeat_group(
         self, group_id: str, binding: Dict[str, Any], peer_id: int, gstate: Dict[str, Any]
     ) -> Dict[str, Any]:
         self._last_heartbeat[group_id] = time.time()
+        # At a real send moment we never want a heartbeat dot to linger next to
+        # Herby's own message: if the outbox already holds an item for this peer,
+        # delete any leftover dot and skip the dot entirely for this tick.
+        if self._outbox_pending_for_peer(peer_id):
+            await self._flush_heartbeat_deletes(group_id, peer_id)
+            gstate["last_heartbeat_at"] = _now_iso()
+            gstate["heartbeat_ok"] = True
+            gstate["heartbeat_error"] = None
+            gstate["heartbeat_skipped"] = "pending_send"
+            logger.info(
+                "Heartbeat skipped group=%s peer=%s (a real message is queued)",
+                group_id, peer_id,
+            )
+            return {"ok": True, "skipped": "pending_send"}
         try:
             res = await self.js(JS_HEARTBEAT, peer_id)
         except Exception as exc:

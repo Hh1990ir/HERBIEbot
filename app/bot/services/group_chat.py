@@ -945,7 +945,25 @@ async def process_group_event(
     # Herby defends her creator even when she was not explicitly tagged: a
     # message that insults «حسین چمن» is always answered.
     creator_insult = creator_guard_reply(text) is not None
-    if not is_command and (not cfg["ai_enabled"] or not (addressed or creator_insult)):
+    # «محرک» triggers (Section 4.4): a configured word fires a bound capability
+    # even when the message is not addressed to Herby and even when the AI chat
+    # is off.  Compute the match so the message is not dropped below.
+    trigger_match = None
+    if not is_command:
+        try:
+            from app.bot.services.feature_settings import get_feature_settings
+            from app.bot.services import triggers as triggers_service
+
+            trigger_match = triggers_service.match_trigger(
+                get_feature_settings(config, "triggers"), text
+            )
+        except Exception:  # pragma: no cover - a trigger must never crash chat
+            trigger_match = None
+    if (
+        not is_command
+        and trigger_match is None
+        and (not cfg["ai_enabled"] or not (addressed or creator_insult))
+    ):
         _log_event(
             group.id,
             source=source,

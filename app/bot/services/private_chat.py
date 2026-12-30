@@ -66,12 +66,15 @@ PV_SETTINGS_ID = "global"
 PV_CHAT_INTENT = "chat"
 PV_MENU_STATUSES = (
     "awaiting_kind",
+    "awaiting_sort",
     "awaiting_range",
     "awaiting_count",
     "awaiting_selection",
     "awaiting_quality",
+    "awaiting_ratio",
     "awaiting_parts",
     "awaiting_language",
+    "awaiting_caption_length",
     "awaiting_header",
     "awaiting_destination",
     "awaiting_destination_link",
@@ -296,6 +299,12 @@ def contact_dict(contact: PrivateChatContact) -> Dict[str, Any]:
         "token_balance": subscriptions.effective_token_balance(contact),
         "token_grant": subscriptions.token_grant(contact),
         "token_reset_at": _iso(getattr(contact, "token_reset_at", None)),
+        "billing_mode": subscriptions.effective_billing_mode(contact),
+        "billing_mode_explicit": getattr(contact, "billing_mode", None),
+        "addons": subscriptions.effective_pv_addons(contact),
+        "addon_overrides": {
+            name: getattr(contact, f"addon_{name}", None) for name in subscriptions.PV_ADDONS
+        },
         "last_message_at": _iso(contact.last_message_at),
         "created_at": _iso(contact.created_at),
     }
@@ -628,6 +637,55 @@ async def set_token_balance(
         await db.flush()
     result = contact_dict(contact)
     return {"ok": True, "contact": result, "grant": grant}
+
+
+async def set_contact_addons(
+    db: AsyncSession,
+    contact_id: str,
+    *,
+    addons: Optional[Dict[str, Any]] = None,
+    billing_mode: Optional[str] = None,
+    commit: bool = True,
+) -> Dict[str, Any]:
+    """Dashboard control of one PV user's per-user add-ons (Section 2).
+
+    ``addons`` maps an add-on name (``topic_search``/``repo_post``/``caption``/
+    ``repo_target``) to ``True``/``False`` (an explicit per-user grant/revoke) or
+    ``None``/``"default"`` to clear the override so the plan default applies.
+    ``billing_mode`` is ``plan``/``tokens`` or ``None``/``"default"`` to clear it.
+    Only the stored values change here; the real download choke point reads them.
+    """
+
+    contact = await db.get(PrivateChatContact, contact_id)
+    if contact is None:
+        return {"ok": False, "error": "not_found", "message": "کاربر لیست پیوی پیدا نشد."}
+    if isinstance(addons, dict):
+        for name, raw in addons.items():
+            key = str(name or "").strip()
+            if key not in subscriptions.PV_ADDONS:
+                continue
+            if raw is None or (isinstance(raw, str) and raw.strip().lower() in {"", "default", "inherit"}):
+                setattr(contact, f"addon_{key}", None)
+            else:
+                setattr(contact, f"addon_{key}", bool(raw))
+    if billing_mode is not None:
+        mode = subscriptions.normalize_billing_mode(billing_mode)
+        if isinstance(billing_mode, str) and billing_mode.strip().lower() in {"", "default", "inherit"}:
+            contact.billing_mode = None
+        elif mode:
+            contact.billing_mode = mode
+        else:
+            return {
+                "ok": False,
+                "error": "invalid_billing_mode",
+                "message": "حالت مصرف باید «plan» یا «tokens» باشد.",
+            }
+    if commit:
+        await db.commit()
+        await db.refresh(contact)
+    else:
+        await db.flush()
+    return {"ok": True, "contact": contact_dict(contact)}
 
 
 # ---------------------------------------------------------------------------
@@ -1199,6 +1257,16 @@ def _quality_menu_text(max_height: Optional[int] = None) -> str:
     return "\n".join(lines)
 
 
+def _chosen_are_shorts(request: PvDownloadRequest) -> bool:
+    """True when every chosen post is a Short (so a ratio can be offered)."""
+
+    entries = request.entries if isinstance(request.entries, dict) else {}
+    chosen = entries.get("chosen")
+    if not isinstance(chosen, list) or not chosen:
+        return False
+    return all(bool(e.get("is_short")) for e in chosen if isinstance(e, dict))
+
+
 def _parts_menu_text() -> str:
     cap = int(settings.PV_DOWNLOAD_PART_MAX_MB or 20)
     return (
@@ -1218,6 +1286,14 @@ def _language_menu_text() -> str:
     for i, (_, label) in enumerate(pv_downloader.LANGUAGE_OPTIONS, start=1):
         lines.append(f"{i}) {label}")
     lines.append("شماره را بفرست (مثال: «1») یا برای گذشتن/بدون کپشن «رد کردن». برای لغو «لغو».")
+    return "\n".join(lines)
+
+
+def _caption_length_menu_text() -> str:
+    lines = ["✂️ کپشن کوتاه باشد یا بلند؟"]
+    for i, (_, label) in enumerate(pv_downloader.CAPTION_LENGTH_OPTIONS, start=1):
+        lines.append(f"{i}) {label}")
+    lines.append("شماره را بفرست (مثال: «1») یا برای حالت بلند «رد کردن». برای لغو «لغو».")
     return "\n".join(lines)
 
 
@@ -1275,8 +1351,10 @@ def _download_intro_text() -> str:
         "می‌دهم که دانلود است و فرم را شروع می‌کنم.\n"
         "۲) برای جست‌وجوی موضوعی دستور «دانلود موضوع \"...\"» را بفرست (مثلاً "
         "«دانلود موضوع \"داستان‌های ترسناک\"»)؛ فوراً در یوتیوب جست‌وجو می‌کنم، بعد "
-        "نوع (شورت/بلند) و بازهٔ نتایج را می‌پرسم، سپس فهرست را نشانت می‌دهم.\n"
-        "سپس کیفیت، تقسیم پارت، کپشن و مقصد را می‌پرسم. (دانلود اینستاگرام فعلاً غیرفعال است.)"
+        "نوع (شورت/بلند) و ترتیب نتایج (پربازدید/پربازدید لایک/جدیدترین) و بازهٔ "
+        "نتایج را می‌پرسم، سپس فهرست را نشانت می‌دهم.\n"
+        "سپس کیفیت، نسبت شورت، تقسیم پارت، کپشن و مقصد را می‌پرسم. "
+        "(دانلود اینستاگرام فعلاً غیرفعال است.)"
     )
 
 
@@ -1358,6 +1436,40 @@ def _search_range_menu_text(request: PvDownloadRequest) -> str:
         "به تعداد بازه‌ای که بدهی همان‌ها را از یوتیوب می‌آورم و فهرست می‌کنم تا انتخاب کنی. "
         "برای لغو «لغو».",
     ]
+    return "\n".join(lines)
+
+
+def _sort_menu_text(request: PvDownloadRequest) -> str:
+    """Ask how a **topic search** should be ordered (Section 3)."""
+
+    topic = str(request.source_ref or "").strip()
+    kind = str((request.entries or {}).get("kind") or "")
+    kind_label = {"short": "شورت", "long": "ویدیوی بلند"}.get(kind, "همه")
+    lines = [
+        f"🔀 نتایج «{topic}» ({kind_label}) را چطور مرتب کنم؟",
+        "",
+    ]
+    for i, (_, label) in enumerate(pv_downloader.SEARCH_SORTS, start=1):
+        lines.append(f"{i}) {label}")
+    lines += [
+        "",
+        "شماره یا نام گزینه را بفرست (پیشنهاد: «1» یعنی بیشترین بازدید — "
+        "نتایج کم‌بازدید خودکار حذف می‌شوند).",
+        "برای لغو «لغو».",
+    ]
+    return "\n".join(lines)
+
+
+def _ratio_menu_text() -> str:
+    """Ask for a Short's output aspect ratio (Section 3)."""
+
+    lines = ["🖼 نسبت (ابعاد) ویدیوی شورت را انتخاب کن:"]
+    for i, (_, label) in enumerate(pv_downloader.RATIO_OPTIONS, start=1):
+        lines.append(f"{i}) {label}")
+    lines.append(
+        "شماره یا نام گزینه را بفرست (مثال: «1»). «نسبت اصلی» یعنی بدون تغییر "
+        "(پیشنهادی). برای لغو «لغو»."
+    )
     return "\n".join(lines)
 
 
@@ -2234,6 +2346,12 @@ async def _download_preflight(
         limit = int(subscriptions.effective_pv_monthly_limit(contact))
     except (TypeError, ValueError):
         limit = 0
+    # Usage mode (Section 2): in ``tokens`` mode the user pays per item from the
+    # token wallet, so the plan's monthly post cap does not gate the flow (the
+    # balance does).  In ``plan`` mode the monthly cap applies as before.
+    billing_mode = subscriptions.effective_billing_mode(contact)
+    if billing_mode == "tokens":
+        limit = 0
     # A limit of 0 (no plan cap, or an admin override of 0) means unlimited.
     remaining = max(0, limit - used) if limit else None
     if limit and remaining is not None and remaining <= 0:
@@ -2310,6 +2428,17 @@ async def _start_download_request(
             "download_instagram_unavailable",
         )
     topic_query = str(topic or "").strip()
+    # Per-user add-ons (Section 2): the four features detached from the downloader
+    # core are resolved once here and stored on the request so every later step
+    # (caption, destination) is gated consistently for this user.
+    addons = subscriptions.effective_pv_addons(contact)
+    if topic_query and not addons.get("topic_search"):
+        return (
+            "🔒 «جست‌وجوی موضوعی» برای حساب شما فعال نیست. این قابلیت را می‌توانی "
+            "جدا از پلن از مدیر بخری. در همین حال می‌توانی لینک کانال یا پست را "
+            "بفرستی تا دانلود شود.",
+            "download_topic_search_locked",
+        )
     kind_counts: Optional[Dict[str, Any]] = None
     is_channel = bool(url) and pv_downloader._looks_like_channel_url(url)
     is_channel_menu = bool(url) and is_channel and not kind_hint
@@ -2376,6 +2505,7 @@ async def _start_download_request(
         "max_height": plan_max_height,
         "caption_style": str(feats.get("smart_caption") or "smart"),
         "quota_remaining": remaining,
+        "addons": addons,
     }
     balance = subscriptions.effective_token_balance(contact)
     if balance is not None:
@@ -2744,6 +2874,55 @@ async def _run_link_queue(
     return reply, intent
 
 
+async def _continue_topic_search(
+    request: PvDownloadRequest, kind: str, feats: Dict[str, Any]
+) -> Tuple[str, str]:
+    """After the kind (and sort) are chosen, run a topic search or ask the range.
+
+    A plan with ``posting_ranges`` asks the range first (the search then runs for
+    exactly that many results at the range step); otherwise the search runs here
+    with the user's sort so the listed posts are already curated.
+    """
+
+    source_ref = str(request.source_ref or "").strip()
+    sort = str((request.entries or {}).get("sort") or "views")
+    if feats.get("posting_ranges"):
+        _record_stage(request)
+        request.status = "awaiting_range"
+        return (_range_menu_text(request), "download_range_menu")
+    resolved = await pv_downloader.search(
+        source_ref,
+        kind=kind or None,
+        limit=int(getattr(settings, "PV_DOWNLOAD_SEARCH_LIMIT", 20) or 20),
+        sort=sort,
+    )
+    if not resolved.get("ok"):
+        return (
+            "⚠️ "
+            + str(resolved.get("message") or "جست‌وجوی موضوع ناموفق بود؛ دوباره تلاش کن."),
+            "download_probe_failed",
+        )
+    request.entries = dict(request.entries or {})
+    request.entries["entries"] = [
+        e for e in (resolved.get("entries") or []) if isinstance(e, dict)
+    ]
+    request.total_items = len(request.entries["entries"])
+    if resolved.get("title"):
+        request.source_title = resolved.get("title")
+    entries = _request_entries(request)
+    if not entries:
+        request.status = "awaiting_kind"
+        label = "شورت" if kind == "short" else ("ویدیوی بلند" if kind == "long" else "این گزینه")
+        return (
+            f"⚠️ برای {label} نتیجه‌ای پیدا نشد؛ گزینهٔ دیگری را انتخاب کن یا موضوع را "
+            "دقیق‌تر/دیگری بفرست.",
+            "download_kind_empty",
+        )
+    _record_stage(request)
+    request.status = "awaiting_count"
+    return (_count_menu_text(request), "download_count_menu")
+
+
 async def _handle_download_menu_step(
     db: AsyncSession,
     contact: PrivateChatContact,
@@ -2768,12 +2947,20 @@ async def _handle_download_menu_step(
     remaining = meta.get("quota_remaining")
     if not isinstance(remaining, int):
         remaining = None
+    # Per-user add-ons (Section 2).  Prefer the ones captured when the request
+    # started (so a mid-flow admin change cannot alter an in-flight request);
+    # fall back to resolving live for an older request without them.
+    addons = meta.get("addons")
+    if not isinstance(addons, dict):
+        addons = subscriptions.effective_pv_addons(contact)
 
     def _menu_for_status(status: str) -> Optional[Tuple[str, str]]:
         """Re-render the menu text for a status (used by «قبلی»/back)."""
 
         if status == "awaiting_kind":
             return (_kind_menu_text(request), "download_kind_menu")
+        if status == "awaiting_sort":
+            return (_sort_menu_text(request), "download_sort_menu")
         if status == "awaiting_range":
             return (_range_menu_text(request), "download_range_menu")
         if status == "awaiting_count":
@@ -2785,10 +2972,14 @@ async def _handle_download_menu_step(
             return (_range_menu_text(request), "download_range_menu")
         if status == "awaiting_quality":
             return (_quality_menu_text(plan_max_height), "download_quality_menu")
+        if status == "awaiting_ratio":
+            return (_ratio_menu_text(), "download_ratio_menu")
         if status == "awaiting_parts":
             return (_parts_menu_text(), "download_parts_menu")
         if status == "awaiting_language":
             return (_language_menu_text(), "download_language_menu")
+        if status == "awaiting_caption_length":
+            return (_caption_length_menu_text(), "download_caption_length_menu")
         if status == "awaiting_header":
             return (_header_menu_text(), "download_header_menu")
         if status == "awaiting_destination":
@@ -2827,7 +3018,7 @@ async def _handle_download_menu_step(
         return (_tag_menu_text(), "download_tag_menu")
 
     def _goto_destination() -> Tuple[str, str]:
-        if not feats.get("destination", True):
+        if not feats.get("destination", True) or not addons.get("repo_post", True):
             return _goto_tag()
         _record_stage(request)
         request.status = "awaiting_destination"
@@ -2841,12 +3032,34 @@ async def _handle_download_menu_step(
         return (_header_menu_text(), "download_header_menu")
 
     def _goto_language() -> Tuple[str, str]:
-        if caption_style == "none":
+        if caption_style == "none" or not addons.get("caption", True):
+            # Caption creation is a per-user add-on (Section 2); when it is off
+            # no caption is generated (``off``) and the flow moves on.
+            request.caption_lang = "off"
             return _goto_header()
         _record_stage(request)
         request.status = "awaiting_language"
         return (_language_menu_text(), "download_language_menu")
 
+    def _goto_caption_length() -> Tuple[str, str]:
+        # Caption length (Section 4.1): only asked when a caption will be made.
+        _record_stage(request)
+        request.status = "awaiting_caption_length"
+        return (_caption_length_menu_text(), "download_caption_length_menu")
+
+    if request.status == "awaiting_sort":
+        sort = _match_option(text, pv_downloader.SEARCH_SORTS)
+        if not sort and _is_skip(text):
+            sort = "views"
+        if not sort:
+            return (
+                "گزینهٔ مرتب‌سازی معتبر نبود؛ یکی از شماره‌های منو را بفرست.",
+                "download_sort_invalid",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["sort"] = sort
+        kind = str(request.entries.get("kind") or "")
+        return await _continue_topic_search(request, kind, feats)
     if request.status == "awaiting_kind":
         kind = _match_option(text, pv_downloader.KIND_OPTIONS)
         if not kind:
@@ -2888,31 +3101,14 @@ async def _handle_download_menu_step(
                 except (TypeError, ValueError):
                     pass
         elif request.source_kind == "search" and source_ref:
-            if feats.get("posting_ranges"):
-                # Range-first for a topic search: ask how many results the user
-                # wants, then run the search for exactly that many at the range
-                # step (nothing is fetched twice).
+            # A topic search is ordered per the user's choice (Section 3): ask
+            # for the sort before the range so a popularity sort can drop
+            # low-view/低-like items (nothing is invented).
+            if not str(request.entries.get("sort") or "").strip():
                 _record_stage(request)
-                request.status = "awaiting_range"
-                return (_range_menu_text(request), "download_range_menu")
-            resolved = await pv_downloader.search(
-                source_ref,
-                kind=kind,
-                limit=int(getattr(settings, "PV_DOWNLOAD_SEARCH_LIMIT", 20) or 20),
-            )
-            if resolved.get("ok"):
-                request.entries["entries"] = [
-                    e for e in (resolved.get("entries") or []) if isinstance(e, dict)
-                ]
-                if resolved.get("title"):
-                    request.source_title = resolved.get("title")
-                request.total_items = len(request.entries["entries"])
-            else:
-                return (
-                    "⚠️ "
-                    + str(resolved.get("message") or "جست‌وجوی موضوع ناموفق بود؛ دوباره تلاش کن."),
-                    "download_probe_failed",
-                )
+                request.status = "awaiting_sort"
+                return (_sort_menu_text(request), "download_sort_menu")
+            return await _continue_topic_search(request, kind, feats)
         entries = _request_entries(request)
         if not entries:
             request.status = "awaiting_kind"
@@ -2944,8 +3140,11 @@ async def _handle_download_menu_step(
             if need <= 0:
                 need = max(1, len(entries))
             need = min(need, _SEARCH_MAX_RESULTS)
+            sort = str((request.entries or {}).get("sort") or "views")
             try:
-                resolved = await pv_downloader.search(topic, kind=kind or None, limit=need)
+                resolved = await pv_downloader.search(
+                    topic, kind=kind or None, limit=need, sort=sort
+                )
             except Exception:  # noqa: BLE001 - never break the form on a search error
                 resolved = {"ok": False}
             if not resolved.get("ok"):
@@ -3106,6 +3305,32 @@ async def _handle_download_menu_step(
                 "download_quality_invalid",
             )
         request.quality = quality
+        # Shorts may be re-framed to a chosen aspect ratio (Section 3).  Only ask
+        # when the whole selection is shorts and the output is not audio-only.
+        if (
+            quality != "audio"
+            and _chosen_are_shorts(request)
+            and not str((request.entries or {}).get("ratio") or "").strip()
+        ):
+            _record_stage(request)
+            request.status = "awaiting_ratio"
+            return (_ratio_menu_text(), "download_ratio_menu")
+        if feats.get("part_split", True) and _needs_part_question(request):
+            _record_stage(request)
+            request.status = "awaiting_parts"
+            return (_parts_menu_text(), "download_parts_menu")
+        return _goto_language()
+    if request.status == "awaiting_ratio":
+        ratio = _match_option(text, pv_downloader.RATIO_OPTIONS)
+        if not ratio and _is_skip(text):
+            ratio = "original"
+        if not ratio:
+            return (
+                "نسبت معتبری انتخاب نشد؛ یکی از شماره‌های منو را بفرست.",
+                "download_ratio_invalid",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["ratio"] = ratio
         if feats.get("part_split", True) and _needs_part_question(request):
             _record_stage(request)
             request.status = "awaiting_parts"
@@ -3149,6 +3374,21 @@ async def _handle_download_menu_step(
                 "download_language_invalid",
             )
         request.caption_lang = lang
+        if lang == "off":
+            return _goto_header()
+        # A caption will be made -> ask the length (Section 4.1).
+        return _goto_caption_length()
+    if request.status == "awaiting_caption_length":
+        length = _match_option(text, pv_downloader.CAPTION_LENGTH_OPTIONS)
+        if not length and _is_skip(text):
+            length = "long"
+        if not length:
+            return (
+                "گزینهٔ معتبر نبود؛ عدد ۱ (کوتاه) یا ۲ (بلند) را بفرست.",
+                "download_caption_length_invalid",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["caption_length"] = length
         return _goto_header()
     if request.status == "awaiting_header":
         choice = _yesno(text)
@@ -3165,6 +3405,16 @@ async def _handle_download_menu_step(
         if not choice:
             request.entries.pop("destination", None)
             return _goto_tag()
+        if not addons.get("repo_target", True):
+            # Choosing a *specific* repository target is its own add-on.
+            request.entries.pop("destination", None)
+            tag_reply, _ = _goto_tag()
+            return (
+                "🔒 «ارسال به مخزن مورد نظر» برای حساب شما فعال نیست؛ فایل‌ها به "
+                "پیوی خودت ارسال می‌شود. برای فعال‌کردن این قابلیت از مدیر بخواه.\n\n"
+                + tag_reply,
+                "download_repo_target_locked",
+            )
         _record_stage(request)
         request.status = "awaiting_destination_link"
         return (_destination_picker_text(), "download_destination_link_menu")
@@ -3226,11 +3476,13 @@ async def _handle_download_menu_step(
 # «گزینهٔ معتبری انتخاب نشد؛ یکی از شماره‌های منو را بفرست» forever.
 _DOWNLOAD_MENU_INVALID_INTENTS = frozenset({
     "download_kind_invalid",
+    "download_sort_invalid",
     "download_range_invalid",
     "download_selection_invalid",
     "download_selection_out_of_range",
     "download_count_invalid",
     "download_quality_invalid",
+    "download_ratio_invalid",
     "download_parts_invalid",
     "download_language_invalid",
     "download_header_invalid",

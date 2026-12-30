@@ -889,10 +889,17 @@ def test_pv_downloader_menu_flow_and_queue(tmp_path, monkeypatch, db_factory):
             await db.commit()
             assert intent == "download_language_menu" and req.quality == "720"
 
-            # 5) caption language (optional step) -> header menu
+            # 5) caption language (optional step) -> caption length menu
             reply, intent = await pv._handle_download_menu(db, contact, req, "1")
             await db.commit()
+            assert intent == "download_caption_length_menu"
+            assert req.status == "awaiting_caption_length"
+
+            # 5a) caption length (بلند) -> header menu
+            reply, intent = await pv._handle_download_menu(db, contact, req, "2")
+            await db.commit()
             assert intent == "download_header_menu" and req.status == "awaiting_header"
+            assert (req.entries or {}).get("caption_length") == "long"
 
             # 5b) include the link header -> destination menu
             reply, intent = await pv._handle_download_menu(db, contact, req, "بله")
@@ -3471,6 +3478,7 @@ def test_pv_done_message_only_after_all_sent(tmp_path, monkeypatch, db_factory):
             await pv._handle_download_menu(db, contact, req, "همه")  # select both
             await pv._handle_download_menu(db, contact, req, "3")  # quality
             await pv._handle_download_menu(db, contact, req, "1")  # caption language
+            await pv._handle_download_menu(db, contact, req, "1")  # caption length: short
             await pv._handle_download_menu(db, contact, req, "نه")  # no header
             await pv._handle_download_menu(db, contact, req, "نه")  # no destination
             await pv._handle_download_menu(db, contact, req, "بدون تگ")
@@ -3525,8 +3533,8 @@ def test_pv_topic_search_asks_kind_then_lists(tmp_path, monkeypatch, db_factory)
     _write_pv_state(tmp_path)
     calls = []
 
-    async def _search(_query, *, limit=8, kind=None):
-        calls.append({"query": _query, "limit": limit, "kind": kind})
+    async def _search(_query, *, limit=8, kind=None, sort="relevance"):
+        calls.append({"query": _query, "limit": limit, "kind": kind, "sort": sort})
         mixed = [
             {"index": 1, "id": "s1", "url": "https://www.youtube.com/shorts/s1",
              "title": "شورت یک", "duration": 30, "is_short": True},
@@ -3574,11 +3582,17 @@ def test_pv_topic_search_asks_kind_then_lists(tmp_path, monkeypatch, db_factory)
             assert calls and calls[0]["query"] == "سرودهای حماسی"
             calls.clear()
 
-            # Pick «فقط شورت» -> the range is asked BEFORE the search runs.
+            # Pick «فقط شورت» -> the sort is asked, then the range, BEFORE any search.
             reply2, intent2 = await pv._handle_download_menu(db, contact, req, "1")
-            assert intent2 == "download_range_menu"
-            assert "نتایج یوتیوب" in reply2 and "سرودهای حماسی" in reply2
+            assert intent2 == "download_sort_menu"
+            assert "سرودهای حماسی" in reply2
             assert calls == []  # no search yet at the kind step
+
+            # Sort «۱ = بیشترین بازدید» -> then the range is asked.
+            reply2b, intent2b = await pv._handle_download_menu(db, contact, req, "1")
+            assert intent2b == "download_range_menu"
+            assert "نتایج یوتیوب" in reply2b and "سرودهای حماسی" in reply2b
+            assert calls == []  # no search yet at the range step
 
             # Range «20» -> search runs for exactly that many (filtered to shorts),
             # then the matching results are listed for selection.
@@ -3586,6 +3600,7 @@ def test_pv_topic_search_asks_kind_then_lists(tmp_path, monkeypatch, db_factory)
             assert intent3 == "download_selection_menu"
             assert req.status == "awaiting_selection"
             assert calls and calls[-1]["kind"] == "short" and calls[-1]["limit"] == 20
+            assert calls[-1]["sort"] == "views"
             entries = pv._request_entries(req)
             assert entries and all(e["is_short"] for e in entries)
             assert (req.entries or {}).get("window") == [1, 2]
@@ -3612,8 +3627,8 @@ def test_pv_topic_search_range_lists_requested_count(tmp_path, monkeypatch, db_f
     _write_pv_state(tmp_path)
     calls = []
 
-    async def _search(_query, *, limit=8, kind=None):
-        calls.append({"limit": limit, "kind": kind})
+    async def _search(_query, *, limit=8, kind=None, sort="relevance"):
+        calls.append({"limit": limit, "kind": kind, "sort": sort})
         entries = [
             {
                 "index": i, "id": f"v{i}", "url": f"https://youtu.be/v{i}",
@@ -3642,12 +3657,15 @@ def test_pv_topic_search_range_lists_requested_count(tmp_path, monkeypatch, db_f
             calls.clear()
 
             _, intent = await pv._handle_download_menu(db, contact, req, "2")  # long
+            assert intent == "download_sort_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "1")  # sort: views
             assert intent == "download_range_menu"
 
             # «10 تا 30» -> fetch 30 results; the window is exactly 10..30.
             reply, intent = await pv._handle_download_menu(db, contact, req, "10 تا 30")
             assert intent == "download_selection_menu"
             assert calls and calls[-1]["limit"] == 30
+            assert calls[-1]["sort"] == "views"
             assert (req.entries or {}).get("window") == list(range(10, 31))
             assert "نتایج بازهٔ 10 تا 30" in reply
 
@@ -4317,6 +4335,53 @@ def test_pv_clear_history_service_and_api(tmp_path, monkeypatch, db_factory):
         assert cleared.status_code == 200, cleared.text
         body = cleared.json()
         assert body["ok"] is True and body["deleted"] >= 1
+
+
+def test_pv_addon_gates_caption_and_destination(tmp_path, monkeypatch, db_factory):
+    """Section 2: caption/repo add-ons skip their steps for a user without them."""
+
+    from app.bot.services import private_chat as pv
+
+    monkeypatch.setenv("EITAA_BRIDGE_OUTBOX_DIR", str(tmp_path / "outbox"))
+    user = f"79{uuid.uuid4().int % 1000000:06d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user,
+                type("P", (), {"first_name": "ت", "last_name": None, "username": None})(),
+            )
+            contact.subscription_plan = "gold"
+            await db.commit()
+            from app.models.private_chat import PvDownloadRequest
+
+            entry = {"url": "https://youtu.be/a", "id": "a", "title": "A", "is_short": True}
+            req = PvDownloadRequest(
+                contact_id=contact.id, user_id=user, peer_id=user,
+                status="awaiting_quality", source_kind="url", selected=[1],
+                entries={
+                    "entries": [entry], "chosen": [entry],
+                    "plan": "gold", "max_height": 1080, "caption_style": "smart",
+                    "addons": {"topic_search": True, "repo_post": False,
+                               "caption": False, "repo_target": False},
+                },
+            )
+            db.add(req)
+            await db.flush()
+            # Quality -> a Short is offered a ratio (Section 3) before the rest.
+            reply, intent = await pv._handle_download_menu(db, contact, req, "1")
+            assert intent == "download_ratio_menu", (reply, intent)
+            # Ratio «نسبت اصلی» -> caption add-on off -> the language step is skipped.
+            reply, intent = await pv._handle_download_menu(db, contact, req, "1")
+            assert intent == "download_header_menu", (reply, intent)
+            assert req.caption_lang == "off"
+            # Header answered -> destination add-on off -> straight to the tag step.
+            reply, intent = await pv._handle_download_menu(db, contact, req, "نه")
+            assert intent == "download_tag_menu", (reply, intent)
+            assert req.status == "awaiting_tag"
+
+    asyncio.run(scenario())
 
 
 
