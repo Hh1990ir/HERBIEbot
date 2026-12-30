@@ -2829,6 +2829,35 @@ async def api_private_delete_contact(
 
 
 @router.post(
+    "/api/private/contacts/{contact_id}/clear-history",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_clear_contact_history(
+    request: Request,
+    contact_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Delete one PV user's recorded messages so their memory starts fresh."""
+
+    principal = _require_global_pv(request)
+    result = await private_chat_service.clear_contact_history(db, contact_id, commit=True)
+    if not result.get("ok"):
+        raise HTTPException(
+            status_code=404,
+            detail=result.get("message") or "کاربر لیست پیوی پیدا نشد.",
+        )
+    await audit_event(
+        db,
+        "private.history_cleared",
+        actor=principal,
+        detail={"contact_id": contact_id, "deleted": result.get("deleted")},
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {"ok": True, "contact_id": contact_id, "deleted": result.get("deleted")}
+
+
+@router.post(
     "/api/private/contacts/{contact_id}/gate",
     dependencies=[Depends(verify_dashboard_secret)],
 )

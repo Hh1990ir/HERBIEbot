@@ -4053,6 +4053,195 @@ def test_pv_under_quality_gets_honest_notice(tmp_path, monkeypatch, db_factory):
     asyncio.run(scenario())
 
 
+# ---------------------------------------------------------------------------
+# Dedup robustness (the live PV HTTP 500) + in-flight guard
+# ---------------------------------------------------------------------------
+
+
+def test_pv_duplicate_event_key_never_500(tmp_path, monkeypatch):
+    """A duplicated dedup row must not break PV handling (the reported 500).
+
+    After a laptop restart the bridge re-posts recent messages; a race could
+    insert two ``processed_events`` rows for one event key, which then made the
+    dedup lookup raise ``MultipleResultsFound`` and returned HTTP 500 for every
+    later re-post (so no reply was ever sent).  The lookup is now duplicate-
+    tolerant and the second copy is reported as a duplicate, never a 500.
+    """
+
+    from app.core.database import AsyncSessionLocal
+    from app.models.part10 import ProcessedEvent
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    peer = "5551" + str(uuid.uuid4().int % 100000).zfill(5)
+    base = {
+        "event": "message",
+        "private_chat": True,
+        "peer_id": peer,
+        "user_id": peer,
+        "message_type": "text",
+        "bridge_mid": "91001",
+        "text": "سلام هربی",
+    }
+    with TestClient(app) as client:
+        _login(client)
+        client.patch("/api/private/settings", json={"enabled": True})
+        first = client.post(
+            f"/api/v1/webhook/eitaa/pv/{peer}", json=base, headers=_WEBHOOK_HEADERS
+        )
+        assert first.status_code == 200, first.text
+
+        # Simulate the race that produced duplicate dedup rows in the live DB.
+        async def _add_duplicate() -> None:
+            async with AsyncSessionLocal() as db:
+                db.add(
+                    ProcessedEvent(
+                        event_key=f"pv:{peer}:91001",
+                        event_type="private_message",
+                        result={"intent": "chat"},
+                    )
+                )
+                await db.commit()
+
+        asyncio.run(_add_duplicate())
+
+        again = client.post(
+            f"/api/v1/webhook/eitaa/pv/{peer}", json=base, headers=_WEBHOOK_HEADERS
+        )
+        assert again.status_code == 200, again.text
+        assert again.json()["detail"]["reason"] == "duplicate"
+
+
+def test_pv_in_flight_guard_blocks_concurrent_duplicate(monkeypatch):
+    """A second concurrent copy of the same message is short-circuited."""
+
+    from app.bot.services import private_chat as pv
+
+    class _Payload:
+        peer_id = "123456"
+        user_id = "123456"
+        private_chat = True
+        bridge_mid = "777"
+
+        def model_dump(self):
+            return {"bridge_mid": "777", "text": "hi", "peer_id": "123456"}
+
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fake_inner(db, peer_ref, payload, engine):
+        started.set()
+        await release.wait()
+        return {
+            "ok": True,
+            "private_chat": True,
+            "handled": True,
+            "ignored": False,
+            "intent": "chat",
+            "reply": "پاسخ",
+            "actions": [],
+            "detail": {},
+        }
+
+    monkeypatch.setattr(pv, "_process_private_event_inner", fake_inner)
+
+    async def scenario():
+        first_task = asyncio.create_task(
+            pv.process_private_event(None, "123456", _Payload(), None)
+        )
+        await started.wait()
+        second = await pv.process_private_event(None, "123456", _Payload(), None)
+        assert second["ok"] is True
+        assert second["detail"]["reason"] == "in_flight"
+        release.set()
+        first = await first_task
+        assert first["handled"] is True
+        # Once finished, the guard is cleared and a normal call is processed.
+        third = await pv.process_private_event(None, "123456", _Payload(), None)
+        assert third["handled"] is True
+
+    asyncio.run(scenario())
+
+
+def test_pv_clear_history_service_and_api(tmp_path, monkeypatch, db_factory):
+    """Clearing one user's history wipes their PV messages and starts fresh."""
+
+    from sqlalchemy import func, select
+
+    from app.bot.services import private_chat as pv
+    from app.models.private_chat import PrivateChatMessage
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, "66001", type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+            for i in range(3):
+                await pv._record_message(
+                    db,
+                    contact,
+                    direction="in" if i % 2 == 0 else "out",
+                    text=f"m{i}",
+                    intent="inbound" if i % 2 == 0 else "chat",
+                    status="received",
+                )
+            await db.commit()
+            before = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(PrivateChatMessage)
+                    .where(PrivateChatMessage.contact_id == contact.id)
+                )
+            ).scalar()
+            assert int(before) == 3
+
+            res = await pv.clear_contact_history(db, contact.id, commit=True)
+            assert res["ok"] is True and res["deleted"] == 3
+            after = (
+                await db.execute(
+                    select(func.count())
+                    .select_from(PrivateChatMessage)
+                    .where(PrivateChatMessage.contact_id == contact.id)
+                )
+            ).scalar()
+            assert int(after) == 0
+            await db.refresh(contact)
+            assert contact.last_message_at is None
+
+    asyncio.run(scenario())
+
+    # The dashboard endpoint clears through the same real service.
+    peer = "5552" + str(uuid.uuid4().int % 100000).zfill(5)
+    with TestClient(app) as client:
+        _login(client)
+        client.patch("/api/private/settings", json={"enabled": True})
+        client.post(
+            f"/api/v1/webhook/eitaa/pv/{peer}",
+            json={
+                "event": "message",
+                "private_chat": True,
+                "peer_id": peer,
+                "user_id": peer,
+                "message_type": "text",
+                "bridge_mid": "92001",
+                "text": "سلام",
+            },
+            headers=_WEBHOOK_HEADERS,
+        )
+        contacts = client.get("/api/private/contacts").json()["contacts"]
+        cid = [c for c in contacts if c["user_id"] == peer][0]["id"]
+        cleared = client.post(f"/api/private/contacts/{cid}/clear-history")
+        assert cleared.status_code == 200, cleared.text
+        body = cleared.json()
+        assert body["ok"] is True and body["deleted"] >= 1
+
+
+
 
 
 

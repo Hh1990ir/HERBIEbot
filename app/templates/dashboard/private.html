@@ -575,6 +575,7 @@
       (c.enabled ? "⏸️ غیرفعال" : "▶️ فعال") + "</button> " +
       "<button class='btn btn-sm " + (c.blocked ? "btn-outline" : "btn-danger") + "' data-pv-block='" + escapeHtml(c.id) + "'>" +
       (c.blocked ? "♻️ رفع مسدودی" : "🚫 مسدود") + "</button> " +
+      "<button class='btn btn-sm btn-outline' data-pv-clear='" + escapeHtml(c.id) + "' title='حذف کل حافظه و پیام‌های ثبت‌شدهٔ این کاربر'>🧹 پاک‌سازی تاریخچه</button> " +
       "<button class='btn btn-sm btn-danger' data-pv-delete='" + escapeHtml(c.id) + "'>🗑️ حذف</button>";
     return "<tr data-id='" + escapeHtml(c.id) + "'>" +
       "<td>" + escapeHtml(name) + tag + "</td>" +
@@ -1082,6 +1083,7 @@
       if (!target || !target.getAttribute) return;
       var toggleId = target.getAttribute("data-pv-toggle");
       var blockId = target.getAttribute("data-pv-block");
+      var clearId = target.getAttribute("data-pv-clear");
       var deleteId = target.getAttribute("data-pv-delete");
       var tr = target.closest ? target.closest("tr") : null;
       if (toggleId) {
@@ -1108,6 +1110,16 @@
             body: JSON.stringify({ blocked: wantBlocked }),
           }));
           pvShow("✅ وضعیت مسدودی بروزرسانی شد.", "ok");
+          await pvRefresh();
+        } catch (err) {
+          pvShow("❌ " + err.message, "err");
+        } finally { target.disabled = false; }
+      } else if (clearId) {
+        if (!window.confirm("کل حافظه و پیام‌های ثبت‌شدهٔ این کاربر پاک شود؟ هربی این کاربر را از صفر می‌شناسد و دیگر چیزی از گفتگوهای قبلی به‌خاطر ندارد. (حساب کاربر، اشتراک و سابقهٔ دانلود حذف نمی‌شود)")) return;
+        target.disabled = true;
+        try {
+          var clearRes = await readJson(await apiFetch("/api/private/contacts/" + encodeURIComponent(clearId) + "/clear-history", { method: "POST" }));
+          pvShow("✅ تاریخچهٔ این کاربر پاک شد (" + (clearRes.deleted || 0) + " پیام حذف شد).", "ok");
           await pvRefresh();
         } catch (err) {
           pvShow("❌ " + err.message, "err");

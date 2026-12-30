@@ -149,6 +149,42 @@ KEEPALIVE_MAX_BACKOFF = max(
     KEEPALIVE_BACKOFF, _env_float("EITAA_BRIDGE_KEEPALIVE_MAX_BACKOFF", 300.0)
 )
 MAX_PAGES = 5
+# A single failing private chat (e.g. an unresolvable peer that always raises
+# ``Page.evaluate: Object`` or a webhook that keeps erroring) must not be retried
+# on every 1-second pulse: it is skipped with a capped, growing backoff so one
+# broken chat can never starve the others.
+PV_ERROR_BACKOFF = max(5.0, _env_float("EITAA_BRIDGE_PV_ERROR_BACKOFF", 30.0))
+PV_ERROR_MAX_BACKOFF = max(
+    PV_ERROR_BACKOFF, _env_float("EITAA_BRIDGE_PV_ERROR_MAX_BACKOFF", 600.0)
+)
+
+
+def _pv_skip_active(st: Dict[str, Any]) -> bool:
+    """True while a repeatedly failing private chat is in its backoff window."""
+
+    until = st.get("skip_until")
+    try:
+        return until is not None and time.time() < float(until)
+    except (TypeError, ValueError):
+        return False
+
+
+def _pv_mark_failure(st: Dict[str, Any]) -> None:
+    """Record a failure and set a capped, growing skip window for the chat."""
+
+    try:
+        count = int(st.get("fail_count") or 0)
+    except (TypeError, ValueError):
+        count = 0
+    count += 1
+    st["fail_count"] = count
+    delay = min(PV_ERROR_BACKOFF * (2 ** (count - 1)), PV_ERROR_MAX_BACKOFF)
+    st["skip_until"] = time.time() + delay
+
+
+def _pv_mark_success(st: Dict[str, Any]) -> None:
+    st["fail_count"] = 0
+    st["skip_until"] = None
 
 
 # ---------------------------------------------------------------------------
@@ -3385,6 +3421,10 @@ class BridgeRunner:
                 },
             )
             st["last_poll_at"] = _now_iso()
+            if _pv_skip_active(st):
+                # A previous poll for this chat failed hard; wait out the
+                # backoff so one broken chat cannot retry on every pulse.
+                continue
 
             cursor_key = f"pv:{user_id}"
             cursor = to_int(self.cursors.get(cursor_key))
@@ -3450,6 +3490,7 @@ class BridgeRunner:
                 st["last_error"] = _preview(f"pollPeer ناموفق بود: {exc}", 300)
                 logger.warning("PV poll fetch failed user=%s: %s", user_id, exc)
                 self.add_error(f"پیوی {user_id}: {exc}")
+                _pv_mark_failure(st)
                 return
             if not isinstance(res, dict):
                 break
@@ -3511,6 +3552,7 @@ class BridgeRunner:
             return
 
         all_msgs.sort(key=lambda m: to_int(m.get("mid")) or 0)
+        hard_failed = False
         for raw in all_msgs:
             m_mid = str(raw.get("mid") or "").strip()
             m_mid_int = to_int(m_mid)
@@ -3536,6 +3578,8 @@ class BridgeRunner:
                         st["last_error"] = _preview(error, 300)
                         self.add_error(f"پیوی {user_id}: {error}")
                         failed = True
+                        hard_failed = True
+                        _pv_mark_failure(st)
                         break
                     reply_text = data.get("reply")
                     intent = data.get("intent")
@@ -3579,6 +3623,8 @@ class BridgeRunner:
                 write_cursors(self.cursors)
                 st["last_mid"] = str(cursor)
             st["last_error"] = None
+        if not hard_failed:
+            _pv_mark_success(st)
 
     # ---- main loop -----------------------------------------------------
 

@@ -55,6 +55,13 @@ from app.models.private_chat import (
 
 logger = logging.getLogger("herby.private_chat")
 
+# In-process guard against two concurrent webhook posts of the same message.
+# The bridge can re-post a message while the first (slow AI) reply is still
+# running; without this guard both would pass the DB dedup check and insert
+# duplicate ``processed_events`` rows (which then broke the dedup lookup with
+# ``MultipleResultsFound`` and returned HTTP 500 for every later re-post).
+_PV_INFLIGHT: "set[str]" = set()
+
 PV_SETTINGS_ID = "global"
 PV_CHAT_INTENT = "chat"
 PV_MENU_STATUSES = (
@@ -449,6 +456,30 @@ async def delete_contact(db: AsyncSession, contact_id: str, *, commit: bool = Tr
         row = await get_settings_row(db)
         sync_bridge_pv_config_from_db(row, await _contacts_for_bridge(db))
     return {"ok": True, "contact_id": contact_id}
+
+
+async def clear_contact_history(
+    db: AsyncSession, contact_id: str, *, commit: bool = True
+) -> Dict[str, Any]:
+    """Delete one PV user's recorded messages so their memory starts fresh.
+
+    Removes the contact's ``private_chat_messages`` rows (which are also the PV
+    AI conversation memory) and resets ``last_message_at``.  The contact row,
+    their plan/quota, download history and every other user are left untouched.
+    """
+
+    contact = await db.get(PrivateChatContact, contact_id)
+    if contact is None:
+        return {"ok": False, "error": "not_found", "message": "کاربر لیست پیوی پیدا نشد."}
+    result = await db.execute(
+        delete(PrivateChatMessage).where(PrivateChatMessage.contact_id == contact.id)
+    )
+    deleted = int(result.rowcount or 0)
+    contact.last_message_at = None
+    await db.flush()
+    if commit:
+        await db.commit()
+    return {"ok": True, "contact_id": contact_id, "deleted": deleted}
 
 
 async def set_download_limit(
@@ -3418,6 +3449,48 @@ async def process_private_event(
     payload: Any,
     engine: Any,
 ) -> Dict[str, Any]:
+    """Serialise PV handling per message and guard against duplicate posts.
+
+    The bridge can re-post the same private message (e.g. after a restart or a
+    slow reply).  An in-process guard keyed by the message's event key keeps two
+    concurrent copies from both running the (slow) AI reply and inserting
+    duplicate dedup rows; the second copy returns an honest "in flight" result
+    so the bridge stops retrying it.
+    """
+
+    user_id = str(
+        getattr(payload, "peer_id", None)
+        or peer_ref
+        or getattr(payload, "user_id", None)
+        or ""
+    ).strip()
+    payload_dump = payload.model_dump() if hasattr(payload, "model_dump") else {}
+    event_key = _event_key(payload_dump, user_id)
+    if event_key in _PV_INFLIGHT:
+        return {
+            "ok": True,
+            "private_chat": True,
+            "handled": False,
+            "ignored": True,
+            "intent": None,
+            "reply": "",
+            "actions": [],
+            "sent_to_group": False,
+            "detail": {"reason": "in_flight"},
+        }
+    _PV_INFLIGHT.add(event_key)
+    try:
+        return await _process_private_event_inner(db, peer_ref, payload, engine)
+    finally:
+        _PV_INFLIGHT.discard(event_key)
+
+
+async def _process_private_event_inner(
+    db: AsyncSession,
+    peer_ref: str,
+    payload: Any,
+    engine: Any,
+) -> Dict[str, Any]:
     """Process one inbound PV webhook payload from the local bridge.
 
     Always returns a JSON-serializable result for the bridge; the bridge is
@@ -3488,7 +3561,12 @@ async def process_private_event(
 
     event_key = _event_key(payload.model_dump() if hasattr(payload, "model_dump") else {}, user_id)
     duplicate = (
-        await db.execute(select(ProcessedEvent).where(ProcessedEvent.event_key == event_key))
+        await db.execute(
+            select(ProcessedEvent)
+            .where(ProcessedEvent.event_key == event_key)
+            .order_by(ProcessedEvent.occurred_at.desc())
+            .limit(1)
+        )
     ).scalar_one_or_none()
     if duplicate is not None:
         result.update({"handled": False, "ignored": True, "detail": {"reason": "duplicate"}})
