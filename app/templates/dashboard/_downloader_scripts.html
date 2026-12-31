@@ -52,6 +52,7 @@
     if (!wrap) return;
     if (!requests.length) {
       wrap.innerHTML = "<p class='muted'>درخواستی با این فیلتر پیدا نشد.</p>";
+      pvCollapsible("pvQueueRequestsWrap");
       return;
     }
     var html = "<table><thead><tr><th>کاربر</th><th>منبع</th><th>وضعیت</th><th>پیشرفت</th><th>کیفیت</th><th>خطا</th><th>زمان</th><th>عملیات</th></tr></thead><tbody>";
@@ -79,6 +80,7 @@
         "<td style='white-space:nowrap;'>" + actions + "</td></tr>";
     });
     wrap.innerHTML = html + "</tbody></table>";
+    pvCollapsible("pvQueueRequestsWrap");
   }
 
   function pvRenderQueueItems(items) {
@@ -86,6 +88,7 @@
     if (!wrap) return;
     if (!items.length) {
       wrap.innerHTML = "<p class='muted'>فایلی با این فیلتر پیدا نشد.</p>";
+      pvCollapsible("pvDownloadsWrap");
       return;
     }
     var html = "<table><thead><tr><th>کاربر</th><th>#</th><th>عنوان</th><th>کیفیت</th><th>کپشن</th><th>حجم</th><th>وضعیت</th><th>زمان</th><th>خطا</th><th>عملیات</th></tr></thead><tbody>";
@@ -119,6 +122,7 @@
         "<td style='white-space:nowrap;'>" + action + "</td></tr>";
     });
     wrap.innerHTML = html + "</tbody></table>";
+    pvCollapsible("pvDownloadsWrap");
   }
 
   function pvRenderQueue(data) {

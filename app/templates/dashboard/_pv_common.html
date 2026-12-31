@@ -1,9 +1,64 @@
+<style>
+  /* Show more / show less for long dashboard lists (download queue, latest
+     PV messages, contacts…).  A list is clipped to a fixed height and a toggle
+     button (below it) expands/collapses it.  The button is a sibling of the
+     table wrapper, so it survives the dynamic re-renders. */
+  .pv-clp { max-height: 330px; overflow: hidden; }
+  .pv-clp.pv-clp-open { max-height: none; overflow: visible; }
+  .pv-collapse-btn {
+    margin-top: 8px; display: inline-flex; align-items: center; gap: 6px;
+  }
+</style>
 <script>
   /* Shared PV / downloader helpers. `escapeHtml`, `showAlert`, `apiFetch`
      and `readJson` come from the shared /static/js/herbie.js bundle. */
   var $ = function (id) { return document.getElementById(id); };
 
   function pvShow(message, kind) { showAlert("pvAlert", message, kind); }
+
+  /* Collapse a long list: when it has more than `maxRows` body rows, clip it to
+     a fixed height and add a «نمایش بیشتر / بستن» toggle.  Safe to call after
+     every re-render (the wrapper keeps its classes, the button is a sibling). */
+  var PV_COLLAPSE_MAX_ROWS = 8;
+
+  function pvCollapsible(wrapId, maxRows) {
+    var wrap = $(wrapId);
+    if (!wrap) return;
+    maxRows = maxRows || PV_COLLAPSE_MAX_ROWS;
+    var rows = wrap.querySelectorAll("tbody tr").length;
+    var btn = wrap.parentElement
+      ? wrap.parentElement.querySelector("[data-pv-collapse-btn='" + wrapId + "']")
+      : null;
+    if (rows <= maxRows) {
+      wrap.classList.remove("pv-clp", "pv-clp-open");
+      if (btn) btn.style.display = "none";
+      return;
+    }
+    if (!btn) {
+      btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = "btn btn-outline btn-sm pv-collapse-btn";
+      btn.setAttribute("data-pv-collapse-btn", wrapId);
+      btn.onclick = function () { pvCollapseToggle(wrapId); };
+      wrap.insertAdjacentElement("afterend", btn);
+    }
+    btn.style.display = "";
+    wrap.classList.add("pv-clp");
+    // Keep the expanded state across re-renders; otherwise start collapsed.
+    if (!wrap.classList.contains("pv-clp-open")) {
+      btn.textContent = "نمایش بیشتر ⌄";
+    } else {
+      btn.textContent = "بستن ⌃";
+    }
+  }
+
+  function pvCollapseToggle(wrapId) {
+    var wrap = $(wrapId);
+    if (!wrap) return;
+    var open = wrap.classList.toggle("pv-clp-open");
+    var btn = document.querySelector("[data-pv-collapse-btn='" + wrapId + "']");
+    if (btn) btn.textContent = open ? "بستن ⌃" : "نمایش بیشتر ⌄";
+  }
 
   function pvFmt(value) {
     if (!value) return "—";

@@ -36,6 +36,15 @@
   }
   .pv-addon-row select option { background: #0d1330; color: var(--text); }
   .tabs { margin-bottom: 14px; }
+  /* Table size (density) control — «اندازهٔ جدول». */
+  .sub-size-select {
+    background: #0d1330; color: var(--text); border: 1px solid rgba(124, 108, 255, 0.3);
+    border-radius: 10px; padding: 8px 10px; font: inherit; font-size: 0.85rem;
+  }
+  body.sub-size-sm .data-table { font-size: 0.76rem; }
+  body.sub-size-sm .data-table th, body.sub-size-sm .data-table td { padding: 0.3rem 0.45rem; }
+  body.sub-size-lg .data-table { font-size: 0.95rem; }
+  body.sub-size-lg .data-table th, body.sub-size-lg .data-table td { padding: 0.75rem 0.9rem; }
 </style>
 
 <div class="page-hero">
@@ -49,6 +58,14 @@
     </p>
   </div>
   <div class="actions">
+    <label class="muted" style="display:flex; align-items:center; gap:6px; font-size:0.85rem;">
+      📏 اندازهٔ جدول
+      <select id="subTableSize" class="sub-size-select" onchange="subSetTableSize(this.value)">
+        <option value="sm">کوچک</option>
+        <option value="" selected>معمولی</option>
+        <option value="lg">بزرگ</option>
+      </select>
+    </label>
     <button type="button" class="btn btn-outline" onclick="subRefresh(this)">🔄 بروزرسانی</button>
     <a class="btn btn-outline" href="/dashboard">⬅️ بازگشت به داشبورد</a>
   </div>
@@ -227,6 +244,21 @@
   var SUBS = INITIAL || {};
   var GROUP_PLANS = SUBS.group_plans || [];
   var PV_PLANS = SUBS.pv_plans || [];
+
+  // «اندازهٔ جدول»: table density (small / normal / large), remembered locally.
+  function subSetTableSize(v) {
+    document.body.classList.remove("sub-size-sm", "sub-size-lg");
+    if (v === "sm") document.body.classList.add("sub-size-sm");
+    if (v === "lg") document.body.classList.add("sub-size-lg");
+    try { localStorage.setItem("herby_sub_table_size", v || ""); } catch (e) {}
+  }
+  (function () {
+    var saved = "";
+    try { saved = localStorage.getItem("herby_sub_table_size") || ""; } catch (e) {}
+    var sel = $("subTableSize");
+    if (sel) sel.value = saved;
+    subSetTableSize(saved);
+  })();
   var GROUPS = SUBS.groups || [];
   var CONTACTS = SUBS.contacts || [];
   var selectedGroups = {};

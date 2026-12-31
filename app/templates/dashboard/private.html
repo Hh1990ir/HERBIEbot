@@ -382,15 +382,18 @@
     }
     if (!contacts.length) {
       wrap.innerHTML = "<p class='muted'>هنوز کاربری در لیست سفید نیست.</p>";
+      pvCollapsible("pvContactsWrap");
       return;
     }
     if (!visible.length) {
       wrap.innerHTML = "<p class='muted'>کاربری با این جست‌وجو پیدا نشد.</p>";
+      pvCollapsible("pvContactsWrap");
       return;
     }
     var html = "<table><thead><tr><th>نام</th><th>شناسه</th><th>یوزرنیم</th><th>وضعیت</th><th>یادداشت</th><th>آخرین پیام</th><th>عملیات</th></tr></thead><tbody>";
     visible.forEach(function (c) { html += pvContactRow(c); });
     wrap.innerHTML = html + "</tbody></table>";
+    pvCollapsible("pvContactsWrap");
   }
 
   function pvFilterContacts() {
@@ -403,6 +406,7 @@
     if (!wrap) return;
     if (!msgs.length) {
       wrap.innerHTML = "<p class='muted'>هنوز پیامی رد و بدل نشده است.</p>";
+      pvCollapsible("pvMessagesWrap");
       return;
     }
     var html = "<table><thead><tr><th>کاربر</th><th>جهت</th><th>نوع</th><th>متن</th><th>وضعیت</th><th>زمان</th></tr></thead><tbody>";
@@ -417,6 +421,7 @@
         "<td>" + escapeHtml(pvFmt(m.created_at)) + "</td></tr>";
     });
     wrap.innerHTML = html + "</tbody></table>";
+    pvCollapsible("pvMessagesWrap");
   }
 
   function pvRenderAll(data) {
