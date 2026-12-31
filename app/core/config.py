@@ -308,6 +308,12 @@ class Settings(BaseSettings):
     # (scrolling thousands of tiles is slow); longer/full enumerations use
     # yt-dlp while the header count still comes from the page.
     PV_DOWNLOAD_CHANNEL_SCROLL_MAX: int = Field(600, ge=20, le=5000)
+    # Topic search runs through a real browser first (open the YouTube search
+    # for the topic, select the Shorts/Videos tab, scroll-list the requested
+    # count) so a «شورت» request returns actual Shorts.  When the browser cannot
+    # help (Playwright missing, bot wall, not signed in, empty result) the
+    # yt-dlp search is used instead.  Nothing is ever faked.
+    PV_DOWNLOAD_SEARCH_BROWSER: bool = True
 
     # --- Subscription plans (group management + PV/downloader) ---------------
     # Two plan families are assignable per group (``group_configs``) and per PV

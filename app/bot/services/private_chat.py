@@ -1277,11 +1277,12 @@ def _parts_menu_text() -> str:
     cap = int(settings.PV_DOWNLOAD_PART_MAX_MB or 20)
     return (
         f"📦 محدودیت ارسال ویدیوی ایتا حدود {cap} مگابایت است. پست‌های بلندتر از این، "
-        "به‌صورت خودکار «پارت‌پارت» ارسال می‌شوند.\n"
+        "به‌صورت خودکار «پارت‌پارت» ارسال می‌شوند. برای شورت‌ها و پست‌های کوچک‌تر هم "
+        "می‌توانی دلخواه پارت‌بندی کنی (مثلاً پارت‌های ~۱ مگ).\n"
         "پارت‌ها را چطور تقسیم کنم؟\n"
         "۱) خودکار (به‌اندازهٔ لازم تقسیم شود تا هر پارت زیر سقف بماند)\n"
         "۲) بر اساس مدت زمان — مثال: «15 دقیقه»\n"
-        "۳) بر اساس حجم — مثال: «18 مگ»\n"
+        "۳) بر اساس حجم — مثال: «18 مگ» یا «1 مگ»\n"
         f"شماره، یا مستقیم مثل «10 دقیقه» / «18 مگ» / «خودکار» را بفرست "
         f"(هر پارت همیشه زیر {cap} مگ نگه داشته می‌شود). برای لغو «لغو»."
     )
@@ -1825,15 +1826,17 @@ _MIN_PART_MARKERS = ("دقیقه", "دقیقهای", "دقیقه ای", "دقی�
 
 
 def _needs_part_question(request: PvDownloadRequest) -> bool:
-    """Ask the part-size question only when the selection is (or may be) long.
+    """Ask the part-size question for long content AND shorts.
 
-    Short posts are never asked: a file over the cap is still split
-    automatically.  A user who explicitly picked the «long» kind (or sent a
-    single long video link) is asked how to divide the parts.
+    Both kinds are asked so the user can choose how to divide the parts — and,
+    for shorts (or any small/under-cap file), can even divide the post into
+    chosen part sizes (e.g. ~1 MB parts).  A file over the upload cap is always
+    split automatically regardless of this question.
     """
 
     entries = request.entries if isinstance(request.entries, dict) else {}
-    if str(entries.get("kind") or "").strip().lower() == "long":
+    kind = str(entries.get("kind") or "").strip().lower()
+    if kind in ("short", "long"):
         return True
     return bool(entries.get("single_long"))
 

@@ -23,6 +23,9 @@ def _patch_run(monkeypatch, entries, *, capture=None):
 
     monkeypatch.setattr(pv_downloader, "_run", _run)
     monkeypatch.setattr(pv_downloader, "ytdlp_available", lambda: True)
+    # These tests exercise the yt-dlp fallback path, so keep the browser topic
+    # search out of the way (it is covered by its own test below).
+    monkeypatch.setattr(pv_downloader, "search_browser_enabled", lambda: False)
 
 
 def test_search_shorts_targets_shorts_tab(monkeypatch):
@@ -147,3 +150,134 @@ def test_apply_ratio_runs_ffmpeg(tmp_path, monkeypatch):
     res = asyncio.run(pv_downloader.apply_ratio(str(src), "1:1"))
     assert res["ok"] and res["file_name"] == "v-1x1.mp4"
     assert res["size"] == 16
+
+
+# ---------------------------------------------------------------------------
+# Browser topic search (the requested human-like flow) + yt-dlp fallback
+# ---------------------------------------------------------------------------
+
+
+def test_search_prefers_browser_topic_search(monkeypatch):
+    """A shorts/long topic search runs through the browser first."""
+
+    from app.bot.services import yt_search
+
+    calls = {"run": 0}
+
+    async def _run(args, **kwargs):
+        calls["run"] += 1
+        return 0, json.dumps({"entries": []}), ""
+
+    async def fake_search_topic(query, *, kind="any", limit=20, **kwargs):
+        assert kind == "short"
+        return {
+            "ok": True,
+            "extractor": "youtube_browser",
+            "entries": [
+                {"index": 1, "id": "s1", "url": "https://www.youtube.com/shorts/s1",
+                 "title": "گربه بامزه", "duration": 20, "is_short": True},
+                {"index": 2, "id": "s2", "url": "https://www.youtube.com/shorts/s2",
+                 "title": "گربه خسیس", "duration": 30, "is_short": True},
+            ],
+        }
+
+    monkeypatch.setattr(pv_downloader, "_run", _run)
+    monkeypatch.setattr(pv_downloader, "ytdlp_available", lambda: True)
+    monkeypatch.setattr(pv_downloader, "search_browser_enabled", lambda: True)
+    monkeypatch.setattr(yt_search, "search_topic", fake_search_topic)
+    res = asyncio.run(pv_downloader.search("گربه", kind="short", limit=5))
+    assert res["ok"]
+    assert res["extractor"] == "youtube_browser"
+    assert [e["id"] for e in res["entries"]] == ["s1", "s2"]
+    assert calls["run"] == 0  # yt-dlp was not needed
+
+
+def test_search_falls_back_to_ytdlp_when_browser_empty(monkeypatch):
+    """When the browser finds nothing, the yt-dlp search is used instead."""
+
+    from app.bot.services import yt_search
+
+    entries = [
+        {"id": "s1", "url": "https://www.youtube.com/shorts/s1", "title": "گربه بامزه",
+         "duration": 25, "view_count": 100},
+    ]
+    cap: list = []
+
+    async def _run(args, **kwargs):
+        cap.append(list(args))
+        return 0, json.dumps({"entries": entries}), ""
+
+    async def empty_browser(query, *, kind="any", limit=20, **kwargs):
+        return {"ok": True, "entries": []}
+
+    monkeypatch.setattr(pv_downloader, "_run", _run)
+    monkeypatch.setattr(pv_downloader, "ytdlp_available", lambda: True)
+    monkeypatch.setattr(pv_downloader, "search_browser_enabled", lambda: True)
+    monkeypatch.setattr(yt_search, "search_topic", empty_browser)
+    res = asyncio.run(pv_downloader.search("گربه", kind="short", limit=5))
+    assert res["ok"]
+    assert res.get("extractor") != "youtube_browser"  # fell back to yt-dlp
+    assert res["entries"] and all(e["is_short"] for e in res["entries"])
+    assert cap  # yt-dlp was actually called
+
+
+# ---------------------------------------------------------------------------
+# Part-splitting for shorts / under-cap files (the requested capability)
+# ---------------------------------------------------------------------------
+
+
+def test_split_media_under_cap_not_forced_is_unchanged(tmp_path):
+    """A file under the cap is left alone unless a split is forced."""
+
+    src = tmp_path / "short.mp4"
+    src.write_bytes(b"x" * 1024)
+    res = asyncio.run(
+        pv_downloader.split_media(str(src), duration=10.0, part_mode="auto")
+    )
+    assert res["ok"] and res["split"] is False
+    assert res["parts"] == [str(src)]
+
+
+def test_split_media_force_divides_under_cap_file(tmp_path, monkeypatch):
+    """A forced split divides an under-cap file into the chosen part sizes."""
+
+    src = tmp_path / "short.mp4"
+    src.write_bytes(b"x" * (2 * 1024 * 1024))  # 2 MB, under the 20 MB cap
+
+    async def fake_ffmpeg(args, *, timeout):
+        out = Path(args[-1])
+        out.parent.mkdir(parents=True, exist_ok=True)
+        (out.parent / "part_001.mp4").write_bytes(b"y" * 16)
+        (out.parent / "part_002.mp4").write_bytes(b"y" * 16)
+        return 0, "", ""
+
+    monkeypatch.setattr(pv_downloader, "_run_ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(pv_downloader, "ffmpeg_available", lambda: True)
+    res = asyncio.run(
+        pv_downloader.split_media(
+            str(src), duration=4.0, part_mode="mb", part_mb=1, force=True
+        )
+    )
+    assert res["ok"] and res["split"] is True
+    assert len(res["parts"]) == 2
+
+
+def test_split_media_force_but_fits_one_part_is_unchanged(tmp_path, monkeypatch):
+    """Forcing a split on a file that already fits one part is a no-op."""
+
+    src = tmp_path / "tiny.mp4"
+    src.write_bytes(b"x" * 1024)
+
+    async def fake_ffmpeg(args, *, timeout):  # pragma: no cover - must not run
+        raise AssertionError("ffmpeg should not run for a single-part result")
+
+    monkeypatch.setattr(pv_downloader, "_run_ffmpeg", fake_ffmpeg)
+    monkeypatch.setattr(pv_downloader, "ffmpeg_available", lambda: True)
+    # part_mb (1 MB) >= file size (~1 KB) -> the whole file is one part.
+    res = asyncio.run(
+        pv_downloader.split_media(
+            str(src), duration=10.0, part_mode="mb", part_mb=1, force=True
+        )
+    )
+    assert res["ok"] and res["split"] is False
+    assert res["parts"] == [str(src)]

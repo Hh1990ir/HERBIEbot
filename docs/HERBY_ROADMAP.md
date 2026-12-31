@@ -1,5 +1,7 @@
 ﻿# HERBY — Roadmap
 
+> **Browser topic search + part-splitting for shorts (2026-12-31, offline-verified; no schema/DB change):** delivered — topic search now runs through a real browser (Shorts/Videos tab + scroll, `yt_search.search_topic`, yt-dlp fallback), and part-splitting is enabled for shorts/under-cap files (`_needs_part_question` + `split_media(force=…)`). `tests/test_pv_search.py` 13 + `test_pv_shorts_gets_part_question` passing. No migration/DB change; pending an app-server restart.
+
 > **Topic-search Shorts-tab fix + all-shorts-vertical rule (2026-12-31, offline-verified + live yt-dlp probe; no schema/DB change):** delivered — «شورت» topic searches now hit YouTube's real Shorts tab (`EgIQCQ==`, verified live; thin results topped up from a strict-short mixed sweep), «ویدیوی بلند» hits the true Video filter, and every delivered short is vertical (landscape shorts auto re-framed to 9:16 by default). `tests/test_pv_search.py` 8 + `tests/test_private_chat.py` 89 passing. No migration/DB change; pending an app-server restart.
 
 > **PV download-all-first + strict one-by-one sending (2026-12-31, offline-verified; no schema/DB change):** delivered — every post of a request downloads first, then posts (and their parts) upload strictly one at a time, each next send gated on the previous post's real bridge `ok=true` (`_advance_send_chain` + chained reconcile, serialised by `_SEND_CHAIN_LOCK`). `tests/test_private_chat.py` **88 passing**. No migration/DB change; no live call; pending an app-server restart.

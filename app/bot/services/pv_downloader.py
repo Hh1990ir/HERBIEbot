@@ -1016,6 +1016,12 @@ def channel_browser_enabled() -> bool:
     return bool(getattr(settings, "PV_DOWNLOAD_CHANNEL_BROWSER", True))
 
 
+def search_browser_enabled() -> bool:
+    """True when the browser topic search should be tried before yt-dlp."""
+
+    return bool(getattr(settings, "PV_DOWNLOAD_SEARCH_BROWSER", True))
+
+
 def _looks_like_channel_url(url: str) -> bool:
     """True only for real YouTube channel URLs (never a single video/playlist).
 
@@ -1366,6 +1372,36 @@ async def search(
     # Fetch extra candidates so filtering + popularity sorting still leaves a
     # useful list (never fewer than the requested count when possible).
     fetch = min(120, max(want * 4, 24))
+
+    # Human-like browser search first (the requested flow): open the real
+    # YouTube search results for the topic, select the Shorts/Videos tab and
+    # scroll-list the requested count, so a «شورت» request returns actual
+    # Shorts.  Falls back to the yt-dlp search below whenever the browser
+    # cannot help (Playwright missing, bot wall, not signed in, empty result).
+    if key and search_browser_enabled():
+        try:
+            from app.bot.services import yt_search
+
+            bres = await yt_search.search_topic(q, kind=key, limit=want)
+            if bres.get("ok") and bres.get("entries"):
+                entries = [e for e in bres["entries"] if isinstance(e, dict)]
+                on_topic = [e for e in entries if _on_topic(e.get("title") or "", q)]
+                if on_topic:
+                    entries = on_topic
+                entries = entries[:want]
+                for i, entry in enumerate(entries, start=1):
+                    entry["index"] = i
+                return {
+                    "ok": True,
+                    "kind": "playlist",
+                    "title": f"نتایج جستجو: {q}",
+                    "extractor": "youtube_browser",
+                    "kind_filter": key or None,
+                    "entries": entries,
+                }
+        except Exception as exc:  # noqa: BLE001 - never break search on browser error
+            logger.debug("topic browser search failed: %s", exc)
+
     if key == "short":
         target = f"https://www.youtube.com/results?search_query={quote_plus(q)}&sp={_YT_SP_SHORTS}"
     elif key == "long":
@@ -2398,13 +2434,16 @@ async def split_media(
     part_minutes: Optional[float] = None,
     part_mb: Optional[float] = None,
     max_mb: Optional[float] = None,
+    force: bool = False,
 ) -> Dict[str, Any]:
     """Split a large file into parts each at or under the Eitaa upload cap.
 
     Returns ``{"ok": True, "parts": [paths], "split": bool, "mode": ...}`` or an
     honest ``{"ok": False, "error": ..., "message": ...}``.  A lossless
     ``-c copy`` segment is tried first; only a part that still exceeds the cap
-    is re-encoded.  Files already under the cap are returned unchanged.
+    is re-encoded.  A file already under the cap is returned unchanged **unless**
+    ``force`` is set — then (the user explicitly chose a part size) it is divided
+    into the requested part sizes even below the cap (e.g. ~1 MB short parts).
     """
 
     src = Path(str(path or ""))
@@ -2415,7 +2454,7 @@ async def split_media(
         size = src.stat().st_size
     except OSError:
         return {"ok": False, "error": "file_missing", "message": "فایل برای تقسیم پیدا نشد."}
-    if size <= cap_bytes:
+    if size <= cap_bytes and not force:
         return {"ok": True, "parts": [str(src)], "split": False, "mode": part_mode}
     if not ffmpeg_available():
         return {
@@ -2429,6 +2468,9 @@ async def split_media(
     )
     if not seg:
         return {"ok": False, "error": "duration_unknown", "message": "مدت فایل مشخص نشد؛ تقسیم ممکن نیست."}
+    # A forced split of a file that already fits in a single part is a no-op.
+    if size <= cap_bytes and dur and seg >= dur - 0.5:
+        return {"ok": True, "parts": [str(src)], "split": False, "mode": part_mode}
     suffix = src.suffix.lower() or ".mp4"
     container = _PART_CONTAINER.get(suffix, "mp4")
     out_dir = _part_dir(src)
@@ -3474,13 +3516,18 @@ async def process_download_queue(
                         "total": 1,
                     }
                 ]
-                if needs_split(item.size_bytes):
+                # Split when over the cap, or when the user explicitly chose a
+                # part size (shorts/under-cap too — e.g. dividing a small short
+                # into ~1 MB parts).
+                _force_parts = part_mode in ("minutes", "mb")
+                if needs_split(item.size_bytes) or _force_parts:
                     split = await split_media(
                         item.file_path or "",
                         duration=item.duration_seconds,
                         part_mode=part_mode,
                         part_minutes=part_minutes,
                         part_mb=part_mb,
+                        force=_force_parts,
                     )
                     if not split.get("ok"):
                         item.status = "failed"

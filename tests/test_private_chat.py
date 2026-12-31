@@ -1854,7 +1854,7 @@ def test_pv_download_long_parts_flow_and_reconcile(tmp_path, monkeypatch, db_fac
 
     split_calls = []
 
-    async def fake_split(path, *, duration=None, part_mode="auto", part_minutes=None, part_mb=None, max_mb=None):
+    async def fake_split(path, *, duration=None, part_mode="auto", part_minutes=None, part_mb=None, max_mb=None, force=False):
         split_calls.append({"mode": part_mode, "mb": part_mb, "minutes": part_minutes})
         src = Path(path)
         folder = src.parent / f"{src.stem}_parts"
@@ -4498,6 +4498,60 @@ def test_pv_addon_gates_caption_and_destination(tmp_path, monkeypatch, db_factor
             reply, intent = await pv._handle_download_menu(db, contact, req, "نه")
             assert intent == "download_tag_menu", (reply, intent)
             assert req.status == "awaiting_tag"
+
+    asyncio.run(scenario())
+
+
+def test_pv_shorts_gets_part_question(tmp_path, monkeypatch, db_factory):
+    """A shorts selection is offered the part-size question (like long videos).
+
+    The part-splitting capability is now enabled for shorts too, so answering
+    the ratio step leads to the part-size menu instead of jumping ahead.
+    """
+
+    from app.bot.services import private_chat as pv
+    from app.models.private_chat import PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    user = f"93{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db,
+                user,
+                type("P", (), {"first_name": "ت", "last_name": None, "username": None})(),
+            )
+            contact.subscription_plan = "gold"
+            await db.commit()
+            entry = {"url": "https://youtu.be/s1", "id": "s1", "title": "S1", "is_short": True}
+            req = PvDownloadRequest(
+                contact_id=contact.id,
+                user_id=user,
+                peer_id=user,
+                status="awaiting_ratio",
+                source_kind="url",
+                selected=[1],
+                entries={
+                    "entries": [entry], "chosen": [entry], "kind": "short",
+                    "plan": "gold", "max_height": 1080, "caption_style": "smart",
+                },
+            )
+            db.add(req)
+            await db.commit()
+            # Answering the ratio step for a shorts selection now leads to the
+            # part-size question (the capability is enabled for shorts too).
+            reply, intent = await pv._handle_download_menu(db, contact, req, "1")
+            await db.commit()
+            assert intent == "download_parts_menu", (reply, intent)
+            assert req.status == "awaiting_parts"
+            # «خودکار» answers the part question -> the part-gap spacing step.
+            _, intent = await pv._handle_download_menu(db, contact, req, "خودکار")
+            await db.commit()
+            assert intent == "download_part_gap_menu", intent
+            assert req.status == "awaiting_part_gap"
 
     asyncio.run(scenario())
 

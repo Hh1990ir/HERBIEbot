@@ -1,5 +1,7 @@
 ﻿# HERBY — Database Structure
 
+> **Browser topic search + part-splitting for shorts (2026-12-31, offline-verified):** **no schema/migration change.** The browser topic search only changes search arguments; the shorts part-splitting reuses the existing `pv_download_requests.entries` JSON (`part_mode`/`part_minutes`/`part_mb`) and `pv_download_items` files. Live head stays **`0013_post_admin`**. No live call.
+
 > **Topic-search Shorts-tab fix + all-shorts-vertical rule (2026-12-31, offline-verified + live yt-dlp probe):** **no schema/migration change.** The Shorts-tab search and the auto-vertical re-frame only touch search arguments, `pv_download_items.file_path`/`file_name`/`size_bytes` (existing columns) and the existing `result_detail` JSON (`auto_vertical` flag). Live head stays **`0013_post_admin`**. No live app/provider call beyond read-only yt-dlp diagnostics.
 
 > **PV download-all-first + strict one-by-one sending (2026-12-31, offline-verified):** **no schema/migration change.** The two-phase flow reuses the existing `pv_download_items.status` value `downloaded` (already a cancellable status) and the existing `result_detail` JSON (`parts`/`base_caption`/`header_queued`); live head stays **`0013_post_admin`**. No live call.
