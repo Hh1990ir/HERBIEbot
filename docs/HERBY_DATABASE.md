@@ -1,5 +1,7 @@
 ﻿# HERBY — Database Structure
 
+> **Mute/ban/admin lists matched to the group's real platform lists (2026-12-31, offline-verified):** **no schema/migration change.** The admin-list sync updates the existing `members.herby_role` / `members.is_telegram_admin` columns (and creates `members` rows for platform admins); bans/restrictions use the existing `bans`/`restrictions` tables. The platform admin list itself lives in the bridge state file, not the DB. Live head stays **`0013_post_admin`**. No live call.
+
 > **Token deduction per video/quality + downloader «تست تکمیل» (2026-12-31, offline-verified):** **no schema/migration change.** The completion check reads the existing bridge result files and updates the existing `pv_download_items.status` / `private_chat_contacts.token_balance` columns; token costs live in the existing `pv_download_items.token_cost`/`tokens_charged` columns. Live head stays **`0013_post_admin`**. No live call.
 
 > **Browser topic search + part-splitting for shorts (2026-12-31, offline-verified):** **no schema/migration change.** The browser topic search only changes search arguments; the shorts part-splitting reuses the existing `pv_download_requests.entries` JSON (`part_mode`/`part_minutes`/`part_mb`) and `pv_download_items` files. Live head stays **`0013_post_admin`**. No live call.

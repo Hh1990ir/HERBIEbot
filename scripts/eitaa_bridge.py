@@ -3005,16 +3005,24 @@ class BridgeRunner:
                 logger.warning("getChat(%s) failed: %s", peer_id, exc)
                 chat = None
             admin_ids: set[str] = set()
+            admin_payload: Dict[str, Any] = {"ok": False, "ids": [], "roles": {}}
             try:
                 admins = await self.js(JS_ADMINS, peer_id)
                 if isinstance(admins, dict):
-                    admin_ids = {str(x) for x in (admins.get("ids") or [])}
+                    admin_id_list = [str(x) for x in (admins.get("ids") or [])]
+                    admin_ids = set(admin_id_list)
+                    admin_payload = {
+                        "ok": True,
+                        "ids": admin_id_list,
+                        "roles": admins.get("roles") or {},
+                    }
             except Exception as exc:
                 logger.warning("getAdmins(%s) failed: %s", peer_id, exc)
             cache = {
                 "at": now,
                 "chat": chat if isinstance(chat, dict) else {},
                 "admin_ids": admin_ids,
+                "admins": admin_payload,
             }
             self.admins[str(peer_id)] = cache
             logger.info(
@@ -3028,6 +3036,9 @@ class BridgeRunner:
         admin_ids = cache.get("admin_ids") or set()
         gstate["chat_title"] = chat.get("title") or gstate.get("chat_title")
         gstate["admin_count"] = len(admin_ids)
+        # Persist the platform admin list so the backend can keep Herby's own
+        # admin list in sync with the group's real administrators.
+        gstate["admins"] = cache.get("admins") or {"ok": False, "ids": [], "roles": {}}
         gstate["last_poll_at"] = _now_iso()
 
         # Whenever Herby's own account is an admin of this group, read the

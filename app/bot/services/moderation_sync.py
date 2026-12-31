@@ -156,27 +156,113 @@ async def sync_group_moderation_lists(db: AsyncSession, group_id: str, gstate: D
     return stats
 
 
+# Herby admin roles (mirrors ``herby_commands._ADMIN_ROLES``); a member whose
+# ``herby_role`` is one of these is on Herby's admin list.
+_HERBY_ADMIN_ROLES = ("OWNER", "SUPER_ADMIN", "ADMIN", "MODERATOR")
+
+
+async def sync_group_admins(
+    db: AsyncSession, group_id: str, gstate: Dict[str, Any]
+) -> Dict[str, int]:
+    """Match Herby's admin list to the group's real platform admins (full match).
+
+    The bridge persists the group's actual administrator list (read via
+    ``getAdmins`` from the group info); this makes Herby's own admin list agree
+    with it exactly: every platform admin is confirmed/promoted (creator ->
+    ``OWNER``, admin -> ``ADMIN``) and a Herby admin who is no longer an admin on
+    the platform is demoted.  An empty/failed read never wipes the list.
+    """
+
+    stats = {"added_admins": 0, "demoted_admins": 0}
+    admins = gstate.get("admins")
+    if not isinstance(admins, dict) or not admins.get("ok"):
+        return stats
+    platform = set(_ids(admins.get("ids")))
+    if not platform:
+        # An empty/failed read must never wipe Herby's admin list.
+        return stats
+    group = await db.get(Group, group_id)
+    if group is None:
+        return stats
+    roles = admins.get("roles") if isinstance(admins.get("roles"), dict) else {}
+
+    # Confirm/promote every platform administrator.
+    for user_id in platform:
+        member = await _get_member(db, group.id, user_id)
+        role = str(roles.get(user_id) or roles.get(str(user_id)) or "admin").lower()
+        if member.herby_role not in _HERBY_ADMIN_ROLES:
+            stats["added_admins"] += 1
+        member.herby_role = "OWNER" if role == "creator" else "ADMIN"
+        member.is_telegram_admin = True
+
+    # Demote Herby admins who are no longer administrators on the platform.
+    members = (
+        await db.execute(
+            select(Member).where(
+                Member.group_id == group.id,
+                Member.herby_role.in_(_HERBY_ADMIN_ROLES),
+            )
+        )
+    ).scalars().all()
+    for member in members:
+        if str(member.user_id) not in platform:
+            member.herby_role = "REGULAR_MEMBER"
+            member.is_telegram_admin = False
+            stats["demoted_admins"] += 1
+    return stats
+
+
+def _empty_sync_totals() -> Dict[str, int]:
+    return {
+        "groups": 0,
+        "added_bans": 0,
+        "added_restrictions": 0,
+        "lifted_bans": 0,
+        "lifted_restrictions": 0,
+        "added_admins": 0,
+        "demoted_admins": 0,
+    }
+
+
 async def sync_bridge_moderation_lists(db: AsyncSession, *, commit: bool = True) -> Dict[str, Any]:
-    """Reconcile every admin group's platform ban/restriction lists from the bridge state."""
+    """Reconcile every admin group's platform ban/restriction/admin lists.
+
+    Reads the bridge state (which the bridge fills from the group info) and makes
+    Herby's ban, restriction (mute) and admin lists match the group's real
+    platform lists.  Only groups where Herby's own account is an admin are synced.
+    """
 
     try:
         state = bridge_service.read_bridge_state()
     except Exception as exc:  # pragma: no cover - state read guard
         logger.debug("read_bridge_state failed: %s", exc)
-        return {"groups": 0, "added_bans": 0, "added_restrictions": 0, "lifted_bans": 0, "lifted_restrictions": 0}
+        return _empty_sync_totals()
 
     groups = state.get("groups") if isinstance(state, dict) else None
     if not isinstance(groups, dict):
-        return {"groups": 0, "added_bans": 0, "added_restrictions": 0, "lifted_bans": 0, "lifted_restrictions": 0}
+        return _empty_sync_totals()
 
-    totals = {"groups": 0, "added_bans": 0, "added_restrictions": 0, "lifted_bans": 0, "lifted_restrictions": 0}
+    totals = _empty_sync_totals()
     for group_id, gstate in groups.items():
         if not isinstance(gstate, dict) or not gstate.get("self_is_admin"):
             continue
-        result = await sync_group_moderation_lists(db, str(group_id), gstate)
         totals["groups"] += 1
+        result = await sync_group_moderation_lists(db, str(group_id), gstate)
+        admin_result = await sync_group_admins(db, str(group_id), gstate)
         for key in ("added_bans", "added_restrictions", "lifted_bans", "lifted_restrictions"):
             totals[key] += int(result.get(key) or 0)
-    if commit and any(totals[k] for k in ("added_bans", "added_restrictions", "lifted_bans", "lifted_restrictions")):
+        totals["added_admins"] += int(admin_result.get("added_admins") or 0)
+        totals["demoted_admins"] += int(admin_result.get("demoted_admins") or 0)
+    if commit and any(
+        totals[k]
+        for k in (
+            "added_bans",
+            "added_restrictions",
+            "lifted_bans",
+            "lifted_restrictions",
+            "added_admins",
+            "demoted_admins",
+        )
+    ):
         await db.commit()
     return totals

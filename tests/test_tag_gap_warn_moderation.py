@@ -174,6 +174,11 @@ def test_moderation_sync_reads_bridge_state(db_factory, monkeypatch):
                 group_id: {
                     "self_is_admin": True,
                     "moderation_lists": {"ok": True, "banned": [{"id": "333"}], "restricted": []},
+                    "admins": {
+                        "ok": True,
+                        "ids": ["777"],
+                        "roles": {"777": "creator"},
+                    },
                 }
             }
         },
@@ -187,5 +192,69 @@ def test_moderation_sync_reads_bridge_state(db_factory, monkeypatch):
             totals = await moderation_sync.sync_bridge_moderation_lists(db)
             assert totals["groups"] == 1
             assert totals["added_bans"] == 1
+            # The admin list is synced from the same bridge state too.
+            assert totals["added_admins"] == 1
+
+    asyncio.run(_run())
+
+
+def test_moderation_sync_admins_full_match(db_factory, monkeypatch):
+    """Herby's admin list is matched to the platform's (full match).
+
+    Platform admins are confirmed/promoted (creator -> OWNER, admin -> ADMIN) and
+    a Herby admin who is no longer an admin on the platform is demoted.  An
+    empty/failed read never wipes the list.
+    """
+    group_id = str(uuid.uuid4())
+
+    async def _run():
+        async with db_factory() as db:
+            db.add(Group(id=group_id, telegram_id="-100888", title="g", type="supergroup", bot_is_admin=True))
+            db.add(GroupConfig(group_id=group_id, feature_settings={}))
+            db.add(Member(group_id=group_id, user_id="stale_admin", herby_role="ADMIN"))
+            db.add(Member(group_id=group_id, user_id="keep_admin", herby_role="ADMIN"))
+            await db.commit()
+
+            gstate = {
+                "self_is_admin": True,
+                "admins": {
+                    "ok": True,
+                    "ids": ["keep_admin", "new_admin", "creator_id"],
+                    "roles": {
+                        "keep_admin": "admin",
+                        "new_admin": "admin",
+                        "creator_id": "creator",
+                    },
+                },
+            }
+            stats = await moderation_sync.sync_group_admins(db, group_id, gstate)
+            await db.commit()
+            assert stats["added_admins"] == 2  # new_admin + creator
+            assert stats["demoted_admins"] == 1  # stale_admin
+
+            members = {
+                m.user_id: m
+                for m in (
+                    await db.execute(select(Member).where(Member.group_id == group_id))
+                ).scalars().all()
+            }
+            assert members["keep_admin"].herby_role == "ADMIN"
+            assert members["new_admin"].herby_role == "ADMIN"
+            assert members["creator_id"].herby_role == "OWNER"
+            assert members["stale_admin"].herby_role == "REGULAR_MEMBER"
+            assert members["stale_admin"].is_telegram_admin is False
+
+            # An empty/failed read never wipes the admin list.
+            gstate["admins"] = {"ok": False, "ids": [], "roles": {}}
+            stats2 = await moderation_sync.sync_group_admins(db, group_id, gstate)
+            await db.commit()
+            assert stats2["added_admins"] == 0 and stats2["demoted_admins"] == 0
+            members2 = {
+                m.user_id: m
+                for m in (
+                    await db.execute(select(Member).where(Member.group_id == group_id))
+                ).scalars().all()
+            }
+            assert members2["keep_admin"].herby_role == "ADMIN"
 
     asyncio.run(_run())
