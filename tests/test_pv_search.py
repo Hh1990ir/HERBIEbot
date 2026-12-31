@@ -27,18 +27,51 @@ def _patch_run(monkeypatch, entries, *, capture=None):
 
 def test_search_shorts_targets_shorts_tab(monkeypatch):
     entries = [
-        {"id": "s1", "url": "https://www.youtube.com/shorts/s1", "title": "گربه بامزه",
-         "duration": 30, "view_count": 1000},
-        {"id": "l1", "url": "https://youtu.be/l1", "title": "مستند گربه",
-         "duration": 700, "view_count": 9000},
+        {"id": f"s{i}", "url": f"https://www.youtube.com/shorts/s{i}", "title": f"گربه بامزه {i}",
+         "duration": 30, "view_count": 1000 + i}
+        for i in range(1, 6)
     ]
     cap: list = []
     _patch_run(monkeypatch, entries, capture=cap)
     res = asyncio.run(pv_downloader.search("گربه", kind="short", limit=5))
     assert res["ok"]
-    # The Shorts tab filter (``sp``) is used, so the search itself is shorts-only.
-    assert "sp=EgIYAQ" in cap[-1][-1]
+    # The real Shorts tab chip (Type=Shorts) is used — verified against live
+    # YouTube; the old EgIYAQ code was the "short duration" filter instead.
+    assert "sp=EgIQCQ" in cap[0][-1]
     assert res["entries"] and all(e["is_short"] for e in res["entries"])
+
+
+def test_search_shorts_tab_tops_up_from_mixed(monkeypatch):
+    """A thin Shorts-tab result is topped up from the mixed sweep (no dupes)."""
+
+    tab_entries = [
+        {"id": "s1", "url": "https://www.youtube.com/shorts/s1", "title": "شورت یک",
+         "duration": 30, "view_count": 5000},
+    ]
+    mixed_entries = [
+        {"id": "s1", "url": "https://www.youtube.com/shorts/s1", "title": "شورت یک",
+         "duration": 30, "view_count": 5000},
+        {"id": "s2", "url": "https://youtu.be/s2", "title": "شورت دوم",
+         "duration": 45, "view_count": 400},
+        {"id": "l1", "url": "https://youtu.be/l1", "title": "ویدیوی بلند",
+         "duration": 700, "view_count": 90000},
+    ]
+    cap: list = []
+
+    async def _run(args, **kwargs):
+        cap.append(list(args))
+        if len(cap) == 1:
+            return 0, json.dumps({"entries": tab_entries}), ""
+        return 0, json.dumps({"entries": mixed_entries}), ""
+
+    monkeypatch.setattr(pv_downloader, "_run", _run)
+    monkeypatch.setattr(pv_downloader, "ytdlp_available", lambda: True)
+    res = asyncio.run(pv_downloader.search("گربه", kind="short", limit=5))
+    assert res["ok"]
+    ids = [e["id"] for e in res["entries"]]
+    # Tab results first, then the strict-short top-up; the long video is gone.
+    assert ids == ["s1", "s2"]
+    assert all(e["is_short"] for e in res["entries"])
 
 
 def test_search_drops_off_topic(monkeypatch):

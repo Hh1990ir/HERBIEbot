@@ -313,6 +313,38 @@ def probe_duration(path: str) -> Optional[float]:
     return value if value > 0 else None
 
 
+def probe_dimensions(path: str) -> Optional[Tuple[int, int]]:
+    """Return ``(width, height)`` of the video file (``None`` when unreadable)."""
+
+    probe = ffprobe_path()
+    if not probe:
+        return None
+    try:
+        proc = subprocess.run(
+            [
+                probe,
+                "-v", "error",
+                "-select_streams", "v:0",
+                "-show_entries", "stream=width,height",
+                "-of", "default=noprint_wrappers=1:nokey=1",
+                str(path),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+    except Exception:  # pragma: no cover - probe guard
+        return None
+    parts = [p.strip() for p in (proc.stdout or "").split() if p.strip()]
+    try:
+        width, height = int(parts[0]), int(parts[1])
+    except (IndexError, TypeError, ValueError):
+        return None
+    if width <= 0 or height <= 0:
+        return None
+    return width, height
+
+
 def tool_status() -> Dict[str, Any]:
     return {
         "yt_dlp_available": ytdlp_available(),
@@ -1209,8 +1241,12 @@ async def probe_kind(
 # YouTube search-result filters (``sp`` URL parameter).  We build a real
 # ``results`` URL so a shorts topic search returns **only** Shorts (the Shorts
 # tab) and a long search returns videos, instead of a mixed relevance list.
-_YT_SP_SHORTS = "EgIYAQ%3D%3D"   # Type: Shorts
-_YT_SP_VIDEOS = "EgIAAQ%3D%3D"   # Type: Video
+# Search-filter codes (the ``sp`` parameter of a YouTube results URL).  These
+# were verified against live YouTube: the old values mapped to the *duration*
+# filters (short/long <4min/>20min clips), not to the Shorts tab, so a «شورت»
+# request returned horizontal short videos instead of real Shorts.
+_YT_SP_SHORTS = "EgIQCQ%3D%3D"   # Type: Shorts — the real Shorts tab (vertical)
+_YT_SP_VIDEOS = "EgIQAQ%3D%3D"   # Type: Video — regular videos (no Shorts)
 
 # Popularity sort keys exposed to the topic-search flow (Section 3).
 SEARCH_SORTS = [
@@ -1258,6 +1294,41 @@ def _popularity(entry: Dict[str, Any], sort: str) -> float:
         except (TypeError, ValueError):
             return 0.0
     return 0.0
+
+
+async def _mixed_search_entries(query: str, fetch: int) -> List[Dict[str, Any]]:
+    """One mixed (non-tab) search sweep; compacted entries, best-effort.
+
+    Used only to top up a thin Shorts-tab result (the tab extraction can come
+    back with very few items); the caller applies the strict short filter to
+    these entries itself.
+    """
+
+    args = [
+        "-J",
+        "--flat-playlist",
+        "--playlist-end",
+        str(max(1, int(fetch))),
+        f"ytsearch{max(1, int(fetch))}:{query}",
+    ]
+    code, out, _err = await _run(args, timeout=90)
+    if code != 0 or not out.strip():
+        return []
+    try:
+        info = json.loads(out)
+    except Exception:
+        return []
+    raw = (
+        [e for e in (info.get("entries") or []) if isinstance(e, dict)]
+        if isinstance(info, dict)
+        else []
+    )
+    compacted: List[Dict[str, Any]] = []
+    for i, entry in enumerate(raw, start=1):
+        compact = _compact_entry(entry, i)
+        if compact:
+            compacted.append(compact)
+    return compacted
 
 
 async def search(
@@ -1327,8 +1398,26 @@ async def search(
         compact = _compact_entry(entry, i)
         if compact:
             entries.append(compact)
-    if key:
-        entries = filter_entries_by_kind(entries, key)
+    if key == "short":
+        entries = filter_entries_by_kind(entries, "short")
+        # The Shorts tab itself guarantees real vertical Shorts, but yt-dlp's
+        # flat extraction of that tab can come back thin (or even empty): top
+        # the list up from a mixed sweep filtered by the strict short
+        # heuristic — tab results stay first and no post is duplicated.  A
+        # landscape clip that slips through is made vertical before delivery
+        # (the shorts auto-vertical rule in ``process_download_queue``).
+        if len(entries) < want:
+            extra = await _mixed_search_entries(q, fetch)
+            extra = [e for e in extra if e.get("is_short")]
+            seen = {str(e.get("id") or e.get("url") or "") for e in entries}
+            for e in extra:
+                marker = str(e.get("id") or e.get("url") or "")
+                if not marker or marker in seen:
+                    continue
+                seen.add(marker)
+                entries.append(e)
+    elif key == "long":
+        entries = filter_entries_by_kind(entries, "long")
     # On-topic only: drop a title that shares no meaningful word with the query.
     on_topic = [e for e in entries if _on_topic(e.get("title") or "", q)]
     if on_topic:
@@ -3336,7 +3425,16 @@ async def process_download_queue(
                 # Aspect-ratio conversion for a short (Section 3): a real ffmpeg
                 # re-frame, applied before the size split so the split acts on the
                 # final framing.  A failure keeps the original file (no dead end).
-                ratio = str((request.entries or {}).get("ratio") or "original").strip()
+                ratio = str((request.entries or {}).get("ratio") or "").strip()
+                auto_vertical = False
+                if (not ratio or ratio == "original") and bool(item.is_short):
+                    # Every delivered Short must be vertical: a landscape short
+                    # is re-framed to 9:16 (centred crop) by default — only an
+                    # explicit square/landscape choice in the form wins.
+                    dims = probe_dimensions(item.file_path or "")
+                    if dims and dims[0] > dims[1]:
+                        ratio = "9:16"
+                        auto_vertical = True
                 if ratio and ratio != "original":
                     converted = await apply_ratio(item.file_path or "", ratio)
                     if converted.get("ok") and not converted.get("unchanged"):
@@ -3424,6 +3522,7 @@ async def process_download_queue(
                     "requested_height": requested_h,
                     "parts": records,
                     "part_count": len(records),
+                    "auto_vertical": auto_vertical,
                 }
                 item.status = "downloaded"
                 item.error = None

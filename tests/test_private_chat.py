@@ -4968,3 +4968,97 @@ def test_pv_download_all_first_then_send_one_by_one(tmp_path, monkeypatch, db_fa
                     await db2.commit()
 
     asyncio.run(scenario())
+
+
+def test_pv_landscape_short_auto_vertical(tmp_path, monkeypatch, db_factory):
+    """Every delivered Short must be vertical: a landscape short is re-framed."""
+
+    from sqlalchemy import select as _select
+
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None, token=None):
+        root = Path(pv_downloader.download_root()) / request_id
+        root.mkdir(parents=True, exist_ok=True)
+        out = root / ((entry.get("id") or "x") + ".mp4")
+        out.write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+        return {
+            "ok": True, "path": str(out), "file_name": out.name, "mime": "video/mp4",
+            "size": out.stat().st_size, "title": entry.get("title"), "duration": 30.0,
+            "is_short": True, "subtitle_text": "",
+        }
+
+    async def fake_caption(engine, **kwargs):
+        return "کپشن تست"
+
+    calls = {"n": 0}
+
+    async def fake_apply_ratio(src, ratio):
+        calls["n"] += 1
+        assert ratio == "9:16"
+        srcp = Path(src)
+        outp = srcp.with_name(srcp.stem + "-9x16.mp4")
+        outp.write_bytes(srcp.read_bytes())
+        return {
+            "ok": True, "path": str(outp), "file_name": outp.name,
+            "size": outp.stat().st_size, "ratio": ratio,
+        }
+
+    monkeypatch.setattr(pv_downloader, "download_item", fake_download)
+    monkeypatch.setattr(pv_downloader, "generate_caption", fake_caption)
+    monkeypatch.setattr(pv_downloader, "apply_ratio", fake_apply_ratio)
+
+    user = f"91{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
+            )
+            await db.commit()
+
+            async def _make_request():
+                req = PvDownloadRequest(
+                    contact_id=contact.id, user_id=user, peer_id=user,
+                    status="downloading", quality="best", caption_lang="fa",
+                    total_items=1, entries={"tag": ""},  # no ratio chosen
+                )
+                db.add(req)
+                await db.flush()
+                item = PvDownloadItem(
+                    request_id=req.id, contact_id=contact.id, user_id=user,
+                    peer_id=user, position=1, source_url="https://youtu.be/s1",
+                    source_id="s1", title="شورت", is_short=True, status="pending",
+                )
+                db.add(item)
+                await db.commit()
+                return req, item
+
+            # A landscape short with no explicit ratio -> auto 9:16 re-frame.
+            req, item = await _make_request()
+            monkeypatch.setattr(pv_downloader, "probe_dimensions", lambda p: (1920, 1080))
+            stats = await pv_downloader.process_download_queue(db, engine=None)
+            await db.commit()
+            assert stats["queued"] == 1
+            await db.refresh(item)
+            assert calls["n"] == 1
+            assert item.result_detail.get("auto_vertical") is True
+            assert str(item.file_path).endswith("-9x16.mp4")
+
+            # A vertical short is left alone (never re-encoded needlessly).
+            req2, item2 = await _make_request()
+            monkeypatch.setattr(pv_downloader, "probe_dimensions", lambda p: (1080, 1920))
+            stats2 = await pv_downloader.process_download_queue(db, engine=None)
+            await db.commit()
+            assert stats2["queued"] == 1
+            await db.refresh(item2)
+            assert calls["n"] == 1  # no extra conversion
+            assert not item2.result_detail.get("auto_vertical")
+
+    asyncio.run(scenario())
