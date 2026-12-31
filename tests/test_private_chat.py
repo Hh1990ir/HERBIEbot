@@ -924,24 +924,27 @@ def test_pv_downloader_menu_flow_and_queue(tmp_path, monkeypatch, db_factory):
             items = (await db.execute(_select(PvDownloadItem).where(PvDownloadItem.request_id == req.id))).scalars().all()
             assert len(items) == 2
 
-            # 7) process the queue -> items queued to the bridge outbox
+            # 7) process the queue: ALL posts download first, then only the
+            # FIRST one is queued for upload (strictly one-by-one sending).
             stats = await pv_downloader.process_download_queue(db, engine=None)
             await db.commit()
             await db.refresh(req)
-            assert stats["queued"] == 2
+            assert stats["queued"] == 1
             assert req.status == "queued"
             for it in items:
                 await db.refresh(it)
-                assert it.status == "queued"
                 assert it.file_path and Path(it.file_path).exists()
                 assert it.caption == "کپشن تست"
-                assert it.outbox_item_id
-            queued_outbox = bridge_service.read_outbox_items()
-            file_items = [o for o in queued_outbox if o.get("kind") == "file"]
-            assert len(file_items) == 2
+            assert items[0].status == "queued" and items[0].outbox_item_id
+            assert items[1].status == "downloaded" and not items[1].outbox_item_id
+            file_items = [
+                o for o in bridge_service.read_outbox_items() if o.get("kind") == "file"
+            ]
+            assert len(file_items) == 1
             assert all(o.get("media_path") for o in file_items)
 
-            # 6) reconcile: a real bridge result file marks the item sent.
+            # 8) reconcile: a real bridge result for post 1 marks it sent AND
+            # only then queues post 2 (the chain never queues ahead).
             first = items[0]
             bridge_service.write_outbox_result(
                 {"id": first.outbox_item_id, "ok": True, "mid": "7000", "message_id": 1, "kind": "file"}
@@ -950,6 +953,12 @@ def test_pv_downloader_menu_flow_and_queue(tmp_path, monkeypatch, db_factory):
             assert changed == 1
             await db.refresh(first)
             assert first.status == "sent" and first.sent_at is not None
+            await db.refresh(items[1])
+            assert items[1].status == "queued" and items[1].outbox_item_id
+            file_items = [
+                o for o in bridge_service.read_outbox_items() if o.get("kind") == "file"
+            ]
+            assert len(file_items) == 2
 
     asyncio.run(scenario())
 
@@ -3602,18 +3611,20 @@ def test_pv_done_message_only_after_all_sent(tmp_path, monkeypatch, db_factory):
             items = (
                 await db.execute(_select(PvDownloadItem).where(PvDownloadItem.request_id == req.id))
             ).scalars().all()
-            # Confirm a real bridge result for the first item only: still not done.
+            # Sequential sending: confirm post 1 -> it is sent and post 2 is
+            # queued (still no finish message).
             bridge_service.write_outbox_result(
                 {"id": items[0].outbox_item_id, "ok": True, "mid": "7001", "message_id": 1, "kind": "file"}
             )
             await pv_downloader.reconcile_download_items(db, commit=True)
             assert _done_texts() == []
+            await db.refresh(items[1])
+            assert items[1].status == "queued" and items[1].outbox_item_id
 
             # Confirm the rest: now the finish message is emitted exactly once.
-            for it in items[1:]:
-                bridge_service.write_outbox_result(
-                    {"id": it.outbox_item_id, "ok": True, "mid": "7002", "message_id": 2, "kind": "file"}
-                )
+            bridge_service.write_outbox_result(
+                {"id": items[1].outbox_item_id, "ok": True, "mid": "7002", "message_id": 2, "kind": "file"}
+            )
             await pv_downloader.reconcile_download_items(db, commit=True)
             await db.refresh(req)
             assert req.status == "queued" or req.status == "complete"
@@ -4811,3 +4822,149 @@ def test_bridge_pv_webhook_retries_connection_error_not_timeout(monkeypatch):
     )
     assert len(timeout_calls) == 1
     assert code == 0 and err
+
+
+def test_pv_download_all_first_then_send_one_by_one(tmp_path, monkeypatch, db_factory):
+    """The requested flow: download EVERY post first, then upload one by one.
+
+    A post/part is queued to the bridge outbox only while it is the lead; the
+    next post is queued only after the previous one has a real ``ok=true``
+    bridge result (or ended failed/cancelled).
+    """
+
+    from sqlalchemy import select as _select
+
+    from app.bot.services import eitaa_bridge as bridge_service
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from app.core.database import AsyncSessionLocal
+    from app.models.private_chat import PrivateChatContact, PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+
+    async def fake_download(entry, *, quality, caption_lang=None, request_id="", max_height=None, token=None):
+        root = Path(pv_downloader.download_root()) / request_id
+        root.mkdir(parents=True, exist_ok=True)
+        out = root / ((entry.get("id") or "x") + ".mp4")
+        out.write_bytes(b"\x00\x00\x00\x18ftypmp42x")
+        return {
+            "ok": True, "path": str(out), "file_name": out.name, "mime": "video/mp4",
+            "size": out.stat().st_size, "title": entry.get("title"),
+            "duration": 30.0, "is_short": True, "subtitle_text": "",
+        }
+
+    async def fake_caption(engine, **kwargs):
+        return "کپشن تست"
+
+    monkeypatch.setattr(pv_downloader, "download_item", fake_download)
+    monkeypatch.setattr(pv_downloader, "generate_caption", fake_caption)
+
+    contact_id = str(uuid.uuid4())
+    tag = "seq-" + uuid.uuid4().hex[:6]
+
+    async def scenario():
+        async with AsyncSessionLocal() as db:
+            db.add(PrivateChatContact(id=contact_id, user_id=tag, peer_id="1"))
+            await db.flush()
+            req = PvDownloadRequest(
+                contact_id=contact_id, user_id=tag, peer_id="1", status="downloading",
+                quality="best", entries={"tag": "", "header": False},
+            )
+            db.add(req)
+            await db.flush()
+            for pos in (1, 2, 3):
+                db.add(
+                    PvDownloadItem(
+                        request_id=req.id, contact_id=contact_id, user_id=tag,
+                        peer_id="1", position=pos, source_url=f"https://youtu.be/p{pos}",
+                        source_id=f"p{pos}", title=f"پست {pos}", is_short=True,
+                        status="pending",
+                    )
+                )
+            await db.commit()
+            try:
+                stats = await pv_downloader.process_download_queue(db, engine=None)
+                await db.commit()
+                # Phase 1 done: all three posts are downloaded (files on disk).
+                items = (
+                    await db.execute(
+                        _select(PvDownloadItem)
+                        .where(PvDownloadItem.request_id == req.id)
+                        .order_by(PvDownloadItem.position.asc())
+                    )
+                ).scalars().all()
+                for it in items:
+                    await db.refresh(it)
+                    assert it.file_path and Path(it.file_path).exists()
+                # Phase 2: ONLY the first post is queued; the others wait.
+                assert stats["queued"] == 1
+                assert items[0].status == "queued" and items[0].outbox_item_id
+                assert items[1].status == "downloaded" and not items[1].outbox_item_id
+                assert items[2].status == "downloaded" and not items[2].outbox_item_id
+                assert req.status == "queued"
+
+                def _files():
+                    return [
+                        o for o in bridge_service.read_outbox_items()
+                        if o.get("kind") == "file"
+                    ]
+
+                assert len(_files()) == 1
+
+                # Confirm post 1 -> it is sent and post 2 is queued (never ahead).
+                bridge_service.write_outbox_result(
+                    {"id": items[0].outbox_item_id, "ok": True, "mid": "1", "kind": "file"}
+                )
+                assert await pv_downloader.reconcile_download_items(db, commit=True) == 1
+                await db.refresh(items[0])
+                await db.refresh(items[1])
+                assert items[0].status == "sent" and items[0].sent_at is not None
+                assert items[1].status == "queued" and items[1].outbox_item_id
+                assert items[2].status == "downloaded"
+                assert len(_files()) == 2
+
+                # Confirm post 2 -> post 3 becomes the lead and is queued.
+                bridge_service.write_outbox_result(
+                    {"id": items[1].outbox_item_id, "ok": True, "mid": "2", "kind": "file"}
+                )
+                assert await pv_downloader.reconcile_download_items(db, commit=True) == 1
+                await db.refresh(items[1])
+                await db.refresh(items[2])
+                assert items[1].status == "sent"
+                assert items[2].status == "queued" and items[2].outbox_item_id
+                assert len(_files()) == 3
+
+                # Confirm post 3 -> the whole request finished.
+                bridge_service.write_outbox_result(
+                    {"id": items[2].outbox_item_id, "ok": True, "mid": "3", "kind": "file"}
+                )
+                assert await pv_downloader.reconcile_download_items(db, commit=True) == 1
+                await db.refresh(items[2])
+                assert items[2].status == "sent"
+                await db.refresh(req)
+                assert req.status == "queued"
+                done_texts = [
+                    str(o.get("text") or "")
+                    for o in bridge_service.read_outbox_items()
+                    if o.get("kind") == "send" and "پایان فرایند ارسال" in str(o.get("text") or "")
+                ]
+                assert len(done_texts) == 1
+            finally:
+                from sqlalchemy import delete
+
+                async with AsyncSessionLocal() as db2:
+                    await db2.execute(
+                        delete(PvDownloadItem).where(PvDownloadItem.request_id == req.id)
+                    )
+                    await db2.execute(
+                        delete(PvDownloadRequest).where(PvDownloadRequest.id == req.id)
+                    )
+                    await db2.execute(
+                        delete(PrivateChatContact).where(
+                            PrivateChatContact.id == contact_id
+                        )
+                    )
+                    await db2.commit()
+
+    asyncio.run(scenario())

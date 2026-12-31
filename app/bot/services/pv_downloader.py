@@ -2709,6 +2709,9 @@ async def cancel_download_item(
     await db.flush()
     request = await db.get(PvDownloadRequest, item.request_id)
     if request is not None:
+        # If the cancelled post was the lead, the next post may now start, so
+        # the send chain never stalls on a cancelled post.
+        await _advance_send_chain(db, request)
         await _finalize_request(db, request)
         await db.flush()
     return {
@@ -3011,6 +3014,149 @@ def _queue_parts(
     return records
 
 
+# The sequential send chain is serialised with one process-wide lock so two
+# concurrent drivers (the worker loop's reconcile and a dashboard overview) can
+# never both confirm the same part/post and queue the next one twice.
+_SEND_CHAIN_LOCK = asyncio.Lock()
+
+
+def _lead_item_of(items: List[PvDownloadItem]) -> Optional[PvDownloadItem]:
+    """The first item (by position) that has not reached a terminal state.
+
+    Sequential sending: only this item may upload; every later post (and part)
+    waits until it is really sent — or ended (failed/cancelled).
+    """
+
+    for item in items:
+        if str(item.status or "") not in _TERMINAL_ITEM_STATUSES:
+            return item
+    return None
+
+
+def _queue_lead_records(
+    item: PvDownloadItem,
+    destination: Optional[Dict[str, Any]],
+    records: List[Dict[str, Any]],
+) -> Optional[Dict[str, Any]]:
+    """Queue the lead item's first not-confirmed part (a fresh queue attempt).
+
+    A retrying item's stale outbox ids are cleared first: those outbox items
+    already failed (they carry a real result), so the same on-disk file/part is
+    queued again instead of being skipped.
+    """
+
+    for record in records:
+        if not isinstance(record, dict) or record.get("ok"):
+            continue
+        record["outbox_id"] = None
+        record["queued"] = False
+    return _queue_next_pending_part(item, destination, records)
+
+
+async def _advance_send_chain_inner(
+    db: AsyncSession, request: PvDownloadRequest
+) -> bool:
+    """Queue the leading post's first part (sequential sending; lock held).
+
+    Returns True when the lead post's first part/file was written to the bridge
+    outbox.  The lead is the first post (by position) that has not reached a
+    terminal state; everything after it keeps waiting until it is really sent.
+    """
+
+    items = (
+        await db.execute(
+            select(PvDownloadItem)
+            .where(PvDownloadItem.request_id == request.id)
+            .order_by(PvDownloadItem.position.asc())
+        )
+    ).scalars().all()
+    lead = _lead_item_of(list(items))
+    if lead is None or str(lead.status or "") not in ("downloaded", "retrying"):
+        return False
+    if str(lead.status) == "retrying" and not _retry_due(lead):
+        return False
+    detail = _item_detail(lead)
+    raw_records = detail.get("parts") if isinstance(detail.get("parts"), list) else None
+    # Work on fresh copies of the part dicts: mutating the nested dicts in the
+    # list ALREADY stored in ``result_detail`` would compare equal on flush and
+    # the queued outbox ids would be silently dropped (same trap reconcile had).
+    records = (
+        [dict(p) if isinstance(p, dict) else p for p in raw_records]
+        if raw_records
+        else None
+    )
+    if not records:
+        # Older/persisted items without stored per-part records: rebuild the
+        # single-file record from the stored base caption.
+        entries = request.entries if isinstance(request.entries, dict) else {}
+        try:
+            gap = int(entries.get("tag_gap") or 2)
+        except (TypeError, ValueError):
+            gap = 2
+        part_gap_raw = entries.get("part_gap")
+        try:
+            part_gap = int(part_gap_raw) if part_gap_raw is not None else None
+        except (TypeError, ValueError):
+            part_gap = None
+        records = _part_records(
+            [
+                {
+                    "path": lead.file_path,
+                    "name": lead.file_name,
+                    "mime": lead.mime_type,
+                    "index": 1,
+                    "total": 1,
+                }
+            ],
+            str(detail.get("base_caption") or lead.caption or ""),
+            tag=str(entries.get("tag") or "").strip(),
+            gap=gap,
+            part_gap=part_gap,
+        )
+    if not any(isinstance(p, dict) and not p.get("ok") for p in records):
+        return False
+    destination = _request_destination(request)
+    # The link/title header travels with the lead post, exactly once.
+    entries = request.entries if isinstance(request.entries, dict) else {}
+    header_enabled = bool(entries.get("header", True))
+    plan_code = str(entries.get("plan") or "").strip()
+    if plan_code and not subscriptions.pv_features(plan_code).get("header_tag", True):
+        header_enabled = False
+    if header_enabled and not detail.get("header_queued"):
+        _queue_header(lead, destination)
+        detail["header_queued"] = True
+    nxt = _queue_lead_records(lead, destination, records)
+    if nxt is not None and nxt.get("queued"):
+        lead.outbox_item_id = str(nxt.get("outbox_id") or "")
+        lead.status = "queued"
+        lead.error = None
+        lead.result_detail = {
+            **detail,
+            "need_resend": False,
+            "parts": records,
+            "part_count": len(records),
+        }
+        await db.commit()
+        return True
+    first_error = str((nxt or {}).get("error") or "نوشتن صف ارسال پل ناموفق بود.")
+    if _schedule_retry(lead, first_error, resend=True):
+        lead.outbox_item_id = None
+        await db.commit()
+        await _notify(db, request, _retry_notice(lead))
+        return False
+    lead.status = "failed"
+    lead.error = first_error[:300]
+    await db.commit()
+    return False
+
+
+async def _advance_send_chain(db: AsyncSession, request: PvDownloadRequest) -> bool:
+    """Sequential send chain (serialised): queue the lead post's first part."""
+
+    async with _SEND_CHAIN_LOCK:
+        return await _advance_send_chain_inner(db, request)
+
+
 def _parts_payload_from_split(paths: List[str]) -> List[Dict[str, Any]]:
     total = len(paths)
     payload: List[Dict[str, Any]] = []
@@ -3124,46 +3270,15 @@ async def process_download_queue(
                 continue
             detail = _item_detail(item)
             stored_parts = detail.get("parts") if isinstance(detail.get("parts"), list) else None
-            # The file already exists on disk (a send-side rate-limit retry):
-            # re-send the parts that were not confirmed yet, without downloading.
-            resend_only = bool(detail.get("need_resend")) and (
+            # Download-first (the requested flow): a send-side retry (the file
+            # is already on disk) is handled by the sequential send phase below,
+            # so it never jumps the queue while other posts still download.
+            if bool(detail.get("need_resend")) and (
                 bool(item.file_path) or bool(stored_parts)
-            )
+            ):
+                continue
             caption = item.caption or ""
-            if resend_only:
-                payload: List[Dict[str, Any]] = []
-                if stored_parts:
-                    for part in stored_parts:
-                        if not isinstance(part, dict) or part.get("ok") or not part.get("path"):
-                            continue
-                        payload.append(
-                            {
-                                "path": part.get("path"),
-                                "name": part.get("name"),
-                                "mime": part.get("mime"),
-                                "index": part.get("index"),
-                                "total": part.get("total"),
-                                # Keep the exact caption the part was built with
-                                # so a re-send does not reorder/re-tag it.
-                                "caption": part.get("caption"),
-                            }
-                        )
-                if not payload:
-                    payload = [
-                        {"path": item.file_path, "name": item.file_name, "mime": item.mime_type}
-                    ]
-                # Rebuild a part caption in the right order from the stored base
-                # caption (falling back to the item caption with the tag removed).
-                resend_base = str(detail.get("base_caption") or "")
-                if not resend_base:
-                    resend_base = caption
-                    if tag and resend_base.endswith(tag):
-                        resend_base = resend_base[: -len(tag)].rstrip()
-                queued_parts = _queue_parts(
-                    item, destination, payload, resend_base, tag=tag, gap=tag_gap,
-                    part_gap=part_gap,
-                )
-            else:
+            if not detail.get("need_resend"):
                 item.status = "downloading"
                 await db.commit()
                 entry = {
@@ -3292,57 +3407,49 @@ async def process_download_queue(
                     duration=item.duration_seconds,
                     size=item.size_bytes,
                 )
+                # Download-first (the requested flow): every post of the request
+                # is downloaded (and split) BEFORE anything is uploaded.  Only
+                # the per-part records (with their final captions) are built and
+                # stored here; the sequential send phase queues the first part
+                # of the leading post once ALL posts are downloaded.
+                records = _part_records(
+                    parts_payload, base_caption, tag=tag_text, gap=tag_gap,
+                    part_gap=part_gap,
+                )
                 item.result_detail = {
                     **_item_detail(item),
                     "need_resend": False,
                     "base_caption": base_caption,
                     "sent_height": actual_h,
                     "requested_height": requested_h,
+                    "parts": records,
+                    "part_count": len(records),
                 }
-                if header_enabled:
-                    _queue_header(item, destination)
-                queued_parts = _queue_parts(
-                    item, destination, parts_payload, base_caption, tag=tag_text,
-                    gap=tag_gap, part_gap=part_gap,
-                )
-            # A cancel may have arrived while we were splitting/queueing; never
-            # mark a cancelled item as queued.
+                item.status = "downloaded"
+                item.error = None
+                await db.commit()
+            # A cancel may have arrived since the file landed; a cancelled item
+            # is simply skipped (nothing was queued for it).
             if await _item_is_cancelled(db, item):
                 continue
-            # Chained sending: only the first not-yet-confirmed part is queued
-            # now, so "queued" means that leading part was written to the bridge
-            # outbox.  The remaining parts are queued one-by-one by
-            # ``reconcile_download_items`` as each earlier part is confirmed.
-            lead_part = next(
-                (p for p in queued_parts if isinstance(p, dict) and not p.get("ok")),
-                None,
-            )
-            all_queued = bool(lead_part) and bool(lead_part.get("queued"))
-            if all_queued:
-                item.outbox_item_id = str(lead_part.get("outbox_id") or "")
-                item.status = "queued"
-                item.error = None
-                new_detail = _item_detail(item)
-                new_detail.update(
-                    {"need_resend": False, "parts": queued_parts, "part_count": len(queued_parts)}
-                )
-                item.result_detail = new_detail
+        # ---- Sequential send phase ------------------------------------------
+        # The requested flow: first EVERY post of the request is downloaded,
+        # then they are uploaded one by one.  The next post (or part) is queued
+        # only after the previous one was really uploaded (a real bridge
+        # ``ok=true`` result) or ended (failed/cancelled).
+        def _still_downloading(it: PvDownloadItem) -> bool:
+            st = str(it.status or "")
+            if st in ("pending", "downloading"):
+                return True
+            if st == "retrying":
+                d = _item_detail(it)
+                if not (bool(d.get("need_resend")) and (bool(it.file_path) or bool(d.get("parts")))):
+                    return True  # a download-side retry, not yet on disk
+            return False
+
+        if not any(_still_downloading(i) for i in items):
+            if await _advance_send_chain(db, request):
                 stats["queued"] += 1
-            else:
-                first_error = next(
-                    (p.get("error") for p in queued_parts if not p.get("queued")),
-                    "نوشتن صف ارسال پل ناموفق بود.",
-                )
-                if _schedule_retry(item, first_error, resend=True):
-                    item.outbox_item_id = None
-                    stats["retrying"] += 1
-                    await db.commit()
-                    await _notify(db, request, _retry_notice(item))
-                    continue
-                item.status = "failed"
-                item.error = str(first_error or "نوشتن صف ارسال پل ناموفق بود.")[:300]
-                stats["failed"] += 1
-            await db.commit()
         await _finalize_request(db, request)
         await db.commit()
         stats["processed"] += 1
@@ -3518,7 +3625,23 @@ async def _maybe_notify_done(db: AsyncSession, request: PvDownloadRequest) -> No
 async def reconcile_download_items(
     db: AsyncSession, *, user_id: Optional[str] = None, commit: bool = True
 ) -> int:
-    """Apply real bridge outbox result files to queued download items."""
+    """Apply real bridge outbox result files to queued download items.
+
+    Serialised with the send-chain lock so two concurrent callers (the worker
+    loop and a dashboard overview) can never both confirm the same part/post
+    and queue the next one twice.
+    """
+
+    async with _SEND_CHAIN_LOCK:
+        return await _reconcile_download_items_inner(
+            db, user_id=user_id, commit=commit
+        )
+
+
+async def _reconcile_download_items_inner(
+    db: AsyncSession, *, user_id: Optional[str] = None, commit: bool = True
+) -> int:
+    """Reconcile body (the caller holds ``_SEND_CHAIN_LOCK``)."""
 
     stmt = select(PvDownloadItem).where(
         PvDownloadItem.status.in_(("queued", "uploading")),
@@ -3641,6 +3764,9 @@ async def reconcile_download_items(
         for request_id in request_ids:
             request = await db.get(PvDownloadRequest, request_id)
             if request is not None:
+                # The lead post finished (sent/failed): start the next post so
+                # uploads stay strictly one-by-one (never queue ahead).
+                await _advance_send_chain_inner(db, request)
                 await _finalize_request(db, request)
                 await _maybe_notify_done(db, request)
         if commit:

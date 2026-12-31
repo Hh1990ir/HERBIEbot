@@ -1,5 +1,7 @@
 ﻿# HERBY — Database Structure
 
+> **PV download-all-first + strict one-by-one sending (2026-12-31, offline-verified):** **no schema/migration change.** The two-phase flow reuses the existing `pv_download_items.status` value `downloaded` (already a cancellable status) and the existing `result_detail` JSON (`parts`/`base_caption`/`header_queued`); live head stays **`0013_post_admin`**. No live call.
+
 > **PV multi-task downloader + never-lost slow PV replies (2026-12-31, offline-verified):** **no schema/migration change.** The multi-task lanes reuse the existing `pv_download_requests`/`pv_download_items`; the deferred PV reply updates the existing `private_chat_messages.status` to `queued` and writes the existing bridge outbox files. Live head stays **`0013_post_admin`**. No live call.
 
 > **Group multi-task lane + PV chained part sending + part-gap question (2026-12-31, offline-verified):** **no schema/migration change.** The new PV form step stores its answer in the existing `pv_download_requests.entries` JSON (`part_gap`), and the chained-part sending uses the existing `pv_download_items.result_detail` JSON (`parts`), so no table/column is added and the live head stays **`0013_post_admin`**. No live call.
