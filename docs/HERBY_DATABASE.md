@@ -1,5 +1,7 @@
 ﻿# HERBY — Database Structure
 
+> **Token deduction per video/quality + downloader «تست تکمیل» (2026-12-31, offline-verified):** **no schema/migration change.** The completion check reads the existing bridge result files and updates the existing `pv_download_items.status` / `private_chat_contacts.token_balance` columns; token costs live in the existing `pv_download_items.token_cost`/`tokens_charged` columns. Live head stays **`0013_post_admin`**. No live call.
+
 > **Browser topic search + part-splitting for shorts (2026-12-31, offline-verified):** **no schema/migration change.** The browser topic search only changes search arguments; the shorts part-splitting reuses the existing `pv_download_requests.entries` JSON (`part_mode`/`part_minutes`/`part_mb`) and `pv_download_items` files. Live head stays **`0013_post_admin`**. No live call.
 
 > **Topic-search Shorts-tab fix + all-shorts-vertical rule (2026-12-31, offline-verified + live yt-dlp probe):** **no schema/migration change.** The Shorts-tab search and the auto-vertical re-frame only touch search arguments, `pv_download_items.file_path`/`file_name`/`size_bytes` (existing columns) and the existing `result_detail` JSON (`auto_vertical` flag). Live head stays **`0013_post_admin`**. No live app/provider call beyond read-only yt-dlp diagnostics.

@@ -3699,6 +3699,69 @@ async def _charge_item_tokens(db: AsyncSession, item: PvDownloadItem) -> None:
     contact.token_reset_at = _now()
 
 
+async def verify_download_completion(
+    db: AsyncSession, request: PvDownloadRequest, item: Optional[PvDownloadItem] = None
+) -> Dict[str, Any]:
+    """Manually verify delivery against the REAL bridge results and report.
+
+    The dashboard «تست تکمیل» action: re-reads the bridge outbox result files for
+    the target post(s) (the same real-source reconciliation used everywhere), so
+    statuses and token charges are refreshed, then counts how many posts were
+    really sent and returns an honest verdict — **complete** (every post sent) or
+    **deficient / not-sent** (some posts failed or never arrived).  Nothing is
+    faked: a post counts as sent only when the bridge wrote a real ``ok=true``
+    result for it.
+    """
+
+    # Refresh statuses + token charges from the real bridge result files first.
+    await reconcile_download_items(db, commit=True)
+    if item is not None:
+        targets = [item]
+    else:
+        targets = list(
+            (
+                await db.execute(
+                    select(PvDownloadItem)
+                    .where(PvDownloadItem.request_id == request.id)
+                    .order_by(PvDownloadItem.position.asc())
+                )
+            ).scalars().all()
+        )
+    total = sent = failed = not_sent = cancelled = 0
+    for it in targets:
+        total += 1
+        st = str(it.status or "")
+        if st == "sent":
+            sent += 1
+        elif st == "failed":
+            failed += 1
+        elif st == "cancelled":
+            cancelled += 1
+        else:
+            not_sent += 1
+    complete = total > 0 and sent == total
+    if complete:
+        note = f"✅ تکمیل شد: هر {sent} پست با نتیجهٔ واقعی پل ارسال شده است."
+    else:
+        parts = [f"{sent} از {total} پست ارسال شده"]
+        if failed:
+            parts.append(f"{failed} ناموفق")
+        if not_sent:
+            parts.append(f"{not_sent} ارسال‌نشده/در انتظار")
+        if cancelled:
+            parts.append(f"{cancelled} لغو‌شده")
+        note = "⚠️ پست‌ها کسری دارند / ارسال نشده‌اند: " + "، ".join(parts) + "."
+    return {
+        "complete": complete,
+        "total": total,
+        "sent": sent,
+        "failed": failed,
+        "not_sent": not_sent,
+        "cancelled": cancelled,
+        "note": note,
+    }
+
+
 async def _remaining_quota_note(db: AsyncSession, request: PvDownloadRequest) -> str:
     """A short Persian line with the user's remaining download tokens (item 6).
 

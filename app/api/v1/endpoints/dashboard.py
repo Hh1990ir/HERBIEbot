@@ -3369,6 +3369,75 @@ async def api_private_retry_download_item(
 
 
 @router.post(
+    "/api/private/downloads/{request_id}/verify",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_verify_download(
+    request: Request, request_id: str, db: AsyncSession = Depends(get_db)
+):
+    """«تست تکمیل» a whole download queue against the real bridge results.
+
+    Re-reads the bridge outbox result files, counts the posts and reports an
+    honest verdict: completed (all sent) or deficient / not-sent.
+    """
+
+    principal = _require_global_pv(request)
+    row = await db.get(PvDownloadRequest, request_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="درخواست دانلود پیدا نشد.")
+    verdict = await pv_downloader.verify_download_completion(db, row)
+    await db.commit()
+    await audit_event(
+        db,
+        "private.download_completion_checked",
+        actor=principal,
+        detail={
+            "request_id": request_id,
+            "complete": verdict["complete"],
+            "sent": verdict["sent"],
+            "total": verdict["total"],
+        },
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {"ok": True, **verdict}
+
+
+@router.post(
+    "/api/private/downloads/items/{item_id}/verify",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_verify_download_item(
+    request: Request, item_id: str, db: AsyncSession = Depends(get_db)
+):
+    """«تست تکمیل» one post/item against the real bridge results."""
+
+    principal = _require_global_pv(request)
+    item = await db.get(PvDownloadItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="این مورد دانلود پیدا نشد.")
+    req = await db.get(PvDownloadRequest, item.request_id)
+    verdict = await pv_downloader.verify_download_completion(
+        db, req, item=item if req is not None else None
+    )
+    await db.commit()
+    await audit_event(
+        db,
+        "private.download_item_completion_checked",
+        actor=principal,
+        detail={
+            "item_id": item_id,
+            "request_id": item.request_id,
+            "complete": verdict["complete"],
+            "sent": verdict["sent"],
+        },
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {"ok": True, **verdict}
+
+
+@router.post(
     "/api/private/contacts/{contact_id}/limit",
     dependencies=[Depends(verify_dashboard_secret)],
 )

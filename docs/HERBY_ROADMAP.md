@@ -1,5 +1,7 @@
 ﻿# HERBY — Roadmap
 
+> **Token deduction per video/quality + downloader «تست تکمیل» (2026-12-31, offline-verified; no schema/DB change):** delivered — per-video/per-quality token deduction confirmed, and a «تست تکمیل» completion check (`verify_download_completion` + verify endpoints + queue-row buttons) now counts the real bridge outcomes and reports complete vs deficient. `test_pv_verify_completion_counts_posts` passing. No migration/DB change; pending an app-server restart.
+
 > **Browser topic search + part-splitting for shorts (2026-12-31, offline-verified; no schema/DB change):** delivered — topic search now runs through a real browser (Shorts/Videos tab + scroll, `yt_search.search_topic`, yt-dlp fallback), and part-splitting is enabled for shorts/under-cap files (`_needs_part_question` + `split_media(force=…)`). `tests/test_pv_search.py` 13 + `test_pv_shorts_gets_part_question` passing. No migration/DB change; pending an app-server restart.
 
 > **Topic-search Shorts-tab fix + all-shorts-vertical rule (2026-12-31, offline-verified + live yt-dlp probe; no schema/DB change):** delivered — «شورت» topic searches now hit YouTube's real Shorts tab (`EgIQCQ==`, verified live; thin results topped up from a strict-short mixed sweep), «ویدیوی بلند» hits the true Video filter, and every delivered short is vertical (landscape shorts auto re-framed to 9:16 by default). `tests/test_pv_search.py` 8 + `tests/test_private_chat.py` 89 passing. No migration/DB change; pending an app-server restart.

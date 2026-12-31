@@ -4556,6 +4556,70 @@ def test_pv_shorts_gets_part_question(tmp_path, monkeypatch, db_factory):
     asyncio.run(scenario())
 
 
+def test_pv_verify_completion_counts_posts(tmp_path, monkeypatch, db_factory):
+    """«تست تکمیل» counts the real bridge outcomes: complete vs deficient."""
+
+    from sqlalchemy import select as _select
+
+    from app.bot.services import private_chat as pv
+    from app.bot.services import pv_downloader
+    from app.models.private_chat import PvDownloadItem, PvDownloadRequest
+
+    _isolate_bridge(monkeypatch, tmp_path)
+    _write_pv_state(tmp_path)
+    user = f"95{uuid.uuid4().int % 100000:05d}"
+
+    async def scenario():
+        async with db_factory() as db:
+            await pv.update_settings(db, enabled=True, open_access=True, commit=True)
+            contact = await pv._auto_register_contact(
+                db,
+                user,
+                type("P", (), {"first_name": "ت", "last_name": None, "username": None})(),
+            )
+            await db.commit()
+            req = PvDownloadRequest(
+                contact_id=contact.id, user_id=user, peer_id=user,
+                status="queued", source_kind="url", entries={},
+            )
+            db.add(req)
+            await db.flush()
+            for pos, st in ((1, "sent"), (2, "failed")):
+                db.add(
+                    PvDownloadItem(
+                        request_id=req.id, contact_id=contact.id, user_id=user,
+                        peer_id=user, position=pos, source_url=f"https://x/{pos}",
+                        title=f"پست {pos}", status=st,
+                    )
+                )
+            await db.commit()
+
+            # One sent + one failed -> deficient, with honest counts.
+            verdict = await pv_downloader.verify_download_completion(db, req)
+            assert verdict["complete"] is False
+            assert verdict["total"] == 2
+            assert verdict["sent"] == 1 and verdict["failed"] == 1
+            assert "کسری" in verdict["note"]
+
+            # Once the second post is really sent the queue is complete.
+            item2 = (
+                await db.execute(
+                    _select(PvDownloadItem).where(
+                        PvDownloadItem.request_id == req.id,
+                        PvDownloadItem.position == 2,
+                    )
+                )
+            ).scalar_one()
+            item2.status = "sent"
+            await db.commit()
+            verdict2 = await pv_downloader.verify_download_completion(db, req)
+            assert verdict2["complete"] is True
+            assert verdict2["sent"] == 2 and verdict2["total"] == 2
+            assert "تکمیل شد" in verdict2["note"]
+
+    asyncio.run(scenario())
+
+
 
 
 

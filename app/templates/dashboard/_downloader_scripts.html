@@ -59,6 +59,8 @@
     requests.forEach(function (r) {
       var source = r.source_title || r.source_ref || r.source_kind || "—";
       var actions = "";
+      actions += "<button type='button' class='btn btn-outline btn-sm' data-queue-verify-request='" +
+        escapeHtml(r.id) + "' title='بررسی کامل ارسال پست‌ها از طریق پل و شمارش آن‌ها'>🧪 تست تکمیل</button> ";
       if (r.cancellable) {
         actions += "<button type='button' class='btn btn-outline btn-sm' data-queue-cancel-request='" +
           escapeHtml(r.id) + "' data-queue-label='" + escapeHtml(source) + "'>🚫 لغو کل</button> ";
@@ -95,6 +97,8 @@
     items.forEach(function (it) {
       var mb = it.size_bytes ? (Math.round(it.size_bytes / (1024 * 1024) * 10) / 10 + " MB") : "—";
       var action = "";
+      action += "<button type='button' class='btn btn-outline btn-sm' data-verify-item='" +
+        escapeHtml(it.id) + "' title='بررسی تکمیل ارسال این پست از طریق پل'>🧪 تست تکمیل</button> ";
       if (it.cancellable) {
         action += "<button type='button' class='btn btn-outline btn-sm' data-cancel-item='" +
           escapeHtml(it.id) + "' data-cancel-label='" +
@@ -334,10 +338,25 @@
       var retryItem = target.getAttribute("data-retry-item");
       var cancelRequest = target.getAttribute("data-queue-cancel-request");
       var retryRequest = target.getAttribute("data-queue-retry-request");
-      if (!cancelItem && !retryItem && !cancelRequest && !retryRequest) return;
+      var verifyItem = target.getAttribute("data-verify-item");
+      var verifyRequest = target.getAttribute("data-queue-verify-request");
+      if (!cancelItem && !retryItem && !cancelRequest && !retryRequest &&
+          !verifyItem && !verifyRequest) return;
       target.disabled = true;
       try {
-        if (cancelItem) {
+        if (verifyItem) {
+          var v1 = await readJson(await apiFetch(
+            "/api/private/downloads/items/" + encodeURIComponent(verifyItem) + "/verify",
+            { method: "POST" }
+          ));
+          pvShow(v1.note || "بررسی تکمیل انجام شد.", v1.complete ? "ok" : "err");
+        } else if (verifyRequest) {
+          var v2 = await readJson(await apiFetch(
+            "/api/private/downloads/" + encodeURIComponent(verifyRequest) + "/verify",
+            { method: "POST" }
+          ));
+          pvShow(v2.note || "بررسی تکمیل انجام شد.", v2.complete ? "ok" : "err");
+        } else if (cancelItem) {
           var label = target.getAttribute("data-cancel-label") || "";
           if (!window.confirm("لغو دانلود «" + label + "»؟ اگر هنوز ارسال نشده باشد، از صف ارسال حذف می‌شود.")) {
             target.disabled = false; return;
