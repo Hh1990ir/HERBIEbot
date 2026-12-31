@@ -1302,6 +1302,20 @@ def _popularity(entry: Dict[str, Any], sort: str) -> float:
     return 0.0
 
 
+def _is_vertical_short(entry: Dict[str, Any]) -> bool:
+    """True only for a real YouTube Short (a vertical video).
+
+    YouTube Shorts are vertical by definition and always use the
+    ``/shorts/<id>`` URL form, so that URL is the reliable signal.  A regular
+    (horizontal) video — even a brief one — never carries a ``/shorts/`` URL, so
+    this keeps horizontal clips completely out of a «شورت» result.  (A duration
+    heuristic cannot be trusted here: plenty of horizontal videos are under three
+    minutes.)
+    """
+    url = str(entry.get("url") or entry.get("webpage_url") or "")
+    return "/shorts/" in url
+
+
 async def _mixed_search_entries(query: str, fetch: int) -> List[Dict[str, Any]]:
     """One mixed (non-tab) search sweep; compacted entries, best-effort.
 
@@ -1385,20 +1399,25 @@ async def search(
             bres = await yt_search.search_topic(q, kind=key, limit=want)
             if bres.get("ok") and bres.get("entries"):
                 entries = [e for e in bres["entries"] if isinstance(e, dict)]
-                on_topic = [e for e in entries if _on_topic(e.get("title") or "", q)]
-                if on_topic:
-                    entries = on_topic
-                entries = entries[:want]
-                for i, entry in enumerate(entries, start=1):
-                    entry["index"] = i
-                return {
-                    "ok": True,
-                    "kind": "playlist",
-                    "title": f"نتایج جستجو: {q}",
-                    "extractor": "youtube_browser",
-                    "kind_filter": key or None,
-                    "entries": entries,
-                }
+                # A «شورت» request returns ONLY real vertical Shorts (the
+                # /shorts/ URL form) — never a horizontal clip.
+                if key == "short":
+                    entries = [e for e in entries if _is_vertical_short(e)]
+                if entries:
+                    on_topic = [e for e in entries if _on_topic(e.get("title") or "", q)]
+                    if on_topic:
+                        entries = on_topic
+                    entries = entries[:want]
+                    for i, entry in enumerate(entries, start=1):
+                        entry["index"] = i
+                    return {
+                        "ok": True,
+                        "kind": "playlist",
+                        "title": f"نتایج جستجو: {q}",
+                        "extractor": "youtube_browser",
+                        "kind_filter": key or None,
+                        "entries": entries,
+                    }
         except Exception as exc:  # noqa: BLE001 - never break search on browser error
             logger.debug("topic browser search failed: %s", exc)
 
@@ -1435,16 +1454,17 @@ async def search(
         if compact:
             entries.append(compact)
     if key == "short":
-        entries = filter_entries_by_kind(entries, "short")
+        # Strict: only real vertical Shorts (the /shorts/ URL form).  A regular
+        # horizontal video is never kept here, even if it is brief — the user
+        # asked for Shorts specifically, so a duration heuristic is not trusted.
+        entries = [e for e in entries if _is_vertical_short(e)]
         # The Shorts tab itself guarantees real vertical Shorts, but yt-dlp's
         # flat extraction of that tab can come back thin (or even empty): top
-        # the list up from a mixed sweep filtered by the strict short
-        # heuristic — tab results stay first and no post is duplicated.  A
-        # landscape clip that slips through is made vertical before delivery
-        # (the shorts auto-vertical rule in ``process_download_queue``).
+        # the list up from a mixed sweep, keeping only real vertical Shorts —
+        # tab results stay first and no post is duplicated.
         if len(entries) < want:
             extra = await _mixed_search_entries(q, fetch)
-            extra = [e for e in extra if e.get("is_short")]
+            extra = [e for e in extra if _is_vertical_short(e)]
             seen = {str(e.get("id") or e.get("url") or "") for e in entries}
             for e in extra:
                 marker = str(e.get("id") or e.get("url") or "")

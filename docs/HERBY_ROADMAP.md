@@ -1,5 +1,7 @@
 ﻿# HERBY — Roadmap
 
+> **Topic-search strict vertical-shorts filter (2026-12-31, offline-verified; no schema/DB change):** delivered — a «شورت» topic request now returns only real vertical Shorts (`/shorts/` URLs) via `pv_downloader._is_vertical_short`, enforced on every search path. `test_pv_search.py` 13 passing. No migration/DB change; pending app-server restart.
+
 > **Mute/ban/admin lists matched to the group's real platform lists (2026-12-31, offline-verified; no schema/DB change):** delivered — the admin list now syncs with the group's platform admins (full match) alongside the existing ban/mute sync, via the bridge-persisted admin list + `moderation_sync.sync_group_admins`. `test_moderation_sync_admins_full_match` passing. No migration/DB change; pending app-server + bridge restart.
 
 > **Token deduction per video/quality + downloader «تست تکمیل» (2026-12-31, offline-verified; no schema/DB change):** delivered — per-video/per-quality token deduction confirmed, and a «تست تکمیل» completion check (`verify_download_completion` + verify endpoints + queue-row buttons) now counts the real bridge outcomes and reports complete vs deficient. `test_pv_verify_completion_counts_posts` passing. No migration/DB change; pending an app-server restart.

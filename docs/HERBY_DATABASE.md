@@ -1,5 +1,7 @@
 ﻿# HERBY — Database Structure
 
+> **Topic-search strict vertical-shorts filter (2026-12-31, offline-verified):** **no schema/migration change.** The strict `/shorts/` filter operates purely in `pv_downloader.search` on in-memory result entries; no table/column is touched. Live head stays **`0013_post_admin`**. No live call.
+
 > **Mute/ban/admin lists matched to the group's real platform lists (2026-12-31, offline-verified):** **no schema/migration change.** The admin-list sync updates the existing `members.herby_role` / `members.is_telegram_admin` columns (and creates `members` rows for platform admins); bans/restrictions use the existing `bans`/`restrictions` tables. The platform admin list itself lives in the bridge state file, not the DB. Live head stays **`0013_post_admin`**. No live call.
 
 > **Token deduction per video/quality + downloader «تست تکمیل» (2026-12-31, offline-verified):** **no schema/migration change.** The completion check reads the existing bridge result files and updates the existing `pv_download_items.status` / `private_chat_contacts.token_balance` columns; token costs live in the existing `pv_download_items.token_cost`/`tokens_charged` columns. Live head stays **`0013_post_admin`**. No live call.

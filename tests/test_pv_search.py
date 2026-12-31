@@ -45,7 +45,12 @@ def test_search_shorts_targets_shorts_tab(monkeypatch):
 
 
 def test_search_shorts_tab_tops_up_from_mixed(monkeypatch):
-    """A thin Shorts-tab result is topped up from the mixed sweep (no dupes)."""
+    """A thin Shorts-tab result is topped up from the mixed sweep (no dupes).
+
+    Only real vertical Shorts (the ``/shorts/`` URL form) are kept — a brief
+    regular (``youtu.be``) video is **not** a Short and must be excluded, even
+    though it is under three minutes.
+    """
 
     tab_entries = [
         {"id": "s1", "url": "https://www.youtube.com/shorts/s1", "title": "شورت یک",
@@ -54,8 +59,11 @@ def test_search_shorts_tab_tops_up_from_mixed(monkeypatch):
     mixed_entries = [
         {"id": "s1", "url": "https://www.youtube.com/shorts/s1", "title": "شورت یک",
          "duration": 30, "view_count": 5000},
-        {"id": "s2", "url": "https://youtu.be/s2", "title": "شورت دوم",
+        {"id": "s2", "url": "https://www.youtube.com/shorts/s2", "title": "شورت دوم",
          "duration": 45, "view_count": 400},
+        # Brief but a regular video (no /shorts/ URL) -> NOT a Short -> excluded.
+        {"id": "r1", "url": "https://youtu.be/r1", "title": "کلیپ معمولی کوتاه",
+         "duration": 60, "view_count": 900},
         {"id": "l1", "url": "https://youtu.be/l1", "title": "ویدیوی بلند",
          "duration": 700, "view_count": 90000},
     ]
@@ -72,9 +80,10 @@ def test_search_shorts_tab_tops_up_from_mixed(monkeypatch):
     res = asyncio.run(pv_downloader.search("گربه", kind="short", limit=5))
     assert res["ok"]
     ids = [e["id"] for e in res["entries"]]
-    # Tab results first, then the strict-short top-up; the long video is gone.
+    # Tab results first, then the real-Short top-up; the brief regular video and
+    # the long video are both excluded (only /shorts/ URLs are real Shorts).
     assert ids == ["s1", "s2"]
-    assert all(e["is_short"] for e in res["entries"])
+    assert all("/shorts/" in str(e.get("url") or "") for e in res["entries"])
 
 
 def test_search_drops_off_topic(monkeypatch):
