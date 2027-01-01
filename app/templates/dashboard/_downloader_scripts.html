@@ -59,8 +59,14 @@
     requests.forEach(function (r) {
       var source = r.source_title || r.source_ref || r.source_kind || "—";
       var actions = "";
+      actions += "<a class='btn btn-outline btn-sm' href='/dashboard/downloader/queue/" +
+        encodeURIComponent(r.id) + "' title='صفحهٔ جزئیات این صف: فهرست پست‌ها، آمار، ویرایش و تأیید دستی'>🔍 جزئیات</a> ";
       actions += "<button type='button' class='btn btn-outline btn-sm' data-queue-verify-request='" +
         escapeHtml(r.id) + "' title='بررسی کامل ارسال پست‌ها از طریق پل و شمارش آن‌ها'>🧪 تست تکمیل</button> ";
+      if (!r.complete) {
+        actions += "<button type='button' class='btn btn-outline btn-sm' data-queue-confirm-request='" +
+          escapeHtml(r.id) + "' title='اگر تست تکمیل خودکار ناموفق بود و مطمئنی ارسال شده، دستی تأیید کن'>✅ تأیید دستی</button> ";
+      }
       if (r.cancellable) {
         actions += "<button type='button' class='btn btn-outline btn-sm' data-queue-cancel-request='" +
           escapeHtml(r.id) + "' data-queue-label='" + escapeHtml(source) + "'>🚫 لغو کل</button> ";
@@ -99,6 +105,10 @@
       var action = "";
       action += "<button type='button' class='btn btn-outline btn-sm' data-verify-item='" +
         escapeHtml(it.id) + "' title='بررسی تکمیل ارسال این پست از طریق پل'>🧪 تست تکمیل</button> ";
+      if (it.status !== "sent" && it.status !== "cancelled") {
+        action += "<button type='button' class='btn btn-outline btn-sm' data-confirm-item='" +
+          escapeHtml(it.id) + "' title='تأیید دستی ارسال این پست'>✅ تأیید دستی</button> ";
+      }
       if (it.cancellable) {
         action += "<button type='button' class='btn btn-outline btn-sm' data-cancel-item='" +
           escapeHtml(it.id) + "' data-cancel-label='" +
@@ -340,11 +350,27 @@
       var retryRequest = target.getAttribute("data-queue-retry-request");
       var verifyItem = target.getAttribute("data-verify-item");
       var verifyRequest = target.getAttribute("data-queue-verify-request");
+      var confirmItem = target.getAttribute("data-confirm-item");
+      var confirmRequest = target.getAttribute("data-queue-confirm-request");
       if (!cancelItem && !retryItem && !cancelRequest && !retryRequest &&
-          !verifyItem && !verifyRequest) return;
+          !verifyItem && !verifyRequest && !confirmItem && !confirmRequest) return;
       target.disabled = true;
       try {
-        if (verifyItem) {
+        if (confirmItem) {
+          if (!window.confirm("تأیید دستی ارسال این پست؟")) { target.disabled = false; return; }
+          var cf1 = await readJson(await apiFetch(
+            "/api/private/downloads/items/" + encodeURIComponent(confirmItem) + "/confirm",
+            { method: "POST" }
+          ));
+          pvShow(cf1.note || "✅ تأیید دستی ثبت شد.", "ok");
+        } else if (confirmRequest) {
+          if (!window.confirm("تأیید دستی ارسال همهٔ پست‌های این درخواست؟")) { target.disabled = false; return; }
+          var cf2 = await readJson(await apiFetch(
+            "/api/private/downloads/" + encodeURIComponent(confirmRequest) + "/confirm",
+            { method: "POST" }
+          ));
+          pvShow(cf2.note || "✅ تأیید دستی ثبت شد.", "ok");
+        } else if (verifyItem) {
           var v1 = await readJson(await apiFetch(
             "/api/private/downloads/items/" + encodeURIComponent(verifyItem) + "/verify",
             { method: "POST" }

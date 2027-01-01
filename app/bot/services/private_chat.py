@@ -19,11 +19,16 @@ delivered; a bridge result file with ``ok=true`` is required for ``sent``.
 from __future__ import annotations
 
 import asyncio
+import base64
 import hashlib
 import json
 import logging
 import re
+import subprocess
+import tempfile
+import time
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from sqlalchemy import delete, func, select
@@ -70,6 +75,7 @@ _PV_DEFERRED_TASKS: "set[asyncio.Task]" = set()
 PV_SETTINGS_ID = "global"
 PV_CHAT_INTENT = "chat"
 PV_MENU_STATUSES = (
+    "awaiting_form",
     "awaiting_kind",
     "awaiting_sort",
     "awaiting_range",
@@ -633,7 +639,7 @@ async def set_token_balance(
         contact.token_reset_at = _now()
     else:  # set
         if value is None:
-            return {"ok": False, "error": "missing_value", "message": "مقدار توکن لازم است."}
+            return {"ok": False, "error": "missing_value", "message": "مقدار هرباکس لازم است."}
         contact.token_balance = max(0.0, round(float(value), 2))
         contact.token_reset_at = _now()
     if commit:
@@ -754,6 +760,12 @@ def download_item_dict(item: PvDownloadItem) -> Dict[str, Any]:
             or pv_downloader.is_rate_limit_error(item.error)
         ),
         "created_at": _iso(item.created_at),
+        "token_cost": float(getattr(item, "token_cost", 0) or 0),
+        "tokens_charged": bool(getattr(item, "tokens_charged", False)),
+        "manually_confirmed": bool(
+            isinstance(item.result_detail, dict)
+            and item.result_detail.get("manual_confirm")
+        ),
         "cancellable": str(item.status or "") in pv_downloader.CANCELLABLE_ITEM_STATUSES,
         "retryable": str(item.status or "") == "failed",
     }
@@ -1351,7 +1363,10 @@ def _kind_menu_text(request: Optional[PvDownloadRequest] = None) -> str:
             ) + " بااین‌حال نوع محتوا را انتخاب کن؛ در مرحلهٔ بعد دوباره تلاش می‌کنم.")
     for i, (_, label) in enumerate(pv_downloader.KIND_OPTIONS, start=1):
         lines.append(f"{i}) {label}")
-    lines.append("شماره را بفرست (مثال: «1»). برای لغو «لغو».")
+    lines.append(
+        "شماره را بفرست (مثال: «1») یا برای حالت لیستی/فرمی «فرم» را بفرست تا "
+        "همهٔ گزینه‌های فعال حسابت را یک‌جا پر کنی. برای لغو «لغو»."
+    )
     return "\n".join(lines)
 
 
@@ -1373,6 +1388,8 @@ def _download_intro_text() -> str:
         "نوع (شورت/بلند) و ترتیب نتایج (پربازدید/پربازدید لایک/جدیدترین) و بازهٔ "
         "نتایج را می‌پرسم، سپس فهرست را نشانت می‌دهم.\n"
         "سپس کیفیت، نسبت شورت، تقسیم پارت، کپشن و مقصد را می‌پرسم. "
+        "💡 اگر می‌خواهی همهٔ گزینه‌های فعال را یک‌جا پر کنی، همین اول کلمهٔ «فرم» را بفرست "
+        "تا حالت لیستی/فرمی باز شود (گزینه‌های غیرفعالِ حساب تو در فرم نمایش داده نمی‌شود).\n"
         "(دانلود اینستاگرام فعلاً غیرفعال است.)"
     )
 
@@ -1735,6 +1752,37 @@ def _header_menu_text() -> str:
         "۲) نه (فقط خود فایل)\n"
         "شماره یا «بله/نه» را بفرست. برای اصلاح «قبلی» و برای لغو «لغو»."
     )
+
+
+async def refresh_joined_destinations(wait_seconds: float = 4.0) -> List[Dict[str, Any]]:
+    """Ask the bridge to re-read the account's real groups/channels right now.
+
+    Called every time a user chooses «ارسال به مخزن مشخص» so the destination
+    list is refreshed from the signed-in Eitaa Web session (all joined groups
+    and channels) instead of relying only on an old snapshot.  If the bridge is
+    not running or does not answer in time, the current honest snapshot is
+    returned.
+    """
+
+    state = bridge_service.read_bridge_state()
+    alive = bool(state.get("pid") or str(state.get("status") or "") == "running")
+    if alive:
+        try:
+            item = bridge_service.enqueue_action(None, {"action": "refresh_dialogs"})
+            item_id = str(item.get("id") or "")
+            if item_id and item.get("queued"):
+                deadline = time.monotonic() + max(0.5, float(wait_seconds or 0.5))
+                while time.monotonic() < deadline:
+                    await asyncio.sleep(0.2)
+                    res = bridge_service.read_outbox_result(item_id)
+                    if res is not None:
+                        break
+                    cur = bridge_service.read_bridge_state()
+                    if cur.get("dialogs_updated_at") != state.get("dialogs_updated_at"):
+                        break
+        except Exception as exc:  # pragma: no cover - refresh must never break flow
+            logger.debug("Destination refresh failed: %s", exc)
+    return joined_destinations()
 
 
 def _destination_menu_text() -> str:
@@ -2203,7 +2251,7 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
             "می‌کند، تا همان کیفیتی که خواستی به دستت برسد. دانلود اینستاگرام فعلاً غیرفعال است."
         )
         lines.append(
-            "🪙 توکن: هر دانلود به‌اندازهٔ فهرست قیمت توکن کم می‌کند و توکن فقط پس از "
+            "🪙 هرباکس: هر دانلود به‌اندازهٔ فهرست قیمت هرباکس کم می‌کند و هرباکس فقط پس از "
             "ارسال واقعی کسر می‌شود (شورت/بلند؛ بلند به‌ازای هر پارت). فهرست قیمت در "
             "داشبورد کنار «اشتراک‌ها» است."
         )
@@ -2487,8 +2535,7 @@ async def _download_preflight(
     if limit and remaining is not None and remaining <= 0:
         return (
             (
-                f"🔒 سقف ماهانهٔ دانلود پلن «{plan_title}» پر شده است ({used} از {limit} پست). "
-                "برای ادامه پلن بالاتری بگیر یا ماه بعد دوباره تلاش کن.",
+                subscriptions.QUOTA_EXHAUSTED_MESSAGE,
                 "download_quota_exceeded",
             ),
             plan_code, feats, plan_max_height, remaining,
@@ -2500,8 +2547,7 @@ async def _download_preflight(
     if balance is not None and balance <= 0:
         return (
             (
-                "🔒 توکن دانلود شما تمام شده است. برای ادامه از مدیر بخواه توکن "
-                "شارژ کند یا ماه بعد دوباره تلاش کن.",
+                subscriptions.QUOTA_EXHAUSTED_MESSAGE,
                 "download_tokens_exhausted",
             ),
             plan_code, feats, plan_max_height, remaining,
@@ -2593,7 +2639,7 @@ async def _start_download_request(
             # keep the user waiting for many minutes.  On timeout the honest
             # "counts unavailable, pick a kind" flow is used instead.
             budget = float(
-                getattr(settings, "PV_CHANNEL_COUNT_BUDGET_SECONDS", 45) or 45
+                getattr(settings, "PV_CHANNEL_COUNT_BUDGET_SECONDS", 20) or 20
             )
             count_timed_out = False
             try:
@@ -2754,11 +2800,7 @@ def _commit_items_for_request(
         if _estimate > 0 and _estimate > float(_token_balance) + 1e-9:
             request.status = "cancelled"
             return (
-                (
-                    f"🔒 توکن کافی نداری: این انتخاب حدود {_estimate:g} توکن لازم دارد "
-                    f"ولی موجودی تو {float(_token_balance):g} توکن است. تعداد/کیفیت را کم کن "
-                    "یا از مدیر بخواه توکن شارژ کند. (فهرست قیمت توکن در داشبورد › اشتراک‌ها)"
-                ),
+                subscriptions.QUOTA_EXHAUSTED_MESSAGE,
                 "download_tokens_insufficient",
             )
     if caption_style == "none":
@@ -3076,6 +3118,161 @@ async def _continue_topic_search(
     return (_count_menu_text(request), "download_count_menu")
 
 
+_FORM_EARLY_STATUSES = {
+    "awaiting_kind",
+    "awaiting_sort",
+    "awaiting_range",
+    "awaiting_count",
+    "awaiting_selection",
+    "awaiting_quality",
+}
+
+_FORM_KEY_ALIASES = {
+    "نوع": "kind", "نوع محتوا": "kind", "نوع ویدیو": "kind", "kind": "kind",
+    "ترتیب": "sort", "ترتیب نتایج": "sort", "sort": "sort",
+    "بازه": "range", "بازه نتایج": "range", "محدوده": "range", "range": "range",
+    "تعداد": "count", "تعداد پست": "count", "count": "count",
+    "انتخاب": "selection", "انتخاب از بازه": "selection", "selection": "selection",
+    "کیفیت": "quality", "quality": "quality",
+    "نسبت": "ratio", "نسبت شورت": "ratio", "نسبت تصویر": "ratio", "ratio": "ratio",
+    "پارت": "parts", "پارتبندی": "parts", "تقسیم": "parts", "parts": "parts",
+    "فاصله پارت": "part_gap", "part_gap": "part_gap",
+    "زبان": "language", "زبان کپشن": "language", "language": "language",
+    "طول کپشن": "caption_length", "اندازه کپشن": "caption_length",
+    "caption_length": "caption_length",
+    "سرصفحه": "header", "هدر": "header", "header": "header",
+    "مقصد": "destination", "مخزن": "destination", "destination": "destination",
+    "تگ": "tag", "tag": "tag",
+    "فاصله تگ": "tag_gap", "tag_gap": "tag_gap",
+}
+
+
+def _is_form_request(text: str) -> bool:
+    low = _normalize_persian(text).casefold()
+    if not low:
+        return False
+    return low in {"فرم", "لیست", "حالت فرم", "حالت لیستی", "form", "list"} or low.startswith(
+        ("فرم ", "حالت فرم")
+    )
+
+
+def _download_form_field_rows(
+    request: PvDownloadRequest,
+    feats: Dict[str, Any],
+    addons: Dict[str, Any],
+    caption_style: str,
+) -> List[Tuple[str, str, str]]:
+    """Active form fields for this request/user (disabled features hidden)."""
+
+    status = str(request.status or "")
+    order = {
+        "awaiting_kind": 0,
+        "awaiting_sort": 1,
+        "awaiting_range": 2,
+        "awaiting_count": 2,
+        "awaiting_selection": 3,
+        "awaiting_quality": 4,
+        "awaiting_ratio": 5,
+        "awaiting_parts": 6,
+        "awaiting_part_gap": 7,
+        "awaiting_language": 8,
+        "awaiting_caption_length": 9,
+        "awaiting_header": 10,
+        "awaiting_destination": 11,
+        "awaiting_destination_link": 11,
+        "awaiting_tag": 12,
+        "awaiting_tag_gap": 13,
+    }
+    current = order.get(status, 0)
+    rows: List[Tuple[str, str, str]] = []
+    if current <= 0:
+        rows.append(("نوع", "نوع محتوا", "شورت / بلند / هر دو"))
+    if current <= 1:
+        rows.append(("ترتیب", "ترتیب نتایج (برای جست‌وجوی موضوعی)", "پربازدید / جدیدترین"))
+    if current <= 2:
+        if feats.get("posting_ranges"):
+            rows.append(("بازه", "بازهٔ نتایج", "مثلاً 1 تا 10 یا 20 تا 50"))
+        rows.append(("تعداد", "تعداد پست (اگر بازه نمی‌خواهی)", "مثلاً 5"))
+    if current <= 3 and status in {"awaiting_range", "awaiting_selection", "awaiting_kind", "awaiting_sort"}:
+        if feats.get("posting_ranges"):
+            rows.append(("انتخاب", "انتخاب از بازه", "همه یا 1 تا 5 یا فقط 3"))
+    if current <= 4:
+        rows.append(("کیفیت", "کیفیت", "بهترین / 1080 / 720 / 480 / 360 / صدا"))
+    if status == "awaiting_ratio" or (current > 5 and status != "awaiting_kind"):
+        rows.append(("نسبت", "نسبت شورت (اختیاری)", "اصلی / عمودی 9:16 / مربع"))
+    if current <= 6 and feats.get("part_split", True):
+        rows.append(("پارت", "تقسیم پارت (برای ویدیوی بلند/شورت، اختیاری)", "خودکار / 15 دقیقه / 18 مگ"))
+    if current <= 7 and feats.get("part_split", True):
+        rows.append(("فاصله پارت", "خط خالی اطراف پیام پارت (0 تا 3)", "1"))
+    has_caption = caption_style != "none" and bool(addons.get("caption", True))
+    if has_caption and current <= 8:
+        rows.append(("زبان کپشن", "زبان کپشن", "فارسی / انگلیسی / بدون کپشن"))
+    if has_caption and current <= 9:
+        rows.append(("طول کپشن", "طول کپشن", "کوتاه / بلند"))
+    if feats.get("header_tag", True) and current <= 10:
+        rows.append(("سرصفحه", "پیام عنوان+لینک قبل از فایل؟", "بله / نه"))
+    if (
+        feats.get("destination", True)
+        and bool(addons.get("repo_post", True))
+        and bool(addons.get("repo_target", True))
+        and current <= 11
+    ):
+        rows.append(("مقصد", "ارسال به مخزن/کانال مقصد؟", "نه / نام یا لینک یا شمارهٔ مقصد"))
+    if feats.get("header_tag", True) and current <= 12:
+        rows.append(("تگ", "متن تگ زیر کپشن", "متن تگ یا بدون تگ"))
+    if feats.get("header_tag", True) and current <= 13:
+        rows.append(("فاصله تگ", "خط خالی بین کپشن و تگ (0 تا 3)", "1"))
+    return rows
+
+
+def _download_form_menu_text(
+    request: PvDownloadRequest,
+    feats: Dict[str, Any],
+    addons: Dict[str, Any],
+    caption_style: str,
+) -> str:
+    rows = _download_form_field_rows(request, feats, addons, caption_style)
+    lines = [
+        "📋 حالت فرم/لیستی — همهٔ گزینه‌های فعال را در یک پیام بفرست.",
+        "هر خط را به شکل «کلید: مقدار» بنویس؛ هر خطی را که ننویسی مقدار پیش‌فرض می‌گیرد.",
+        "قابلیت‌هایی که برای حساب تو یا پلنت خاموش است در این فهرست نمایش داده نمی‌شوند.",
+        "",
+    ]
+    for index, (key, label, example) in enumerate(rows, start=1):
+        lines.append(f"{index}) {key} — {label} (مثال: {example})")
+    lines.append("")
+    lines.append("نمونه:")
+    for key, _label, example in rows[:4]:
+        lines.append(f"{key}: {example.split(' / ')[0]}")
+    lines.append("برای لغو «لغو»؛ برای بازگشت به حالت پرسش‌وپاسخ «قبلی».")
+    return "\n".join(lines)
+
+
+def _parse_download_form_values(text: str) -> Dict[str, str]:
+    values: Dict[str, str] = {}
+    raw = str(text or "").strip()
+    if not raw:
+        return values
+    for line in raw.splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        match = re.match(r"^([^:=]+?)\s*[:=]\s*(.+)$", line)
+        if not match:
+            continue
+        raw_key = _normalize_persian(match.group(1)).replace("‌", " ").strip().casefold()
+        raw_key = re.sub(r"^\d+[\)\.\-]\s*", "", raw_key).strip()
+        key = _FORM_KEY_ALIASES.get(raw_key)
+        if not key:
+            for alias, mapped in _FORM_KEY_ALIASES.items():
+                if alias in raw_key:
+                    key = mapped
+                    break
+        if key:
+            values[key] = match.group(2).strip()
+    return values
+
+
 async def _handle_download_menu_step(
     db: AsyncSession,
     contact: PrivateChatContact,
@@ -3158,6 +3355,82 @@ async def _handle_download_menu_step(
         if menu is None:
             return ("مرحلهٔ قبلی قابل بازگشت نیست.", "download_back_none")
         return menu
+
+    # -- list/form entry mode ----------------------------------------------
+    if request.status in _FORM_EARLY_STATUSES and _is_form_request(text):
+        request.entries = dict(request.entries or {})
+        request.entries["form_base_status"] = request.status
+        request.status = "awaiting_form"
+        return (
+            _download_form_menu_text(request, feats, addons, caption_style),
+            "download_form_menu",
+        )
+    if request.status == "awaiting_form":
+        values = _parse_download_form_values(text)
+        if not values:
+            return (
+                "فرم را به شکل «کلید: مقدار» در چند خط بفرست (مثلاً «نوع: شورت»).\n\n"
+                + _download_form_menu_text(request, feats, addons, caption_style),
+                "download_form_invalid",
+            )
+        meta_now = dict(request.entries or {})
+        base_status = str(meta_now.pop("form_base_status", "") or "awaiting_kind")
+        request.entries = meta_now
+        request.status = base_status
+        defaults = {
+            "awaiting_kind": values.get("kind") or "any",
+            "awaiting_sort": values.get("sort") or "views",
+            "awaiting_range": values.get("range") or values.get("count") or "10",
+            "awaiting_count": values.get("count") or values.get("range") or "5",
+            "awaiting_selection": values.get("selection") or "همه",
+            "awaiting_quality": values.get("quality") or "best",
+            "awaiting_ratio": values.get("ratio") or "original",
+            "awaiting_parts": values.get("parts") or "خودکار",
+            "awaiting_part_gap": values.get("part_gap") or "1",
+            "awaiting_language": values.get("language") or "fa",
+            "awaiting_caption_length": values.get("caption_length") or "long",
+            "awaiting_header": values.get("header") or "نه",
+            "awaiting_tag": values.get("tag") or "بدون تگ",
+            "awaiting_tag_gap": values.get("tag_gap") or "1",
+        }
+        dest_val = values.get("destination")
+        dest_no = _normalize_persian(dest_val or "").casefold() in {
+            "نه", "خیر", "no", "0", "ندارد", "بدون",
+        }
+        for _step in range(30):
+            status = str(request.status or "")
+            if status in {"downloading", "cancelled", "completed", "failed"}:
+                break
+            if status == "awaiting_destination":
+                answer = "نه" if (not dest_val or dest_no) else "بله"
+            elif status == "awaiting_destination_link":
+                answer = str(dest_val or "").strip()
+            else:
+                answer = defaults.get(status)
+            if answer is None:
+                return (
+                    "ادامهٔ فرم ممکن نشد؛ لطفاً دوباره لینک/موضوع را بفرست.",
+                    "download_form_failed",
+                )
+            reply, intent = await _handle_download_menu_step(
+                db, contact, request, str(answer)
+            )
+            if intent == "download_started" or request.status in {
+                "downloading", "cancelled", "completed", "failed",
+            }:
+                return reply, intent
+            if (
+                intent in _DOWNLOAD_MENU_INVALID_INTENTS
+                or intent.endswith("_invalid")
+                or "locked" in intent
+            ):
+                return reply, intent
+            if request.status == status and intent.startswith("download_"):
+                return reply, intent
+        return (
+            "پردازش فرم کامل نشد؛ لطفاً دوباره تلاش کن.",
+            "download_form_failed",
+        )
 
     # -- plan-aware step routing -------------------------------------------
     def _commit_items() -> Tuple[str, str]:
@@ -3401,9 +3674,7 @@ async def _handle_download_menu_step(
             )
         if remaining is not None and remaining >= 0 and len(chosen) > remaining:
             return (
-                f"🔒 سقف پلن «{plan_title}»: فقط {remaining} پست دیگر می‌توانی دانلود کنی، "
-                f"اما {len(chosen)} پست انتخاب شد. تعداد کمتری از بازه انتخاب کن "
-                "(مثلاً «فقط 1») یا پلن بالاتری بگیر؛ برای لغو «لغو».",
+                subscriptions.QUOTA_EXHAUSTED_MESSAGE,
                 "download_quota_exceeded_count",
             )
         request.entries = dict(request.entries or {})
@@ -3437,9 +3708,7 @@ async def _handle_download_menu_step(
         # larger job — tell them the remaining allowance and let them re-pick.
         if remaining is not None and remaining >= 0 and len(chosen) > remaining:
             return (
-                f"🔒 سقف پلن «{plan_title}»: فقط {remaining} پست دیگر می‌توانی دانلود کنی، "
-                f"اما {len(chosen)} پست انتخاب شد. یک عدد کمتر یا مساوی {remaining} بفرست "
-                "(مثلاً «فقط 1») یا پلن بالاتری بگیر؛ برای لغو «لغو».",
+                subscriptions.QUOTA_EXHAUSTED_MESSAGE,
                 "download_quota_exceeded_count",
             )
         request.entries = dict(request.entries or {})
@@ -3581,6 +3850,9 @@ async def _handle_download_menu_step(
                 + tag_reply,
                 "download_repo_target_locked",
             )
+        # Every time the user picks «send to a specific repository», ask the
+        # bridge to refresh the real groups/channels list first.
+        await refresh_joined_destinations()
         _record_stage(request)
         request.status = "awaiting_destination_link"
         return (_destination_picker_text(), "download_destination_link_menu")
@@ -3590,6 +3862,7 @@ async def _handle_download_menu_step(
         if resolved is None:
             resolved = resolve_destination(text)
         if not resolved.get("ok"):
+            await refresh_joined_destinations()
             return (
                 "⚠️ این مقصد را در فهرست گروه‌ها/کانال‌های ربات پیدا نکردم. مطمئن شوید ربات را "
                 "به آن گروه/کانال اضافه کرده‌اید (برای کانال: ادمین با اجازهٔ ارسال)، سپس شمارهٔ "
@@ -3728,7 +4001,13 @@ def _media_summary(media: Any) -> Dict[str, Any]:
 
 
 def _normalize_persian(text: str) -> str:
-    value = str(text or "").replace("ي", "ی").replace("ك", "ک").replace("\u200c", " ")
+    value = (
+        str(text or "")
+        .translate(_DIGIT_TRANS)
+        .replace("ي", "ی")
+        .replace("ك", "ک")
+        .replace("\u200c", " ")
+    )
     value = re.sub(r"[\u064B-\u065F\u0670]", "", value)
     value = re.sub(r"\s+", " ", value).strip()
     value = re.sub(r"[.!؟?،,؛;:]+$", "", value).strip()
@@ -4156,6 +4435,347 @@ async def _handle_image_request(
     return "", "image_sent", True, detail
 
 
+_PV_ENTERTAINMENT_INTENTS = {
+    "fun_joke",
+    "fun_fact",
+    "fun_hafez",
+    "fun_quote",
+    "fun_quran",
+    "fun_weather",
+    "fun_math",
+    "fun_currency",
+    "fun_bourse",
+    "fun_news",
+    "economy_rates",
+    "calendar_today",
+    "date_convert",
+}
+
+
+async def pv_entertainment_reply(text: str) -> Optional[Tuple[str, str]]:
+    """Answer the group entertainment commands in PV too (no group needed).
+
+    Uses the same services/fallbacks as the group dispatcher so فکت، جوک، فال
+    حافظ، هوا، ارز، بورس، اخبار، محاسبه، تقویم و بازی‌ها work in private chat.
+    Returns ``None`` when the text is not an entertainment command.
+    """
+
+    raw = str(text or "").strip()
+    if not raw:
+        return None
+    try:
+        from app.bot.handlers.natural import parse_natural
+
+        parsed = parse_natural(raw)
+    except Exception:
+        return None
+    intent = str(getattr(parsed, "intent", "") or "")
+    if intent not in _PV_ENTERTAINMENT_INTENTS:
+        # Group games (dice/coin/rock-paper-scissors/riddle/...).
+        try:
+            from app.bot.services import games as games_service
+
+            game_reply = games_service.play(raw)
+        except Exception:
+            game_reply = None
+        if game_reply:
+            return (str(game_reply), "fun_game")
+        return None
+    from app.bot.services import fun as fun_service
+
+    arg = str(getattr(parsed, "text_arg", None) or "").strip()
+    try:
+        if intent == "fun_joke":
+            return (fun_service.get_joke(), intent)
+        if intent == "fun_fact":
+            return (fun_service.get_fact(), intent)
+        if intent == "fun_hafez":
+            return (fun_service.get_hafez(), intent)
+        if intent == "fun_quote":
+            return (fun_service.get_daily_quote(), intent)
+        if intent == "fun_quran":
+            return (
+                "📖 برای دریافت آیهٔ قرآن کافی است بپرسی «یک آیه قرآن با ترجمه بفرست»؛ "
+                "در پیوی آیهٔ تصادفی از پایگاه‌دادهٔ گروه در دسترس نیست، ولی هوش "
+                "مصنوعی محلی می‌تواند آیه و ترجمه را برایت بنویسد.",
+                intent,
+            )
+        if intent == "fun_weather":
+            return (await fun_service.get_weather(arg or "تهران"), intent)
+        if intent == "fun_math":
+            return (fun_service.get_math(arg), intent)
+        if intent in {"fun_currency", "economy_rates"}:
+            low = raw.casefold()
+            if "بورس" in low:
+                return (await fun_service.get_bourse(), intent)
+            return (await fun_service.get_currency(), intent)
+        if intent == "fun_bourse":
+            return (await fun_service.get_bourse(), intent)
+        if intent == "fun_news":
+            return (await fun_service.get_news(), intent)
+        if intent == "calendar_today":
+            from app.bot.services import calendar_service
+
+            return (calendar_service.format_calendar_reply("Asia/Tehran"), intent)
+        if intent == "date_convert":
+            from app.bot.services import calendar_service
+
+            return (
+                calendar_service.format_date_conversion(
+                    arg, source=str(getattr(parsed, "action", None) or "auto")
+                ),
+                intent,
+            )
+    except Exception as exc:  # pragma: no cover - never break PV replies
+        logger.debug("PV entertainment failed (%s): %s", intent, exc)
+        return ("متأسفانه دریافت این مورد الان ممکن نشد؛ کمی بعد دوباره تلاش کن.", intent)
+    return None
+
+
+_MEDIA_ANALYSIS_RE = re.compile(
+    r"(تجزیه|تحلیل|انالیز|آنالیز|بررسی|توضیح|شرح|خلاصه|توصیف|"
+    r"چی\s*(?:توش|داخل|توی)|چی\s*توشه|بگو\s*(?:چی|چیه|چیست)|"
+    r"analy[sz]e|describe|explain|what(?:'s| is) (?:in|this))",
+    re.IGNORECASE,
+)
+
+_MEDIA_FETCH_MAX_BYTES = 8 * 1024 * 1024
+_MEDIA_ANALYZE_TIMEOUT = 15.0
+
+
+def looks_like_media_analysis_request(text: str) -> bool:
+    raw = _normalize_persian(text)
+    if not raw:
+        return False
+    return bool(_MEDIA_ANALYSIS_RE.search(raw))
+
+
+async def _fetch_pv_media_bytes(
+    peer_id: str, mid: Any, *, wait_seconds: float = _MEDIA_ANALYZE_TIMEOUT
+) -> Dict[str, Any]:
+    """Ask the bridge to fetch one PV media file's bytes (best effort).
+
+    Never fabricates data: returns ``{"ok": False, "error": …}`` when the
+    bridge is not running, the message id is missing, or the web app exposes
+    no media-download surface.
+    """
+
+    try:
+        numeric_peer = int(str(peer_id or "").strip())
+        numeric_mid = int(str(mid or "").strip())
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "شناسهٔ پیام/کاربر برای دریافت رسانه معتبر نیست."}
+    if numeric_peer <= 0 or numeric_mid <= 0:
+        return {"ok": False, "error": "شناسهٔ رسانه در دسترس نیست."}
+    try:
+        item = bridge_service.enqueue_outbox(
+            {
+                "kind": "action",
+                "pv_user_id": numeric_peer,
+                "action": {
+                    "action": "fetch_pv_media",
+                    "mid": numeric_mid,
+                    "max_bytes": _MEDIA_FETCH_MAX_BYTES,
+                },
+            }
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        return {"ok": False, "error": f"ثبت درخواست دریافت رسانه ناموفق بود: {exc}"}
+    item_id = str(item.get("id") or "")
+    if not item_id or not item.get("queued"):
+        return {"ok": False, "error": "صف دریافت رسانه از پل در دسترس نیست."}
+    deadline = time.monotonic() + max(0.5, float(wait_seconds or 0.5))
+    result: Optional[Dict[str, Any]] = None
+    while time.monotonic() < deadline:
+        await asyncio.sleep(0.25)
+        res = bridge_service.read_outbox_result(item_id)
+        if isinstance(res, dict):
+            result = res
+            break
+    if result is None:
+        return {"ok": False, "error": "پل در زمان مقرر پاسخ نداد؛ کمی بعد دوباره امتحان کن."}
+    if not result.get("ok"):
+        return {
+            "ok": False,
+            "error": str(result.get("error") or "دریافت رسانه از پل ممکن نشد."),
+        }
+    raw_b64 = str(result.get("b64") or "")
+    if not raw_b64:
+        return {"ok": False, "error": "پل دادهٔ رسانه را برنگرداند."}
+    try:
+        data = base64.b64decode(raw_b64)
+    except Exception:
+        return {"ok": False, "error": "دادهٔ رسانهٔ دریافتی از پل معتبر نبود."}
+    if not data:
+        return {"ok": False, "error": "رسانه خالی بود."}
+    return {"ok": True, "bytes": data, "size": len(data)}
+
+
+def _ffmpeg_extract_images(
+    data: bytes, filename: str, frames: int = 1
+) -> List[str]:
+    """Extract one or more JPEG frames from image/video bytes via ffmpeg.
+
+    Returns base64 JPEG strings (empty list if ffmpeg is unavailable/fails).
+    Blocks; call through ``asyncio.to_thread``.
+    """
+
+    ffmpeg = pv_downloader.ffmpeg_path()
+    if not ffmpeg:
+        return []
+    out_dir = Path(tempfile.mkdtemp(prefix="herby_pv_media_"))
+    src = out_dir / (filename or "media.bin")
+    try:
+        src.write_bytes(data)
+        images: List[str] = []
+        for index in range(max(1, int(frames or 1))):
+            out = out_dir / f"frame_{index}.jpg"
+            if index == 0:
+                args = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src)]
+            else:
+                # Spread extra frames across the video timeline using the
+                # fraction of duration as a fast input seek.
+                fraction = index / max(1, int(frames)) + 0.15
+                args = [
+                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+                    "-ss", f"{fraction:.2f}",
+                    "-i", str(src),
+                ]
+            args += ["-frames:v", "1", "-vf", "scale='min(768,iw)':-2", str(out)]
+            proc = subprocess.run(
+                args, capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
+            )
+            if proc.returncode != 0 or not out.exists():
+                if index == 0:
+                    continue
+                break
+            raw = out.read_bytes()
+            if raw:
+                images.append(base64.b64encode(raw).decode("ascii"))
+            if images and index == 0 and frames > 1:
+                # Determine duration via ffprobe-like ffmpeg output is overkill;
+                # simple evenly spaced seeks work for most clips.
+                continue
+        return images
+    except Exception as exc:  # pragma: no cover - ffmpeg missing/failed
+        logger.debug("PV media frame extraction failed: %s", exc)
+        return []
+    finally:
+        try:
+            for child in out_dir.iterdir():
+                child.unlink(missing_ok=True)
+            out_dir.rmdir()
+        except Exception:
+            pass
+
+
+async def _media_analysis_reply(
+    payload: Any,
+    media_meta: Dict[str, Any],
+    text: str,
+    engine: Any,
+) -> Tuple[str, str]:
+    """Explicit-request-only PV media analysis (image/gif/sticker/video)."""
+
+    kind = str(
+        media_meta.get("kind") or getattr(payload, "media", None) or ""
+    ).strip().lower()
+    if isinstance(getattr(payload, "media", None), dict):
+        kind = str(media_meta.get("kind") or payload.media.get("kind") or kind).lower()
+    if kind in {"voice", "audio", "video_note_audio"}:
+        return (
+            "🎙 تحلیل صوت/ویس فعلاً ممکن نیست چون موتور تبدیل گفتار به متن (ASR) روی "
+            "سرور نصب نیست. اگر متن صحبت یا خلاصه‌اش را بنویسی، کامل تحلیل/پاسخ می‌دهم.",
+            "media_analysis_voice_unsupported",
+        )
+    if kind in {"document", "other", ""}:
+        return (
+            "این نوع رسانه برای تحلیل خودکار پشتیبانی نمی‌شود؛ لطفاً عکس، گیف، "
+            "استیکر یا ویدیو بفرست و در کپشن بنویس «تجزیه کن».",
+            "media_analysis_unsupported_kind",
+        )
+    if not getattr(engine, "enabled", True):
+        return (
+            "⚠️ موتور هوش مصنوعی محلی (Ollama) الان در دسترس نیست؛ تحلیل رسانه ممکن نشد.",
+            "media_analysis_engine_disabled",
+        )
+    media_key = str(media_meta.get("media_key") or "")
+    mid = None
+    if ":" in media_key:
+        candidate = media_key.split(":", 1)[1]
+        mid = candidate if candidate.isdigit() else None
+    if mid is None:
+        mid = getattr(payload, "bridge_mid", None) or getattr(payload, "message_id", None)
+    peer_id = str(
+        getattr(payload, "peer_id", None)
+        or getattr(payload, "user_id", None)
+        or ""
+    ).strip()
+    fetched = await _fetch_pv_media_bytes(peer_id, mid)
+    if not fetched.get("ok"):
+        return (
+            "نتوانستم فایل رسانه را از ایتا وب دریافت کنم؛ "
+            f"علت: {fetched.get('error') or 'نامشخص'}. "
+            "اگر ممکن است تصویر را دوباره بفرست یا توضیح متنی بده تا پاسخ دهم.",
+            "media_analysis_fetch_failed",
+        )
+    data = fetched["bytes"]
+    mime = str(media_meta.get("mime") or media_meta.get("mime_type") or "").lower()
+    filename = str(media_meta.get("filename") or "").strip()
+    images: List[str] = []
+    if kind in {"video", "gif"} or mime.startswith("video/"):
+        frames = 3 if kind == "video" or mime.startswith("video/") else 1
+        images = await asyncio.to_thread(_ffmpeg_extract_images, data, filename or "video.mp4", frames)
+    elif kind in {"photo", "sticker"} and mime in {"image/jpeg", "image/png", "image/jpg"} and len(data) <= 5 * 1024 * 1024:
+        images = [base64.b64encode(data).decode("ascii")]
+    else:
+        images = await asyncio.to_thread(_ffmpeg_extract_images, data, filename or "image.bin", 1)
+    if not images:
+        return (
+            "فایل رسانه دریافت شد ولی تبدیل آن برای تحلیل ممکن نشد (ffmpeg/فرمت).",
+            "media_analysis_convert_failed",
+        )
+    label = {
+        "photo": "عکس",
+        "sticker": "استیکر",
+        "gif": "گیف",
+        "video": "ویدیو",
+        "video_note": "ویدیوی دایره‌ای",
+    }.get(kind, "رسانه")
+    ask = _normalize_persian(text)[:500]
+    system_prompt = (
+        "You are HERBY, a helpful Persian AI assistant. The user explicitly asked "
+        "you to analyze their media. Describe what you see accurately and concisely "
+        "in Persian: main subjects, setting, visible text (transcribe it), actions in "
+        "video frames, and any notable details. If the media content is unclear, say "
+        "so honestly. Never invent details that are not visible."
+    )
+    user_prompt = (
+        f"این {label} را که کاربر فرستاده تجزیه و تحلیل کن. درخواست کاربر: {ask or 'تجزیه کن'}"
+    )
+    try:
+        analysis = await engine.complete(
+            [
+                {"role": "system", "content": system_prompt + "\n" + IDENTITY_PROMPT},
+                {"role": "user", "content": user_prompt, "images": images},
+            ],
+            temperature=0.2,
+            max_tokens=700,
+        )
+    except AIUnavailable as exc:
+        return (
+            f"⚠️ تحلیل رسانه ممکن نشد: {exc}",
+            "media_analysis_engine_unavailable",
+        )
+    except Exception as exc:  # pragma: no cover - defensive
+        logger.warning("PV media analysis failed: %s", exc)
+        return ("⚠️ تحلیل رسانه الان ممکن نشد؛ کمی بعد دوباره تلاش کن.", "media_analysis_failed")
+    analysis_text = str(analysis or "").strip()
+    if not analysis_text:
+        return ("⚠️ پاسخی از مدل برای تحلیل این رسانه دریافت نشد.", "media_analysis_empty")
+    return (f"🔎 تحلیل {label}:\n{analysis_text}", "media_analysis")
+
+
 async def process_private_event(
     db: AsyncSession,
     peer_ref: str,
@@ -4372,7 +4992,7 @@ async def process_private_event_deferred(
         "handled": True,
         "ignored": False,
         "intent": "processing",
-        "reply": "⏳ پیامت رسید؛ دارم بررسی می‌کنم و نتیجه را همین‌جا برایت می‌فرستم…",
+        "reply": "",
         "deferred": True,
         "detail": {"reason": "processing_in_background"},
     }
@@ -4514,13 +5134,26 @@ async def _process_private_event_inner(
     detail: Dict[str, Any] = {"message_type": message_type}
 
     if message_type not in {"text", ""}:
-        if bool(getattr(settings_row, "nontext_reply_enabled", True)) and bool(
+        # Explicit-request-only media analysis: only when the user's caption /
+        # message clearly asks to analyze the media (e.g. «این گیف رو تجزیه کن»).
+        # Bare media without an explicit request keeps the honest limitation reply.
+        analysis_requested = looks_like_media_analysis_request(text)
+        if (
+            analysis_requested
+            and bool(getattr(settings_row, "ai_enabled", True))
+        ):
+            reply, intent = await _media_analysis_reply(
+                payload, media_meta, text, engine
+            )
+            detail["media_analysis"] = True
+        elif bool(getattr(settings_row, "nontext_reply_enabled", True)) and bool(
             subscriptions.pv_feature(contact, "nontext_reply", default=True)
         ):
             reply = (
                 "در پیوی فعلاً فقط گفتگوی متنی پشتیبانی می‌شود؛ برای عکس، ویدیو، فایل، "
-                "صوت یا استیکر پاسخی ارائه نمی‌شود. برای گرفتن فایل، از قابلیت «دانلود "
-                "ویدیو» استفاده کن (لینک یا نام کانال را بفرست)."
+                "صوت یا استیکر پاسخی ارائه نمی‌شود. اگر می‌خواهی همین رسانه را تحلیل "
+                "کنم، در کپشن بنویس «تجزیه کن» (مثلاً «این گیف رو تجزیه کن»). "
+                "برای گرفتن فایل هم از قابلیت «دانلود ویدیو» استفاده کن."
             )
             intent = "unsupported_media"
         else:
@@ -4618,6 +5251,8 @@ async def _process_private_event_inner(
                 detail.update(image_detail)
                 if image_queued:
                     out_status = "queued"
+            elif (ent_hit := await pv_entertainment_reply(text)) is not None:
+                reply, intent = ent_hit
             elif not settings_row.ai_enabled:
                 reply = "چت هوش مصنوعی در پیوی در حال حاضر غیرفعال است."
                 intent = "ai_disabled"
@@ -4626,10 +5261,7 @@ async def _process_private_event_inner(
                 chat_limit = subscriptions.pv_chat_daily_limit(contact)
                 chat_used = await subscriptions.pv_chat_used_today(db, user_id)
                 if chat_limit and chat_used >= chat_limit:
-                    reply = (
-                        f"🔒 سقف گفتگوی روزانهٔ پلن «{plan_title}» پر شده است "
-                        f"({chat_used} از {chat_limit}). فردا دوباره تلاش کن یا پلن بالاتری بگیر."
-                    )
+                    reply = subscriptions.QUOTA_EXHAUSTED_MESSAGE
                     intent = "chat_quota_exceeded"
                 else:
                     history = await _load_chat_history(db, contact)

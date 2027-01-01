@@ -3404,6 +3404,156 @@ async def api_private_verify_download(
 
 
 @router.post(
+    "/api/private/downloads/{request_id}/confirm",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_confirm_download(
+    request: Request, request_id: str, db: AsyncSession = Depends(get_db)
+):
+    """تأیید دستی ارسال برای کل صف وقتی «تست تکمیل» خودکار ناموفق است."""
+
+    principal = _require_global_pv(request)
+    row = await db.get(PvDownloadRequest, request_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="درخواست دانلود پیدا نشد.")
+    actor = getattr(principal, "email", None) or getattr(principal, "username", "") or "dashboard"
+    verdict = await pv_downloader.confirm_download_completion(
+        db, row, actor=str(actor)
+    )
+    await db.commit()
+    await audit_event(
+        db,
+        "private.download_manually_confirmed",
+        actor=principal,
+        detail={
+            "request_id": request_id,
+            "confirmed": verdict.get("confirmed"),
+            "skipped": verdict.get("skipped"),
+            "total": verdict.get("total"),
+        },
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {"ok": True, **verdict}
+
+
+@router.post(
+    "/api/private/downloads/items/{item_id}/confirm",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_confirm_download_item(
+    request: Request, item_id: str, db: AsyncSession = Depends(get_db)
+):
+    """تأیید دستی ارسال یک پست وقتی «تست تکمیل» خودکار ناموفق است."""
+
+    principal = _require_global_pv(request)
+    item = await db.get(PvDownloadItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="این مورد دانلود پیدا نشد.")
+    req = await db.get(PvDownloadRequest, item.request_id)
+    if req is None:
+        raise HTTPException(status_code=404, detail="درخواست دانلود پیدا نشد.")
+    actor = getattr(principal, "email", None) or getattr(principal, "username", "") or "dashboard"
+    verdict = await pv_downloader.confirm_download_completion(
+        db, req, item=item, actor=str(actor)
+    )
+    await db.commit()
+    await audit_event(
+        db,
+        "private.download_item_manually_confirmed",
+        actor=principal,
+        detail={
+            "item_id": item_id,
+            "request_id": item.request_id,
+            "confirmed": verdict.get("confirmed"),
+        },
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {"ok": True, **verdict}
+
+
+@router.patch(
+    "/api/private/downloads/items/{item_id}",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_edit_download_item(
+    request: Request, item_id: str, db: AsyncSession = Depends(get_db)
+):
+    """ویرایش عنوان/کپشن یک پست دانلود از صفحهٔ جزئیات صف."""
+
+    principal = _require_global_pv(request)
+    item = await db.get(PvDownloadItem, item_id)
+    if item is None:
+        raise HTTPException(status_code=404, detail="این مورد دانلود پیدا نشد.")
+    try:
+        body = await request.json()
+    except Exception:
+        body = {}
+    if not isinstance(body, dict):
+        body = {}
+    if "title" in body and body.get("title") is not None:
+        item.title = str(body.get("title") or "")[:500]
+    if "caption" in body and body.get("caption") is not None:
+        item.caption = str(body.get("caption") or "")[:4000]
+    await db.commit()
+    await audit_event(
+        db,
+        "private.download_item_edited",
+        actor=principal,
+        detail={"item_id": item_id, "request_id": item.request_id},
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {"ok": True, "item": private_chat_service.download_item_dict(item)}
+
+
+@router.get("/dashboard/downloader/queue/{request_id}", response_class=HTMLResponse)
+async def dashboard_downloader_queue_detail(
+    request: Request, request_id: str, db: AsyncSession = Depends(get_db)
+):
+    """صفحهٔ جزئیات یک صف دانلود: فهرست پست‌ها، آمار، ویرایش و تأیید دستی."""
+
+    principal = await optional_principal(request, db)
+    if principal is None:
+        return RedirectResponse("/dashboard", status_code=303)
+    if not principal.can_manage_global:
+        raise HTTPException(
+            status_code=403,
+            detail="تب دانلودر فقط برای مدیر/مالک سامانه مجاز است.",
+        )
+    row = await db.get(PvDownloadRequest, request_id)
+    if row is None:
+        raise HTTPException(status_code=404, detail="درخواست دانلود پیدا نشد.")
+    items = (
+        await db.execute(
+            select(PvDownloadItem)
+            .where(PvDownloadItem.request_id == request_id)
+            .order_by(PvDownloadItem.position.asc())
+        )
+    ).scalars().all()
+    counts: Dict[str, int] = {"total": len(items)}
+    for it in items:
+        key = str(it.status or "pending")
+        counts[key] = counts.get(key, 0) + 1
+    counts["active"] = sum(
+        int(counts.get(k, 0)) for k in pv_downloader.CANCELLABLE_ITEM_STATUSES
+    )
+    return templates.TemplateResponse(
+        request,
+        "downloader_queue.html",
+        {
+            "title": "جزئیات صف دانلود — داشبورد هربی",
+            "principal": principal,
+            "queue_request": private_chat_service.download_request_dict(row),
+            "items": [private_chat_service.download_item_dict(i) for i in items],
+            "counts": counts,
+            "ollama_model": settings.OLLAMA_MODEL,
+        },
+    )
+
+
+@router.post(
     "/api/private/downloads/items/{item_id}/verify",
     dependencies=[Depends(verify_dashboard_secret)],
 )
@@ -3504,7 +3654,7 @@ async def api_private_set_tokens(
     if not result.get("ok"):
         raise HTTPException(
             status_code=404 if result.get("error") == "not_found" else 400,
-            detail=result.get("message") or "تنظیم توکن ناموفق بود.",
+            detail=result.get("message") or "تنظیم هرباکس ناموفق بود.",
         )
     contact = result.get("contact") or {}
     await audit_event(
@@ -3866,14 +4016,19 @@ async def _subscriptions_overview(db: AsyncSession) -> Dict[str, Any]:
         await db.execute(select(GroupConfig))
     ).scalars().all()
     plan_by_group: Dict[str, str] = {}
+    sub_dates_by_group: Dict[str, Dict[str, Any]] = {}
     for cfg in configs:
         stored = getattr(cfg, "subscription_plan", None)
         if stored:
             plan_by_group[cfg.group_id] = str(stored)
+        feat = getattr(cfg, "feature_settings", None) or {}
+        if isinstance(feat, dict) and isinstance(feat.get("subscription"), dict):
+            sub_dates_by_group[cfg.group_id] = dict(feat["subscription"])
     group_rows = []
     for g in groups:
         explicit = plan_by_group.get(g.id)
         code = subscriptions_service.normalize_group_plan(explicit)
+        dates = sub_dates_by_group.get(g.id) or {}
         group_rows.append(
             {
                 "id": g.id,
@@ -3886,6 +4041,8 @@ async def _subscriptions_overview(db: AsyncSession) -> Dict[str, Any]:
                 "plan": code,
                 "plan_explicit": bool(explicit),
                 "plan_title": subscriptions_service.GROUP_PLANS[code]["title_fa"],
+                "subscription_start": dates.get("start_date") or "",
+                "subscription_end": dates.get("end_date") or "",
             }
         )
 
@@ -3910,11 +4067,33 @@ async def _subscriptions_overview(db: AsyncSession) -> Dict[str, Any]:
         usage = {str(uid): int(count or 0) for uid, count in rows}
     except Exception:  # pragma: no cover - defensive (schema not migrated)
         usage = {}
+    token_spent_by_user: Dict[str, float] = {}
+    try:
+        spent_rows = (
+            await db.execute(
+                select(PvDownloadItem.user_id, func.sum(PvDownloadItem.token_cost))
+                .where(
+                    PvDownloadItem.created_at >= subscriptions_service.month_start(),
+                    PvDownloadItem.tokens_charged == True,  # noqa: E712
+                )
+                .group_by(PvDownloadItem.user_id)
+            )
+        ).all()
+        token_spent_by_user = {str(uid): float(total or 0) for uid, total in spent_rows}
+    except Exception:  # pragma: no cover - defensive (schema not migrated)
+        token_spent_by_user = {}
     contact_rows = []
     for c in contacts:
         code = subscriptions_service.normalize_pv_plan(getattr(c, "subscription_plan", None))
         limit = subscriptions_service.pv_monthly_limit(c)
         used = int(usage.get(str(c.user_id), 0))
+        _token_balance = subscriptions_service.effective_token_balance(c)
+        _token_spent = round(float(token_spent_by_user.get(str(c.user_id), 0.0)), 2)
+        _token_total = (
+            None
+            if _token_balance is None
+            else round(float(_token_balance) + _token_spent, 2)
+        )
         # A per-user quota reset must be honoured here too (same as the PV page)
         # so the remaining-token figure never disagrees with enforcement.
         reset_at = subscriptions_service.download_quota_reset_at(c)
@@ -3944,8 +4123,10 @@ async def _subscriptions_overview(db: AsyncSession) -> Dict[str, Any]:
                 "effective_limit": effective,
                 "download_limit_override": getattr(c, "download_limit_override", None),
                 "token_remaining": remaining,
-                "token_balance": subscriptions_service.effective_token_balance(c),
+                "token_balance": _token_balance,
                 "token_grant": subscriptions_service.token_grant(c),
+                "token_spent": _token_spent,
+                "token_total": _token_total,
                 "billing_mode": subscriptions_service.effective_billing_mode(c),
                 "billing_mode_explicit": getattr(c, "billing_mode", None),
                 "addons": subscriptions_service.effective_pv_addons(c),
@@ -4044,6 +4225,47 @@ async def api_subscriptions_assign_groups(
         "changed": changed,
         "message": f"پلن «{subscriptions_service.GROUP_PLANS[plan]['title_fa']}» برای {changed} گروه ثبت شد.",
     }
+
+
+@router.post(
+    "/api/subscriptions/groups/dates",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_subscriptions_group_dates(
+    request: Request,
+    payload: Dict[str, Any],
+    db: AsyncSession = Depends(get_db),
+):
+    """Set subscription start/end dates for one group (stored in feature_settings)."""
+
+    principal = _require_global_pv(request)
+    group_id = str(payload.get("id") or "").strip()
+    if not group_id:
+        raise HTTPException(status_code=400, detail="شناسهٔ گروه لازم است.")
+    group = await db.get(Group, group_id)
+    if group is None:
+        raise HTTPException(status_code=404, detail="گروه پیدا نشد.")
+    config = await _ensure_config(db, group)
+    feat = dict(getattr(config, "feature_settings", None) or {})
+    sub = dict(feat.get("subscription") or {}) if isinstance(feat.get("subscription"), dict) else {}
+    if "start_date" in payload:
+        sub["start_date"] = str(payload.get("start_date") or "").strip()[:10]
+    if "end_date" in payload:
+        sub["end_date"] = str(payload.get("end_date") or "").strip()[:10]
+    feat["subscription"] = sub
+    config.feature_settings = feat
+    from sqlalchemy.orm.attributes import flag_modified
+
+    flag_modified(config, "feature_settings")
+    await audit_event(
+        db,
+        "subscriptions.group_dates",
+        actor=principal,
+        detail={"group_id": group_id, **sub},
+        source="dashboard_subscriptions",
+    )
+    await db.commit()
+    return {"ok": True, "id": group_id, "subscription_start": sub.get("start_date") or "", "subscription_end": sub.get("end_date") or ""}
 
 
 @router.post(

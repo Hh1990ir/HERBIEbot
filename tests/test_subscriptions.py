@@ -115,8 +115,9 @@ def test_subscriptions_api_and_page(tmp_path, monkeypatch):
         page = client.get("/dashboard/subscriptions")
         assert page.status_code == 200
         assert "اشتراک" in page.text
-        # Token controls now live on the subscriptions page.
-        assert "توکن باقی" in page.text and "کیف پول توکن" in page.text
+        # Token controls now live on the subscriptions page and are named «هرباکس».
+        assert "هرباکس باقی‌مانده" in page.text and "کیف پول هرباکس" in page.text
+        assert "قابلیت‌های اضافی" in page.text
         # The token price list is embedded for the price cards next to the plans.
         assert "token_prices" in page.text and "subTokenPrices" in page.text
         # Section 2: per-user add-on controls + editable-rate editor are present.
@@ -617,3 +618,33 @@ def test_billing_mode_tokens_skips_plan_limit(tmp_path, monkeypatch, db_factory)
             assert remaining is None
 
     asyncio.run(scenario())
+
+
+def test_group_subscription_dates_api_and_group_page(tmp_path, monkeypatch):
+    monkeypatch.setenv("EITAA_BRIDGE_OUTBOX_DIR", str(tmp_path / "outbox"))
+    with TestClient(app) as client:
+        _login(client)
+        created = client.post(
+            "/api/groups",
+            json={"chat_id": f"@dates_{uuid.uuid4().hex[:8]}", "title": "گروه تاریخ"},
+        )
+        group_id = created.json()["id"]
+        try:
+            page = client.get(f"/dashboard/groups/{group_id}")
+            assert page.status_code == 200
+            assert "subscriptionCard" in page.text and "تاریخ شروع اشتراک" in page.text
+
+            saved = client.post(
+                "/api/subscriptions/groups/dates",
+                json={"id": group_id, "start_date": "2027-01-01", "end_date": "2027-02-01"},
+            )
+            assert saved.status_code == 200, saved.text
+            assert saved.json()["subscription_start"] == "2027-01-01"
+            assert saved.json()["subscription_end"] == "2027-02-01"
+
+            overview = client.get("/api/subscriptions").json()
+            row = next(g for g in overview["groups"] if g["id"] == group_id)
+            assert row["subscription_start"] == "2027-01-01"
+            assert row["subscription_end"] == "2027-02-01"
+        finally:
+            client.delete(f"/api/groups/{group_id}")

@@ -30,7 +30,7 @@ def _isolate(tmp_path, monkeypatch) -> None:
     monkeypatch.setenv("EITAA_BRIDGE_OUTBOX_RESULTS_DIR", str(tmp_path / "results"))
 
 
-def test_heartbeat_skips_and_flushes_when_message_queued(tmp_path, monkeypatch):
+def test_heartbeat_refreshes_page_and_never_sends_dot(tmp_path, monkeypatch):
     _isolate(tmp_path, monkeypatch)
     mod = _load_bridge("herby_bridge_hb_send")
     runner = mod.BridgeRunner(login_mode=False, headed=False)
@@ -39,27 +39,36 @@ def test_heartbeat_skips_and_flushes_when_message_queued(tmp_path, monkeypatch):
     binding = {"peer_id": str(peer_id), "title": "گروه", "type": "group"}
     runner.group_map = {group_id: binding}
     gstate = runner.ensure_group_state(group_id, binding, peer_id)
-    # A real message is queued for this group, and a leftover dot is pending.
     bridge_service.enqueue_outbox({"kind": "send", "group_id": group_id, "text": "سلام"})
-    runner._pending_heartbeat_deletes[group_id] = ["9001.0002"]
     calls = []
 
     async def fake_js(expr, arg=None):
         calls.append((expr, arg))
-        return {"ok": True, "deleted": ["9001.0002"]}
+        return {"ok": True, "deleted": []}
 
+    class _FakePage:
+        async def reload(self, **kwargs):
+            calls.append(("page.reload", kwargs.get("wait_until")))
+
+    runner.page = _FakePage()
     runner.js = fake_js
+
+    async def ensure():
+        calls.append(("ensure_installed", None))
+
+    runner.ensure_installed = ensure
 
     async def scenario():
         res = await runner.heartbeat_group(group_id, binding, peer_id, gstate)
-        assert res.get("skipped") == "pending_send"
-        assert gstate["heartbeat_skipped"] == "pending_send"
+        assert res.get("ok") is True and res.get("refreshed") is True
+        assert gstate["heartbeat_ok"] is True
 
     asyncio.run(scenario())
-    # No heartbeat dot was sent; the leftover dot was flushed instead.
+    # Heartbeat is a page refresh (F5): no dot message is ever sent.
+    assert ("page.reload", "domcontentloaded") in calls
     assert mod.JS_HEARTBEAT not in [c[0] for c in calls]
-    assert (mod.JS_DELETE, {"peerId": peer_id, "mids": ["9001.0002"]}) in calls
-    assert group_id not in runner._pending_heartbeat_deletes
+    sent = [o for o in bridge_service.read_outbox_items() if "send" == o.get("kind")]
+    assert len(sent) == 1 and sent[0]["text"] == "سلام"
 
 
 def test_outbox_pending_for_peer_detects_group_item(tmp_path, monkeypatch):

@@ -1,0 +1,181 @@
+{% extends "base.html" %}
+
+{% block title %}جزئیات صف دانلود — داشبورد هربی{% endblock %}
+
+{% block content %}
+<div class="page-hero">
+  <div>
+    <h2>🔍 جزئیات صف دانلود</h2>
+    <p class="muted">
+      فهرست پست‌های این درخواست، آمار وضعیت‌ها، ویرایش عنوان/کپشن و
+      «🧪 تست تکمیل» / «✅ تأیید دستی ارسال».
+    </p>
+  </div>
+  <div class="actions">
+    <a class="btn btn-outline" href="/dashboard/downloader">⬅️ بازگشت به دانلودر</a>
+  </div>
+</div>
+
+<div id="dqAlert" class="alert"></div>
+
+<div class="card" data-jump="📋 مشخصات درخواست">
+  <h2>📋 مشخصات درخواست</h2>
+  <table class="table">
+    <tbody>
+      <tr><th>شناسه</th><td dir="ltr">{{ queue_request.id }}</td></tr>
+      <tr><th>کاربر</th><td dir="ltr">{{ queue_request.user_id or "—" }}</td></tr>
+      <tr><th>منبع</th><td>{{ queue_request.source_title or queue_request.source_ref or queue_request.source_kind or "—" }}</td></tr>
+      <tr><th>وضعیت</th><td id="dqStatus">{{ queue_request.status }}</td></tr>
+      <tr><th>کیفیت</th><td>{{ queue_request.quality or "—" }}</td></tr>
+      <tr><th>خطا</th><td>{{ queue_request.error or "—" }}</td></tr>
+      <tr><th>زمان ثبت</th><td dir="ltr">{{ queue_request.created_at or "—" }}</td></tr>
+    </tbody>
+  </table>
+  <div style="margin-top:12px;display:flex;gap:8px;flex-wrap:wrap;">
+    <button type="button" class="btn btn-outline" onclick="dqVerifyRequest(this)">🧪 تست تکمیل کل صف</button>
+    <button type="button" class="btn btn-outline" onclick="dqConfirmRequest(this)">✅ تأیید دستی ارسال کل صف</button>
+  </div>
+  <p class="muted" style="margin-top:8px;">
+    «تست تکمیل» فقط از روی فایل‌های نتیجهٔ واقعی پل شمارش می‌کند. اگر نتیجهٔ پل
+    دیگر در دسترس نیست و مطمئنی پست‌ها ارسال شده‌اند، از «تأیید دستی ارسال»
+    استفاده کن؛ این تأیید در جزئیات هر مورد با برچسب «تأیید دستی» ثبت می‌شود.
+  </p>
+</div>
+
+<div class="card" data-jump="📊 آمار وضعیت‌ها">
+  <h2>📊 آمار وضعیت‌ها</h2>
+  <div id="dqCounts" class="muted" style="display:flex;gap:12px;flex-wrap:wrap;">
+    <span>کل: {{ counts.total }}</span>
+    {% for key, value in counts.items() %}
+      {% if key != "total" %}<span>{{ key }}: {{ value }}</span>{% endif %}
+    {% endfor %}
+  </div>
+</div>
+
+<div class="card" data-jump="🎬 فهرست پست‌ها">
+  <h2>🎬 فهرست پست‌ها ({{ items|length }})</h2>
+  {% if not items %}
+    <p class="muted">این درخواست هنوز پستی ندارد.</p>
+  {% else %}
+  <div class="table-wrap">
+    <table class="table">
+      <thead>
+        <tr>
+          <th>#</th>
+          <th>عنوان</th>
+          <th>کیفیت</th>
+          <th>کپشن</th>
+          <th>حجم</th>
+          <th>وضعیت</th>
+          <th>هرباکس</th>
+          <th>خطا</th>
+          <th>عملیات</th>
+        </tr>
+      </thead>
+      <tbody>
+        {% for it in items %}
+        <tr data-item-id="{{ it.id }}">
+          <td>{{ it.position }}</td>
+          <td>
+            <input class="dq-title" data-item-id="{{ it.id }}" value="{{ it.title or '' }}" style="min-width:180px;">
+          </td>
+          <td>{{ it.quality or "—" }}</td>
+          <td>
+            <textarea class="dq-caption" data-item-id="{{ it.id }}" rows="2" style="min-width:220px;">{{ it.caption or "" }}</textarea>
+          </td>
+          <td>
+            {% if it.size_bytes %}{{ (it.size_bytes / 1048576) | round(1) }} MB{% else %}—{% endif %}
+          </td>
+          <td>
+            {{ it.status }}
+            {% if it.result_detail and it.result_detail.manual_confirm %}
+              <span class="badge on" title="{{ it.result_detail.manual_confirm.by }} — {{ it.result_detail.manual_confirm.at }}">تأیید دستی</span>
+            {% endif %}
+          </td>
+          <td>{{ it.token_cost if it.token_cost is defined else "—" }}{% if it.tokens_charged %} ✅{% endif %}</td>
+          <td>{{ it.error or "—" }}</td>
+          <td style="white-space:nowrap;">
+            <button type="button" class="btn btn-outline btn-sm" onclick="dqVerifyItem('{{ it.id }}', this)">🧪 تست تکمیل</button>
+            {% if it.status not in ["sent", "cancelled"] %}
+            <button type="button" class="btn btn-outline btn-sm" onclick="dqConfirmItem('{{ it.id }}', this)">✅ تأیید دستی</button>
+            {% endif %}
+            <button type="button" class="btn btn-outline btn-sm" onclick="dqEditItem('{{ it.id }}', this)">💾 ذخیرهٔ ویرایش</button>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+  </div>
+  {% endif %}
+</div>
+{% endblock %}
+
+{% block scripts %}
+<script>
+  function dqShow(text, kind) {
+    var el = document.getElementById("dqAlert");
+    if (!el) { alert(text); return; }
+    el.className = "alert " + (kind || "");
+    el.textContent = text;
+    el.style.display = "block";
+  }
+  async function dqPost(url) {
+    var res = await apiFetch(url, { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
+    return await readJson(res);
+  }
+  async function dqVerifyRequest(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await dqPost("/api/private/downloads/{{ queue_request.id }}/verify");
+      dqShow(data.note || (data.complete ? "✅ کامل" : "⚠️ ناقص"), data.complete ? "ok" : "err");
+    } catch (err) { dqShow("❌ " + err.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  }
+  async function dqConfirmRequest(btn) {
+    if (!confirm("تأیید دستی ارسال همهٔ پست‌های این صف؟")) return;
+    if (btn) btn.disabled = true;
+    try {
+      var data = await dqPost("/api/private/downloads/{{ queue_request.id }}/confirm");
+      dqShow(data.note || "✅ ثبت شد.", "ok");
+      setTimeout(function () { location.reload(); }, 700);
+    } catch (err) { dqShow("❌ " + err.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  }
+  async function dqVerifyItem(itemId, btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var data = await dqPost("/api/private/downloads/items/" + encodeURIComponent(itemId) + "/verify");
+      dqShow(data.note || "—", data.complete ? "ok" : "err");
+    } catch (err) { dqShow("❌ " + err.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  }
+  async function dqConfirmItem(itemId, btn) {
+    if (!confirm("تأیید دستی ارسال این پست؟")) return;
+    if (btn) btn.disabled = true;
+    try {
+      var data = await dqPost("/api/private/downloads/items/" + encodeURIComponent(itemId) + "/confirm");
+      dqShow(data.note || "✅ ثبت شد.", "ok");
+      setTimeout(function () { location.reload(); }, 700);
+    } catch (err) { dqShow("❌ " + err.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  }
+  async function dqEditItem(itemId, btn) {
+    var titleEl = document.querySelector(".dq-title[data-item-id='" + itemId + "']");
+    var capEl = document.querySelector(".dq-caption[data-item-id='" + itemId + "']");
+    if (btn) btn.disabled = true;
+    try {
+      var res = await apiFetch("/api/private/downloads/items/" + encodeURIComponent(itemId), {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          title: titleEl ? titleEl.value : null,
+          caption: capEl ? capEl.value : null,
+        }),
+      });
+      var data = await readJson(res);
+      dqShow(data.ok ? "✅ ویرایش ذخیره شد." : "❌ ذخیره نشد.", data.ok ? "ok" : "err");
+    } catch (err) { dqShow("❌ " + err.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  }
+</script>
+{% endblock %}

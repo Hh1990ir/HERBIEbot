@@ -1078,21 +1078,11 @@ JS_INSTALL = r"""
     return { ok: false, error: lastError };
   };
 
-  bridge.heartbeat = async (peerId) => {
-    const sent = await bridge.sendText({ peerId, text: '.', timeoutMs: 12000, silent: true });
-    if (!sent || !sent.ok) return { ok: false, error: (sent && sent.error) || 'ارسال نقطه ناموفق بود' };
-    if (!sent.mid) return { ok: false, error: sent.warning || 'شناسه نقطه پیدا نشد', sent_mid: null };
-    await new Promise(r => setTimeout(r, 150));
-    const removed = await bridge.deleteMessages(peerId, [sent.mid], true);
-    if (!removed.ok) {
-      return {
-        ok: false,
-        error: 'حذف نقطه ناموفق: ' + (removed.error || ''),
-        sent_mid: sent.mid,
-        needs_delete: true,
-      };
-    }
-    return { ok: true, mid: sent.mid, id: sent.id, deleted: true };
+  // Heartbeat never writes anything into groups anymore (no '.' dots).  The
+  // Python side keeps the page alive by refreshing it (F5) on the heartbeat
+  // cadence; this in-page call is only a harmless fallback.
+  bridge.heartbeat = async () => {
+    return { ok: true, refreshed: true, mode: 'page-refresh' };
   };
 
   bridge.resolveUser = async (peerId, ref) => {
@@ -1262,6 +1252,47 @@ JS_INSTALL = r"""
       }
     }
     return null;
+  };
+
+  // Best-effort media byte fetch for the explicit-request PV analysis feature.
+  // Tries every plausible web-app media download surface; never fabricates
+  // bytes — reports an honest error when none of them can return the file.
+  bridge.fetchPrivateMedia = async (peerId, mid, maxBytes) => {
+    const m = mgr();
+    const limit = Number(maxBytes) > 0 ? Number(maxBytes) : 8 * 1024 * 1024;
+    if (!m || !m.appMessagesManager) return { ok: false, error: 'media_manager_missing' };
+    let msg = null;
+    try {
+      msg = await m.appMessagesManager.getMessageByPeer(Number(peerId), Number(mid));
+    } catch (e) { msg = null; }
+    if (!msg || !msg.media) return { ok: false, error: 'media_not_found' };
+    const attempts = [];
+    const dm = m.appDownloadManager;
+    if (dm && typeof dm.downloadMedia === 'function') {
+      attempts.push(async () => dm.downloadMedia({ media: msg.media, peerId: Number(peerId), mid: Number(mid) }));
+    }
+    const am = m.appMediaManager;
+    if (am && typeof am.downloadMedia === 'function') {
+      attempts.push(async () => am.downloadMedia(msg.media));
+    }
+    if (typeof m.appMessagesManager.getMediaBuffer === 'function') {
+      attempts.push(async () => m.appMessagesManager.getMediaBuffer(msg));
+    }
+    for (const fn of attempts) {
+      try {
+        const raw = await fn();
+        const bytes = await bridge.pvToBytes(raw);
+        if (!bytes || !bytes.length) continue;
+        if (bytes.length > limit) return { ok: false, error: 'media_too_large', size: bytes.length };
+        let bin = '';
+        const step = 0x8000;
+        for (let i = 0; i < bytes.length; i += step) {
+          bin += String.fromCharCode.apply(null, bytes.subarray(i, i + step));
+        }
+        return { ok: true, size: bytes.length, b64: btoa(bin) };
+      } catch (e) { /* try next surface */ }
+    }
+    return { ok: false, error: 'media_fetch_unavailable' };
   };
 
   bridge.pvConcat = (chunks) => {
@@ -1766,6 +1797,7 @@ JS_PV_DIALOGS = "(limit) => window.__herbyBridge.listPrivateDialogs(limit)"
 JS_HEARTBEAT = "(peerId) => window.__herbyBridge.heartbeat(peerId)"
 JS_DELETE = "(arg) => window.__herbyBridge.deleteMessages(arg.peerId, arg.mids, true)"
 JS_EXEC = "(arg) => window.__herbyBridge.executeAction(arg.peerId, arg.action)"
+JS_FETCH_MEDIA = "(arg) => window.__herbyBridge.fetchPrivateMedia(arg.peerId, arg.mid, arg.maxBytes)"
 JS_RIGHTS = "(peerId) => window.__herbyBridge.getRights(peerId)"
 
 
@@ -2285,6 +2317,43 @@ class BridgeRunner:
         name = str(act.get("action") or "").strip()
         if not name:
             return {"ok": False, "error": "نام اقدام مشخص نیست."}
+        if name == "fetch_pv_media":
+            mid = to_int(act.get("mid"))
+            if mid is None:
+                return {"ok": False, "action": name, "error": "شناسهٔ پیام مشخص نیست."}
+            try:
+                res = await self.js(
+                    JS_FETCH_MEDIA,
+                    {
+                        "peerId": int(peer_id),
+                        "mid": int(mid),
+                        "maxBytes": to_int(act.get("max_bytes")) or 8 * 1024 * 1024,
+                    },
+                )
+                out = self._norm_js_result(res) if isinstance(res, dict) else {"ok": False}
+                out.setdefault("action", name)
+                return out
+            except Exception as exc:
+                return {
+                    "ok": False,
+                    "action": name,
+                    "error": _preview(exc, 200),
+                }
+        if name == "refresh_dialogs":
+            # Requested by the PV downloader each time the user picks "send to a
+            # specific repository": re-read the real signed-in account's groups
+            # and channels right now so the picker list is fresh.
+            try:
+                await self.refresh_dialogs(force=True)
+                rows = [d for d in (self.state.get("dialogs") or []) if isinstance(d, dict)]
+                return {
+                    "ok": True,
+                    "action": name,
+                    "dialogs": rows,
+                    "updated_at": self.state.get("dialogs_updated_at"),
+                }
+            except Exception as exc:
+                return {"ok": False, "action": name, "error": _preview(exc, 200)}
         if name == "send_photo":
             res = await self._send_photo(
                 peer_id,
@@ -2478,7 +2547,12 @@ class BridgeRunner:
                 and not str(group_id).startswith(("pv:", "dest:"))
             ):
                 await self._flush_heartbeat_deletes(str(group_id), peer_id)
-            if peer_id is None:
+            _action_obj = item.get("action") if isinstance(item.get("action"), dict) else {}
+            _global_action = (
+                kind == "action"
+                and str(_action_obj.get("action") or "").strip() == "refresh_dialogs"
+            )
+            if peer_id is None and not _global_action:
                 result["error"] = (
                     "گروه به هیچ گفتگوی ایتا وب متصل نیست؛ ابتدا در کارت پل گفتگو را وصل کنید."
                 )
@@ -2692,28 +2766,42 @@ class BridgeRunner:
                 group_id, res.get("error"),
             )
 
+    async def _refresh_page_heartbeat(self) -> Dict[str, Any]:
+        """Keep the Eitaa Web session fresh by refreshing the page (F5).
+
+        Never sends a message into any group.  Throttled globally so several
+        groups due at once cause only one refresh; the in-page helpers are
+        re-installed right after.
+        """
+
+        now = time.time()
+        if now - float(getattr(self, "_last_page_refresh", 0.0) or 0.0) < HEARTBEAT_INTERVAL:
+            return {"ok": True, "refreshed": False, "throttled": True}
+        lock = getattr(self, "_page_refresh_lock", None)
+        if lock is None:
+            lock = self._page_refresh_lock = asyncio.Lock()
+        async with lock:
+            now = time.time()
+            if now - float(getattr(self, "_last_page_refresh", 0.0) or 0.0) < HEARTBEAT_INTERVAL:
+                return {"ok": True, "refreshed": False, "throttled": True}
+            self._last_page_refresh = now
+            try:
+                await self.page.reload(wait_until="domcontentloaded", timeout=60000)
+                await self.ensure_installed()
+                return {"ok": True, "refreshed": True}
+            except Exception as exc:
+                logger.warning("Page refresh heartbeat failed: %s", exc)
+                try:
+                    res = self._norm_js_result(await self.js(JS_HEARTBEAT))
+                except Exception as exc2:
+                    res = {"ok": False, "error": _preview(exc2, 200)}
+                return res
+
     async def heartbeat_group(
         self, group_id: str, binding: Dict[str, Any], peer_id: int, gstate: Dict[str, Any]
     ) -> Dict[str, Any]:
         self._last_heartbeat[group_id] = time.time()
-        # At a real send moment we never want a heartbeat dot to linger next to
-        # Herby's own message: if the outbox already holds an item for this peer,
-        # delete any leftover dot and skip the dot entirely for this tick.
-        if self._outbox_pending_for_peer(peer_id):
-            await self._flush_heartbeat_deletes(group_id, peer_id)
-            gstate["last_heartbeat_at"] = _now_iso()
-            gstate["heartbeat_ok"] = True
-            gstate["heartbeat_error"] = None
-            gstate["heartbeat_skipped"] = "pending_send"
-            logger.info(
-                "Heartbeat skipped group=%s peer=%s (a real message is queued)",
-                group_id, peer_id,
-            )
-            return {"ok": True, "skipped": "pending_send"}
-        try:
-            res = await self.js(JS_HEARTBEAT, peer_id)
-        except Exception as exc:
-            res = {"ok": False, "error": _preview(exc, 300)}
+        res = await self._refresh_page_heartbeat()
         res = self._norm_js_result(res)
         ok = bool(res.get("ok"))
         gstate["last_heartbeat_at"] = _now_iso()
@@ -2721,24 +2809,13 @@ class BridgeRunner:
         gstate["heartbeat_error"] = None if ok else _preview(res.get("error"), 200)
         if ok:
             logger.info(
-                "Heartbeat ok group=%s peer=%s mid=%s deleted=%s",
-                group_id, peer_id, res.get("mid"), res.get("deleted"),
+                "Heartbeat refresh ok group=%s refreshed=%s",
+                group_id, res.get("refreshed"),
             )
         else:
-            logger.warning(
-                "Heartbeat failed group=%s peer=%s: %s",
-                group_id, peer_id, res.get("error"),
+            self._last_heartbeat[group_id] = (
+                time.time() - HEARTBEAT_INTERVAL + 15.0
             )
-            sent_mid = str(res.get("sent_mid") or "").strip()
-            if sent_mid:
-                mids = self._pending_heartbeat_deletes.setdefault(group_id, [])
-                if sent_mid not in mids:
-                    mids.append(sent_mid)
-            else:
-                # No dot was left behind; try the heartbeat again soon.
-                self._last_heartbeat[group_id] = (
-                    time.time() - HEARTBEAT_INTERVAL + 15.0
-                )
             self.add_error(f"ضربان گروه {group_id}: {res.get('error')}")
         return res
 

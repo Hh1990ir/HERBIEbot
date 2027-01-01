@@ -110,6 +110,8 @@
           <th>نوع</th>
           <th>اعضا</th>
           <th>پلن فعلی</th>
+          <th>شروع اشتراک</th>
+          <th>پایان اشتراک</th>
           <th>وضعیت</th>
         </tr>
       </thead>
@@ -123,18 +125,16 @@
 <div class="card sub-panel" id="subPanelPv" style="display:none;">
   <h2>🎬 پلن دانلودر و چت‌بات (یوزربه‌یوزر)</h2>
   <p class="muted">
-    سقف دانلود (تعداد پست) و <b>توکن</b> هر کاربر را همین‌جا مدیریت کن. «توکن باقی‌مانده»
-    یعنی چند پست تا سقف فعلی پلن مانده، و «کیف پول توکن» موجودی امتیاز دانلود است که با هر
-    ارسال واقعی به‌اندازهٔ فهرست قیمت پایین کم می‌شود. در ستون «ویرایش سقف» عدد سقف را دستی
-    ثبت کن (۰ = نامحدود)، با ➖/➕ کم و زیاد کن، با ↺ به سقف پلن برگردان یا با ۰ مصرف این ماه
-    را صفر کن. در «کیف پول توکن» هم می‌توانی موجودی را شارژ/کم کنی.
+    برای هر کاربر فقط این‌ها نمایش داده می‌شود: <b>تعداد کل هرباکس</b>،
+    <b>هرباکس خرج‌شده</b>، <b>هرباکس باقی‌مانده</b> و <b>قابلیت‌های اضافی</b>.
+    هر ارسال واقعی به‌اندازهٔ نرخ مصوب از موجودی کم می‌کند و هرباکس فقط پس از
+    ارسال واقعی کسر می‌شود. با ➖/➕/✔ می‌توانی موجودی (هرباکس باقی‌مانده) را
+    شارژ یا کم کنی.
   </p>
   <p class="muted">
-    <b>🧩 افزودنی‌های مستقل:</b> چهار قابلیت «جست‌وجوی موضوعی»، «ارسال به مخزن»،
-    «ایجاد کپشن» و «ارسال به مخزن مورد نظر» از بدنهٔ دانلودر جدا شده‌اند و در ستون
-    «افزودنی‌ها» می‌توانی هرکدام را برای هر کاربر جداگانه روشن/خاموش کنی. گزینهٔ
-    «پیش‌فرض پلن» یعنی همان مقداری که پلن فعلی تعیین کرده؛ برای دادن یا گرفتنِ یک
-    افزودنی جدا از پلن، آن را روی «فعال» یا «غیرفعال» بگذار.
+    <b>🧩 قابلیت‌های اضافی:</b> چهار قابلیت «جست‌وجوی موضوعی»، «ارسال به مخزن»،
+    «ایجاد کپشن» و «ارسال به مخزن مورد نظر» را برای هر کاربر جداگانه روشن/خاموش کن.
+    گزینهٔ «پیش‌فرض پلن» یعنی همان مقداری که پلن فعلی تعیین کرده.
   </p>
   <div class="sub-bulk">
     <label class="muted" style="display:flex; align-items:center; gap:8px;">
@@ -152,16 +152,11 @@
       <thead>
         <tr>
           <th style="width:44px;">☑</th>
-          <th>کاربر پیوی</th>
-          <th>@یوزرنیم</th>
-          <th>مصرف ماه</th>
-          <th>توکن باقی‌مانده</th>
-          <th>سقف مصرف</th>
-          <th>پلن فعلی</th>
-          <th>وضعیت</th>
-          <th>ویرایش سقف</th>
-          <th>کیف پول توکن</th>
-          <th>افزودنی‌ها و حالت مصرف</th>
+          <th>کاربر پیوی / پلن</th>
+          <th>تعداد کل هرباکس</th>
+          <th>هرباکس خرج‌شده</th>
+          <th>هرباکس باقی‌مانده</th>
+          <th>قابلیت‌های اضافی</th>
         </tr>
       </thead>
       <tbody id="subPvBody"></tbody>
@@ -176,7 +171,7 @@
   <h2>📤 ادمین پست (یوزربه‌یوزر)</h2>
   <p class="muted">
     بخش «ادمین پست» برای کاربرانی است که برایشان روشن شده. حجم ماهانه و نرخ‌های
-    این سرویس را همین‌جا (هم‌سبک با بخش دانلودر) ویرایش می‌کنی؛ «توکن باقی‌مانده»
+    این سرویس را همین‌جا (هم‌سبک با بخش دانلودر) ویرایش می‌کنی؛ «هرباکس باقی‌مانده»
     یعنی چند پست تا سقف حجم ماهانه مانده و فقط پس از ارسال واقعی کم می‌شود.
     مدیریت کامل منبع‌ها و درخواست‌ها در تب «📤 ادمین پست» داشبورد است.
   </p>
@@ -198,7 +193,7 @@
           <th>کاربر</th>
           <th>پلن ادمین پست</th>
           <th>حجم / استفاده‌شده / باقی‌مانده</th>
-          <th>کیف پول توکن</th>
+          <th>کیف پول هرباکس</th>
           <th>تغییر پلن</th>
         </tr>
       </thead>
@@ -215,10 +210,10 @@
 
 <!-- =========================== PRICING EDITOR =========================== -->
 <div class="card">
-  <h2>🪙 ویرایش نرخ‌ها (قیمت توکن و افزودنی‌ها)</h2>
+  <h2>🪙 ویرایش نرخ‌ها (قیمت هرباکس و افزودنی‌ها)</h2>
   <p class="muted">
     اینجا همان نرخ‌هایی را که ربات واقعاً حساب می‌کند ویرایش می‌کنی. مثلاً اگر «هر
-    شورت ۱۰۸۰» را ۳ توکن بگذاری، از این پس ربات دقیقاً ۳ توکن بابت هر شورت ۱۰۸۰ کم
+    شورت ۱۰۸۰» را ۳ هرباکس بگذاری، از این پس ربات دقیقاً ۳ هرباکس بابت هر شورت ۱۰۸۰ کم
     می‌کند. «ویدیوی بلند» به‌ازای هر پارت ارسالی حساب می‌شود.
   </p>
   <div id="subPricingEditor" class="sub-catalog"></div>
@@ -226,7 +221,7 @@
     <label class="muted">حالت مصرف پیش‌فرض کاربران تازه:</label>
     <select id="subDefaultBilling">
       <option value="plan">پلن اشتراک / پریست‌های آماده</option>
-      <option value="tokens">خرید توکن (پرداخت به‌ازای مصرف)</option>
+      <option value="tokens">خرید هرباکس (پرداخت به‌ازای مصرف)</option>
     </select>
     <button type="button" class="btn" onclick="subSavePricing(this)">💾 ذخیرهٔ نرخ‌ها</button>
     <button type="button" class="btn btn-outline" onclick="subResetPricing(this)">↺ بازگشت به نرخ پیش‌فرض</button>
@@ -335,7 +330,7 @@
     var id = escapeHtml(c.id);
     return "<div class='pv-token-edit' style='white-space:nowrap;'>" +
       "<button type='button' class='btn btn-sm' data-pv-limit='" + id + "' data-pv-limit-action='decrease' title='کم کردن'>➖</button> " +
-      "<input type='number' min='0' value='" + escapeHtml(val) + "' data-pv-limit-input='" + id + "' title='عدد توکن (۰ = نامحدود)' style='width:68px;'> " +
+      "<input type='number' min='0' value='" + escapeHtml(val) + "' data-pv-limit-input='" + id + "' title='عدد هرباکس (۰ = نامحدود)' style='width:68px;'> " +
       "<button type='button' class='btn btn-sm' data-pv-limit='" + id + "' data-pv-limit-action='set' title='ثبت عدد'>✔</button> " +
       "<button type='button' class='btn btn-sm' data-pv-limit='" + id + "' data-pv-limit-action='increase' title='زیاد کردن'>➕</button> " +
       "<button type='button' class='btn btn-sm btn-outline' data-pv-limit='" + id + "' data-pv-limit-action='reset' title='بازگشت به سقف پلن'>↺</button> " +
@@ -349,11 +344,11 @@
     var grant = (c.token_grant === null || c.token_grant === undefined) ? "" : c.token_grant;
     var label = (c.token_balance === null || c.token_balance === undefined)
       ? "<span class='badge info'>♾ از پلن (" + escapeHtml(String(grant)) + ")</span>"
-      : "<span class='badge on'>" + escapeHtml(String(bal)) + " توکن</span>";
+      : "<span class='badge on'>" + escapeHtml(String(bal)) + " هرباکس</span>";
     return "<div style='white-space:nowrap;'>" + label +
       "<div class='pv-token-edit' style='margin-top:4px;'>" +
       "<button type='button' class='btn btn-sm' data-pv-tok='" + id + "' data-pv-tok-action='decrease' title='کم کردن'>➖</button> " +
-      "<input type='number' step='0.5' min='0' value='" + escapeHtml(String(bal === "—" ? "" : bal)) + "' data-pv-tok-input='" + id + "' title='موجودی توکن' style='width:74px;'> " +
+      "<input type='number' step='0.5' min='0' value='" + escapeHtml(String(bal === "—" ? "" : bal)) + "' data-pv-tok-input='" + id + "' title='موجودی هرباکس' style='width:74px;'> " +
       "<button type='button' class='btn btn-sm' data-pv-tok='" + id + "' data-pv-tok-action='set' title='ثبت موجودی'>✔</button> " +
       "<button type='button' class='btn btn-sm' data-pv-tok='" + id + "' data-pv-tok-action='increase' title='شارژ'>➕</button> " +
       "<button type='button' class='btn btn-sm btn-outline' data-pv-tok='" + id + "' data-pv-tok-action='reset_to_grant' title='برابر سهم پلن'>↺</button> " +
@@ -440,7 +435,7 @@
     if (!prices.length) return "";
     return prices.map(function (group) {
       var rows = (group.rows || []).map(function (r) {
-        return "<li>" + escapeHtml(r.quality) + " → <b>" + escapeHtml(String(r.cost)) + " توکن</b></li>";
+        return "<li>" + escapeHtml(r.quality) + " → <b>" + escapeHtml(String(r.cost)) + " هرباکس</b></li>";
       }).join("");
       return "<div class='sub-plan-card'><h3>🪙 " + escapeHtml(group.label) + "</h3><ul>" + rows + "</ul></div>";
     }).join("");
@@ -464,6 +459,8 @@
           "<td>" + escapeHtml(typeLabel(g.type)) + "</td>" +
           "<td>" + (g.member_count == null ? "—" : escapeHtml(String(g.member_count))) + "</td>" +
           "<td>" + rowPlanSelect(GROUP_PLANS, g.plan, "subAssignGroup('" + g.id + "', this.value)") + "</td>" +
+          "<td><input type='date' value='" + escapeHtml(g.subscription_start || "") + "' onchange=\"subSetGroupDate('" + g.id + "', 'start_date', this.value)\"></td>" +
+          "<td><input type='date' value='" + escapeHtml(g.subscription_end || "") + "' onchange=\"subSetGroupDate('" + g.id + "', 'end_date', this.value)\"></td>" +
           "<td>" + (g.is_active ? "<span class='badge on'>فعال</span>" : "<span class='badge off'>غیرفعال</span>") +
             (g.plan_explicit ? "" : "<div class='muted' style='font-size:.75rem;'>پیش‌فرض</div>") + "</td>" +
           "</tr>";
@@ -480,20 +477,16 @@
       });
       $("subPvBody").innerHTML = visible2.map(function (c) {
         var checked = selectedPv[c.id] ? " checked" : "";
-        var used = c.posts_used || 0;
+        var total = (c.token_total === null || c.token_total === undefined) ? "♾" : c.token_total;
+        var spent = (c.token_spent === null || c.token_spent === undefined) ? "0" : c.token_spent;
         return "<tr>" +
           "<td><input type='checkbox' data-cid='" + c.id + "'" + checked + " onchange=\"subToggleOne('pv','" + c.id + "', this.checked)\"></td>" +
           "<td><strong>" + escapeHtml(c.full_name || c.first_name || "—") + "</strong>" +
-            "<div class='muted' style='font-size:.75rem;'>" + escapeHtml(String(c.user_id || "")) + "</div></td>" +
-          "<td>" + (c.username ? "@" + escapeHtml(c.username) : "—") + "</td>" +
-          "<td dir='ltr'>" + escapeHtml(String(used)) + "</td>" +
-          "<td>" + pvRemainingCell(c) + "</td>" +
-          "<td>" + pvCapCell(c) + "</td>" +
-          "<td>" + rowPlanSelect(PV_PLANS, c.plan, "subAssignPv('" + c.id + "', this.value)") + "</td>" +
-          "<td>" + (c.blocked ? "<span class='badge off'>مسدود</span>" :
-            (c.enabled ? "<span class='badge on'>فعال</span>" : "<span class='badge warn'>غیرفعال</span>")) +
-            (c.plan_explicit ? "" : "<div class='muted' style='font-size:.75rem;'>پیش‌فرض</div>") + "</td>" +
-          "<td>" + pvTokenEditCell(c) + "</td>" +
+            "<div class='muted' style='font-size:.75rem;'>" + escapeHtml(String(c.user_id || "")) +
+            (c.username ? " • @" + escapeHtml(c.username) : "") + "</div>" +
+            "<div style='margin-top:4px;'>" + rowPlanSelect(PV_PLANS, c.plan, "subAssignPv('" + c.id + "', this.value)") + "</div></td>" +
+          "<td dir='ltr'><span class='badge info'>" + escapeHtml(String(total)) + "</span></td>" +
+          "<td dir='ltr'><span class='badge warn'>" + escapeHtml(String(spent)) + "</span></td>" +
           "<td>" + pvWalletCell(c) + "</td>" +
           "<td>" + pvAddonsCell(c) + "</td>" +
           "</tr>";
@@ -566,7 +559,7 @@
           "<h3>" + escapeHtml(p.emoji) + " " + escapeHtml(p.name_fa) + " — " + escapeHtml(p.title_fa) + "</h3>" +
           "<p class='muted'>" + escapeHtml(p.tagline) + "</p>" +
           "<p>حجم ماهانه: <b>" + p.volume + "</b> پست · نرخ هر پست: <b>" +
-          escapeHtml(String((p.price || {}).per_post != null ? p.price.per_post : "—")) + "</b> توکن</p>" +
+          escapeHtml(String((p.price || {}).per_post != null ? p.price.per_post : "—")) + "</b> هرباکس</p>" +
           "<ul class='muted'>" + rows + "</ul>" +
           "<div class='sub-bulk'>حجم <input type='number' min='0' style='width:90px;' data-post-vol='" + p.code + "' value='" + p.volume + "'>" +
           " · نرخ/پست <input type='number' min='0' step='0.1' style='width:90px;' data-post-price='" + p.code + "' value='" +
@@ -668,6 +661,21 @@
     } catch (err) { subShow("❌ " + err.message, "err"); }
   }
 
+  async function subSetGroupDate(id, field, value) {
+    var body = { id: id };
+    body[field] = value || "";
+    try {
+      await readJson(await apiFetch("/api/subscriptions/groups/dates", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body),
+      }));
+      subShow("✅ تاریخ اشتراک ثبت شد.", "ok");
+      var row = GROUPS.filter(function (g) { return g.id === id; })[0];
+      if (row) { row["subscription_" + (field === "start_date" ? "start" : "end")] = value || ""; }
+    } catch (err) { subShow("❌ " + err.message, "err"); }
+  }
+
   async function subAssignPv(id, plan) {
     try {
       var data = await readJson(await apiFetch("/api/subscriptions/pv", {
@@ -686,7 +694,7 @@
       var input = document.querySelector("input[data-pv-limit-input=\"" + id + "\"]");
       var value = input ? parseInt(input.value, 10) : NaN;
       if (isNaN(value) || value < 0) {
-        subShow("عدد توکن را درست وارد کن (۰ = نامحدود).", "err");
+        subShow("عدد هرباکس را درست وارد کن (۰ = نامحدود).", "err");
         return;
       }
       body.value = value;
@@ -698,9 +706,9 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       }));
-      subShow(action === "set" ? "✅ عدد توکن این کاربر ثبت شد."
-        : (action === "reset" ? "✅ سقف توکن به سقف پلن بازگشت."
-          : (action === "reset_usage" ? "✅ مصرف این ماه صفر شد." : "✅ سقف توکن به‌روزرسانی شد.")), "ok");
+      subShow(action === "set" ? "✅ عدد هرباکس این کاربر ثبت شد."
+        : (action === "reset" ? "✅ سقف هرباکس به سقف پلن بازگشت."
+          : (action === "reset_usage" ? "✅ مصرف این ماه صفر شد." : "✅ سقف هرباکس به‌روزرسانی شد.")), "ok");
       await subReload(true);
     } catch (err) {
       subShow("❌ " + err.message, "err");
@@ -713,7 +721,7 @@
       var input = document.querySelector("input[data-pv-tok-input=\"" + id + "\"]");
       var value = input ? parseFloat(input.value) : NaN;
       if (isNaN(value) || value < 0) {
-        subShow("موجودی توکن را درست وارد کن (مثلاً 12.5).", "err");
+        subShow("موجودی هرباکس را درست وارد کن (مثلاً 12.5).", "err");
         return;
       }
       body.value = value;
@@ -725,9 +733,9 @@
         headers: { "Content-Type": "application/json" },
         body: JSON.stringify(body),
       }));
-      subShow(action === "set" ? "✅ موجودی توکن ثبت شد."
+      subShow(action === "set" ? "✅ موجودی هرباکس ثبت شد."
         : (action === "reset_to_grant" ? "✅ موجودی برابر سهم پلن شد."
-          : (action === "reset" ? "✅ کیف پول به حالت پلن بازگشت." : "✅ موجودی توکن به‌روزرسانی شد.")), "ok");
+          : (action === "reset" ? "✅ کیف پول به حالت پلن بازگشت." : "✅ موجودی هرباکس به‌روزرسانی شد.")), "ok");
       await subReload(true);
     } catch (err) {
       subShow("❌ " + err.message, "err");
@@ -805,7 +813,7 @@
         return "<div style='margin-bottom:4px;white-space:nowrap;'>" +
           "<span style='display:inline-block;min-width:120px;'>" + escapeHtml(tierLabel(t)) + "</span> " +
           "<input type='number' step='0.5' min='0' value='" + escapeHtml(String(table[t])) +
-            "' data-price-kind='" + k[0] + "' data-price-tier='" + escapeHtml(t) + "' style='width:80px;'> توکن" +
+            "' data-price-kind='" + k[0] + "' data-price-tier='" + escapeHtml(t) + "' style='width:80px;'> هرباکس" +
           "</div>";
       }).join("");
       return "<div class='sub-plan-card'><h3>🪙 " + escapeHtml(k[1]) + "</h3>" + rows + "</div>";

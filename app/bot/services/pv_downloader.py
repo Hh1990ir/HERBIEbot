@@ -3782,6 +3782,70 @@ async def verify_download_completion(
     }
 
 
+async def confirm_download_completion(
+    db: AsyncSession,
+    request: PvDownloadRequest,
+    *,
+    item: Optional[PvDownloadItem] = None,
+    actor: str = "",
+) -> Dict[str, Any]:
+    """Manually confirm completed sending when automatic verification fails.
+
+    The user asked for a dashboard action that — when «تست تکمیل» cannot find
+    the real bridge result (e.g. a deleted result file) — lets the operator
+    confirm that the post(s) were actually sent.  Only still-unconfirmed items
+    are touched: already ``sent`` or ``cancelled`` items are skipped, and every
+    manually confirmed item is flagged in ``result_detail["manual_confirm"]``
+    so a manual confirmation is never disguised as an automatic bridge result.
+    Tokens are charged once per confirmed item, exactly like a real send.
+    """
+
+    if item is not None:
+        targets = [item]
+    else:
+        targets = list(
+            (
+                await db.execute(
+                    select(PvDownloadItem)
+                    .where(PvDownloadItem.request_id == request.id)
+                    .order_by(PvDownloadItem.position.asc())
+                )
+            ).scalars().all()
+        )
+    now = _now()
+    confirmed = skipped = 0
+    for it in targets:
+        st = str(it.status or "")
+        if st in {"sent", "cancelled"}:
+            skipped += 1
+            continue
+        detail = dict(it.result_detail or {})
+        detail["manual_confirm"] = {
+            "by": str(actor or "dashboard"),
+            "at": now.isoformat(),
+        }
+        it.result_detail = detail
+        it.status = "sent"
+        it.error = None
+        it.sent_at = it.sent_at or now
+        await _charge_item_tokens(db, it)
+        confirmed += 1
+    await db.flush()
+    if item is None:
+        await _finalize_request(db, request)
+    verdict = await verify_download_completion(db, request, item=item)
+    verdict["confirmed"] = confirmed
+    verdict["skipped"] = skipped
+    if confirmed:
+        verdict["note"] = (
+            f"✅ تأیید دستی ثبت شد: {confirmed} پست به‌صورت دستی «ارسال‌شده» علامت خورد."
+            + (" " + verdict["note"] if verdict.get("note") else "")
+        )
+    else:
+        verdict["note"] = "موردی برای تأیید دستی نبود؛ همهٔ پست‌ها قبلاً ارسال‌شده یا لغو‌شده‌اند."
+    return verdict
+
+
 async def _remaining_quota_note(db: AsyncSession, request: PvDownloadRequest) -> str:
     """A short Persian line with the user's remaining download tokens (item 6).
 
@@ -3797,14 +3861,14 @@ async def _remaining_quota_note(db: AsyncSession, request: PvDownloadRequest) ->
             return ""
         balance = subscriptions.effective_token_balance(contact)
         if balance is None:
-            return "♾ توکن دانلود شما نامحدود است."
+            return "♾ هرباکس دانلود شما نامحدود است."
         grant = subscriptions.token_grant(contact)
         if grant and grant > 0:
             return (
-                f"🔢 توکن دانلود باقی\u200cماندهٔ شما: "
+                f"🔢 هرباکس دانلود باقی\u200cماندهٔ شما: "
                 f"{_fmt_tokens(balance)} از {_fmt_tokens(grant)}"
             )
-        return f"🔢 توکن دانلود باقی\u200cماندهٔ شما: {_fmt_tokens(balance)}"
+        return f"🔢 هرباکس دانلود باقی\u200cماندهٔ شما: {_fmt_tokens(balance)}"
     except Exception as exc:  # pragma: no cover - never break the done notice
         logger.debug("Remaining-quota note failed: %s", exc)
         return ""

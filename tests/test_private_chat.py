@@ -858,6 +858,7 @@ def test_pv_downloader_menu_flow_and_queue(tmp_path, monkeypatch, db_factory):
         async with db_factory() as db:
             await pv.update_settings(db, enabled=True, open_access=True, commit=True)
             contact = await pv._auto_register_contact(db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})())
+            contact.subscription_plan = "gold"  # tests the full-feature flow
             await db.commit()
 
             # 1) URL -> content-kind menu (short/long/any)
@@ -1212,6 +1213,7 @@ def test_pv_download_destination_flow(tmp_path, monkeypatch, db_factory):
             contact = await pv._auto_register_contact(
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
+            contact.subscription_plan = "gold"
             await db.commit()
             await pv._start_download_request(
                 db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
@@ -1570,9 +1572,10 @@ def test_pv_canned_messages_crud_and_send(tmp_path, monkeypatch, db_factory):
     async def scenario():
         async with db_factory() as db:
             await pv.update_settings(db, enabled=True, canned_enabled=True, commit=True)
-            await pv._auto_register_contact(
+            contact = await pv._auto_register_contact(
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
+            contact.subscription_plan = "gold"  # ready messages are a gold add-on
             await db.commit()
 
             saved = await pv.save_canned_message(
@@ -1878,6 +1881,7 @@ def test_pv_download_long_parts_flow_and_reconcile(tmp_path, monkeypatch, db_fac
             contact = await pv._auto_register_contact(
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
+            contact.subscription_plan = "gold"
             await db.commit()
 
             await pv._start_download_request(
@@ -3133,6 +3137,7 @@ def test_pv_download_back_navigation_and_selection_echo(tmp_path, monkeypatch, d
             contact = await pv._auto_register_contact(
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
+            contact.subscription_plan = "gold"
             await db.commit()
             await pv._start_download_request(
                 db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
@@ -3206,6 +3211,7 @@ def test_pv_range_first_then_list_then_select(tmp_path, monkeypatch, db_factory)
             contact = await pv._auto_register_contact(
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
+            contact.subscription_plan = "gold"
             await db.commit()
             await pv._start_download_request(
                 db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
@@ -3473,6 +3479,7 @@ def test_pv_destination_picker_lists_joined_groups(tmp_path, monkeypatch, db_fac
             contact = await pv._auto_register_contact(
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
+            contact.subscription_plan = "gold"
             await db.commit()
             await pv._start_download_request(
                 db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
@@ -3522,6 +3529,10 @@ def test_pv_quota_over_limit_stops_before_download(tmp_path, monkeypatch, db_fac
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
             contact.subscription_plan = "silver"  # monthly_posts = 150
+            from app.models.private_chat import PrivateChatContact as _PCC
+
+            # ensure token balance does not block the quota check under test
+            contact.token_balance = 100.0
             await db.commit()
             await pv._start_download_request(
                 db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
@@ -3534,7 +3545,8 @@ def test_pv_quota_over_limit_stops_before_download(tmp_path, monkeypatch, db_fac
             # Selecting 2 posts when only 1 remains must stop, not silently trim.
             reply, intent = await pv._handle_download_menu(db, contact, req, "همه")
             assert intent == "download_quota_exceeded_count"
-            assert "1 پست" in reply and req.status == "awaiting_selection"
+            assert "@HoseinChaman" in reply and "سقف مصرف" in reply
+            assert req.status == "awaiting_selection"
 
     asyncio.run(scenario())
 
@@ -3583,6 +3595,7 @@ def test_pv_done_message_only_after_all_sent(tmp_path, monkeypatch, db_factory):
             contact = await pv._auto_register_contact(
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
+            contact.subscription_plan = "gold"
             await db.commit()
             await pv._start_download_request(
                 db, contact, "https://youtu.be/chan", await pv.get_settings_row(db)
@@ -3631,7 +3644,7 @@ def test_pv_done_message_only_after_all_sent(tmp_path, monkeypatch, db_factory):
             dones = _done_texts()
             assert len(dones) == 1
             # The finish message now also tells the user their remaining tokens.
-            assert "توکن دانلود باقی" in dones[0]
+            assert "هرباکس دانلود باقی" in dones[0]
             assert "از 300" in dones[0]
             # Idempotent: a further reconcile does not send it again.
             await pv_downloader.reconcile_download_items(db, commit=True)
@@ -3686,6 +3699,7 @@ def test_pv_topic_search_asks_kind_then_lists(tmp_path, monkeypatch, db_factory)
             contact = await pv._auto_register_contact(
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
+            contact.subscription_plan = "gold"
             await db.commit()
             # The explicit topic command -> search, then the kind question.
             reply, intent = await pv._start_download_request(
@@ -3765,6 +3779,7 @@ def test_pv_topic_search_range_lists_requested_count(tmp_path, monkeypatch, db_f
             contact = await pv._auto_register_contact(
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
+            contact.subscription_plan = "gold"
             await db.commit()
             _, intent = await pv._start_download_request(
                 db, contact, "دانلود موضوع «مستندهای فضایی»", await pv.get_settings_row(db),
@@ -4017,6 +4032,7 @@ def test_pv_image_request_generates_and_queues_photo(tmp_path, monkeypatch, db_f
             contact = await pv._auto_register_contact(
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
+            contact.subscription_plan = "gold"
             await db.commit()
             payload = ChatbotEventRequest(
                 event="message", private_chat=True, peer_id=user, user_id=user,
@@ -4068,9 +4084,10 @@ def test_pv_image_reply_uses_quoted_text(tmp_path, monkeypatch, db_factory):
     async def scenario():
         async with db_factory() as db:
             await pv.update_settings(db, enabled=True, open_access=True, commit=True)
-            await pv._auto_register_contact(
+            contact = await pv._auto_register_contact(
                 db, user, type("P", (), {"first_name": "ت", "last_name": None, "username": None})()
             )
+            contact.subscription_plan = "gold"
             await db.commit()
             # A bare «عکس بساز» replying to a post uses that post's text.
             payload = ChatbotEventRequest(
@@ -4795,10 +4812,11 @@ def test_pv_deferred_reply_delivers_via_outbox_when_slow(tmp_path, monkeypatch):
         ack = await pv.process_private_event_deferred(
             peer, _Payload(peer, 501), wait_seconds=0.05, engine_factory=lambda: _Engine()
         )
-        # The webhook answers immediately with an honest ack; the real work runs on.
+        # The webhook answers immediately with an empty reply (no «چک میکنم»
+        # placeholder anymore); the real reply is delivered via the outbox.
         assert ack["deferred"] is True
         assert ack["intent"] == "processing"
-        assert "پیامت رسید" in ack["reply"]
+        assert ack["reply"] == ""
         tasks = list(pv._PV_DEFERRED_TASKS)
         assert tasks, "the background deferred task must be kept alive by a reference"
         release.set()

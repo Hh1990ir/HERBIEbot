@@ -183,7 +183,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
         "catalog": [
             "چت پیوی محدود: پاسخ کوتاه هوش مصنوعی با سقف روزانه کم",
             "بدون جست‌وجوی وب",
-            "دانلودر: ۵ توکن تستی با کیفیت ۲۴۰p",
+            "دانلودر: ۵ هرباکس تستی با کیفیت ۲۴۰p",
             "بدون ارسال به گروه/کانال مقصد",
             "بدون تقسیم پارت و بدون کپشن",
             "بدون پیام آماده",
@@ -228,7 +228,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
             "چت پیوی با هوش مصنوعی محلی (Gemma 4) با سقف روزانه متعارف",
             "ساخت تصویر در پیوی («عکس بساز») با پرامپت انگلیسی + پیام تقدیم",
             "دانلود تا کیفیت ۳۶۰p",
-            "محدودیت ۵۰ توکن در ماه",
+            "محدودیت ۵۰ هرباکس در ماه",
             "جست‌وجوی وب در چت پیوی (با سقف)",
             "دانلودر واقعی: لینک → فهرست → تعداد کم → کیفیت → کپشن ساده",
             "پشتیبانی یوتیوب و سایر سایت‌های yt-dlp (با لینک)",
@@ -273,7 +273,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
         "catalog": [
             "همهٔ امکانات پلن برنزی",
             "دانلود تا کیفیت ۴۸۰p",
-            "محدودیت ۱۵۰ توکن در ماه",
+            "محدودیت ۱۵۰ هرباکس در ماه",
             "تعداد بیشتر + انتخاب بازه («۲۰ تا ۵۰») و «همه»",
             "فرم کامل: نوع → تعداد → کیفیت → کپشن → پیام هدر → تگ",
             "ارسال به گروه/کانال مقصد",
@@ -319,7 +319,7 @@ PV_PLANS: Dict[str, Dict[str, Any]] = {
         "catalog": [
             "همهٔ امکانات پلن نقره‌ای",
             "دانلود تا کیفیت ۱۰۸۰p/best",
-            "محدودیت ۳۰۰ توکن در ماه",
+            "محدودیت ۳۰۰ هرباکس در ماه",
             "پیام‌های آمادهٔ زمان‌بندی‌شده (هر پیام بازهٔ خودش)",
             "پنج قفل مستقل قابلیت (AI/وب/دانلودر/آماده/غیرمتنی)",
             "سقف‌های بالاتر و پشتیبانی از حجم بالا",
@@ -347,7 +347,7 @@ def default_group_plan() -> str:
 
 def default_pv_plan() -> str:
     code = _clean(getattr(settings, "SUBSCRIPTION_DEFAULT_PV_PLAN", ""))
-    return code if code in PV_PLANS else "gold"
+    return code if code in PV_PLANS else "free"
 
 
 def normalize_group_plan(value: Any) -> str:
@@ -596,6 +596,13 @@ def pv_chat_daily_limit(contact: Any) -> int:
 
 
 PV_CHAT_INTENT = "chat"
+
+# Exact message sent when a PV user's token/credit or subscription quota is
+# exhausted (token balance zero, insufficient balance or monthly cap reached).
+QUOTA_EXHAUSTED_MESSAGE = (
+    "شما به سقف مصرف هرباکس/اشتراک خود رسیدید برای شارژ کردن یا خرید دوباره ی "
+    "هرباکس به پیوی مالک من یعنی @HoseinChaman مراجعه کنی"
+)
 
 
 async def pv_chat_used_today(db: Any, user_id: str) -> int:
@@ -949,7 +956,7 @@ def catalog_payload() -> Dict[str, Any]:
         "addons": [{"key": k, "label": v} for k, v in PV_ADDONS.items()],
         "billing_modes": [
             {"key": "plan", "label": "پلن اشتراک / پریست‌های آماده"},
-            {"key": "tokens", "label": "خرید توکن (پرداخت به‌ازای مصرف)"},
+            {"key": "tokens", "label": "خرید هرباکس (پرداخت به‌ازای مصرف)"},
         ],
         "default_group_plan": default_group_plan(),
         "default_pv_plan": default_pv_plan(),
@@ -958,6 +965,6 @@ def catalog_payload() -> Dict[str, Any]:
             "پلن هر گروه/کاربر به‌صورت مستقل قابل انتخاب است؛ نبود پلن یعنی پلن "
             "پیش‌فرض سامانه. قفل‌ها در همهٔ پلن‌های گروهی فعال‌اند (موتور قفل "
             "واقعی هفت مجوز ایتا را پوشش می‌دهد). هر عملیات دانلود به‌اندازهٔ "
-            "فهرست قیمت توکن کم می‌کند و توکن فقط پس از ارسال واقعی کسر می‌شود."
+            "فهرست قیمت هرباکس کم می‌کند و هرباکس فقط پس از ارسال واقعی کسر می‌شود."
         ),
     }

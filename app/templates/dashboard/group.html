@@ -497,6 +497,39 @@
   <div id="imageAlert" class="alert"></div>
 </details>
 
+<!-- Subscription (group plan + start/end dates) -->
+<details class="card" id="subscriptionCard">
+  <summary>🏆 اشتراک گروه (پلن و تاریخ شروع/پایان)</summary>
+  <p class="muted" style="margin-top:10px;">
+    پلن مدیریتی این گروه و تاریخ شروع و پایان اشتراک را این‌جا تنظیم کن.
+    این مقادیر همان مقادیر صفحهٔ «اشتراک‌ها» هستند.
+  </p>
+  <div class="row" style="margin-top:12px; align-items: stretch;">
+    <div class="field" style="flex:1; min-width: 180px;">
+      <label for="subGroupPlan">پلن گروه</label>
+      <select id="subGroupPlan">
+        <option value="bronze">برنزی</option>
+        <option value="silver">نقره‌ای</option>
+        <option value="gold">طلایی</option>
+      </select>
+    </div>
+    <div class="field" style="flex:1; min-width: 160px;">
+      <label for="subGroupStart">تاریخ شروع اشتراک</label>
+      <input id="subGroupStart" type="date">
+    </div>
+    <div class="field" style="flex:1; min-width: 160px;">
+      <label for="subGroupEnd">تاریخ پایان اشتراک</label>
+      <input id="subGroupEnd" type="date">
+    </div>
+  </div>
+  <div class="row" style="margin-top:12px;">
+    <button class="btn" onclick="saveGroupSubscription(this)">💾 ذخیره اشتراک</button>
+    <button class="btn btn-outline" onclick="loadGroupSubscription(this)">🔄 بروزرسانی</button>
+    <span id="subGroupStatus" class="muted" style="align-self:center;"></span>
+  </div>
+  <div id="subscriptionAlert" class="alert"></div>
+</details>
+
 <!-- Group command control (item 9): master + per-command-group switches -->
 <details class="card" id="commandsCard">
   <summary>🎛 کنترل دستورهای گروه (باز/بسته کردن دستورها)</summary>
@@ -1789,6 +1822,44 @@
     } catch (err) { showAlert("rulesAlert", "❌ " + err.message, "err"); } finally { if (btn) btn.disabled = false; }
   }
 
+  async function loadGroupSubscription(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const res = await apiFetch("/api/subscriptions");
+      const data = await readJson(res);
+      const row = (data.groups || []).find(function (g) { return String(g.id) === String(GROUP_ID); });
+      if (!row) { showAlert("subscriptionAlert", "گروه در فهرست اشتراک‌ها پیدا نشد.", "warn"); return; }
+      const planSel = document.getElementById("subGroupPlan");
+      if (planSel) planSel.value = row.plan || "gold";
+      document.getElementById("subGroupStart").value = row.subscription_start || "";
+      document.getElementById("subGroupEnd").value = row.subscription_end || "";
+      document.getElementById("subGroupStatus").textContent = "پلن فعلی: " + (row.plan_title || row.plan || "");
+    } catch (err) { showAlert("subscriptionAlert", "❌ " + err.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  }
+
+  async function saveGroupSubscription(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      const plan = document.getElementById("subGroupPlan").value;
+      const start = document.getElementById("subGroupStart").value || "";
+      const end = document.getElementById("subGroupEnd").value || "";
+      const r1 = await apiFetch("/api/subscriptions/groups", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ ids: [GROUP_ID], plan: plan }),
+      });
+      await readJson(r1);
+      const r2 = await apiFetch("/api/subscriptions/groups/dates", {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ id: GROUP_ID, start_date: start, end_date: end }),
+      });
+      await readJson(r2);
+      showAlert("subscriptionAlert", "✅ اشتراک گروه ذخیره شد.", "ok");
+      await loadGroupSubscription();
+    } catch (err) { showAlert("subscriptionAlert", "❌ " + err.message, "err"); }
+    finally { if (btn) btn.disabled = false; }
+  }
+
   async function init() {
     renderBridgeState(bridgeState);
     const params = new URLSearchParams(window.location.search);
@@ -1815,6 +1886,7 @@
     await loadCurseWords();
     await loadAi();
     await loadImageSettings();
+    await loadGroupSubscription();
     await loadServices();
     await loadCanonicalRules();
     await loadPersonalitySettings(null);

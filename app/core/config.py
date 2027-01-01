@@ -215,10 +215,10 @@ class Settings(BaseSettings):
     # returns an immediate acknowledgement and the real reply is queued to the
     # bridge outbox when it finishes, so a long probe can never time out the
     # bridge HTTP call and silently lose the reply.
-    PV_WEBHOOK_REPLY_WAIT_SECONDS: float = Field(30.0, ge=0.05, le=170.0)
+    PV_WEBHOOK_REPLY_WAIT_SECONDS: float = Field(90.0, ge=0.05, le=170.0)
     # Budget for reading a channel link's long/short counts before falling back
     # to the honest "counts unavailable, pick a kind" flow.
-    PV_CHANNEL_COUNT_BUDGET_SECONDS: int = Field(45, ge=5, le=170)
+    PV_CHANNEL_COUNT_BUDGET_SECONDS: int = Field(20, ge=5, le=170)
     # Eitaa rejects a single file/video message above ~20 MB.  A downloaded
     # file bigger than this is split into parts (ffmpeg) before delivery; the
     # user is asked how they want the parts (auto / N minutes / N MB).
@@ -325,7 +325,7 @@ class Settings(BaseSettings):
     # ``SUBSCRIPTION_ENFORCED=false`` to change that policy.
     SUBSCRIPTION_ENFORCED: bool = True
     SUBSCRIPTION_DEFAULT_GROUP_PLAN: str = "gold"
-    SUBSCRIPTION_DEFAULT_PV_PLAN: str = "gold"
+    SUBSCRIPTION_DEFAULT_PV_PLAN: str = "free"
     # Default usage mode for a PV user without an explicit ``billing_mode``:
     # ``plan`` (ready presets/subscription) or ``tokens`` (pay-as-you-go).
     SUBSCRIPTION_DEFAULT_BILLING_MODE: str = "plan"
