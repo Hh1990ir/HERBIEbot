@@ -19,6 +19,14 @@
 .quick-jump-item{text-align:right;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);color:#e7ecff;border-radius:10px;padding:9px 12px;cursor:pointer;font:inherit;font-size:.9rem}
 .quick-jump-item:hover{background:rgba(124,108,255,.22);border-color:rgba(124,108,255,.5)}
 .quick-jump-empty{color:#7f8ab5;padding:8px;font-size:.9rem}
+.herby-list-nav{display:none;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0;direction:rtl}
+.herby-list-nav.is-scrollable{display:flex}
+.herby-list-nav button.hln-btn{display:inline-flex;align-items:center;gap:6px;padding:7px 16px;border-radius:999px;border:1px solid rgba(124,108,255,.45);background:linear-gradient(120deg,rgba(124,108,255,.22),rgba(34,211,238,.14));color:#e4e9ff;font-family:inherit;font-weight:800;font-size:.82rem;cursor:pointer;transition:all .2s ease;box-shadow:0 4px 12px rgba(2,6,23,.35)}
+.herby-list-nav button.hln-btn:hover:not(:disabled){background:linear-gradient(120deg,rgba(124,108,255,.42),rgba(34,211,238,.26));border-color:#8da0ff;transform:translateY(-1px)}
+.herby-list-nav button.hln-btn:active:not(:disabled){transform:translateY(0) scale(.97)}
+.herby-list-nav button.hln-btn:disabled{opacity:.38;cursor:default;transform:none;box-shadow:none}
+.herby-list-nav .hln-count{font-size:.78rem;font-weight:800;color:#97a3c9;margin-right:auto}
+.herby-scroll-wrap{overflow-x:auto;max-width:100%;margin:10px 0;border-radius:12px}
 </style>
 </head>
 <body{% block body_attrs %}{% endblock %}>
@@ -152,6 +160,170 @@
   document.addEventListener('keydown', function(e){
     if(e.key==='Escape'){ panel.hidden=true; }
   });
+})();
+</script>
+<script>
+/* HERBY list navigation: every scrollable dashboard list/table/tab bar gets
+   «جلو رفتن / عقب رفتن» controls above and below the list so clipped options
+   stay reachable. Purely client-side; never changes data. */
+(function(){
+  var root=document.querySelector('.container');
+  if(!root){return;}
+  var SCROLL_RE=/(auto|scroll)/;
+  var attached=[];
+
+  function isRtl(el){return getComputedStyle(el).direction==='rtl';}
+  function canScrollX(el){return el.scrollWidth > el.clientWidth + 2;}
+  function canScrollY(el){return el.scrollHeight > el.clientHeight + 2;}
+  function isHoriz(el){
+    var cs=getComputedStyle(el);
+    return SCROLL_RE.test(cs.overflowX) && canScrollX(el);
+  }
+  function isVert(el){
+    var cs=getComputedStyle(el);
+    return SCROLL_RE.test(cs.overflowY) && canScrollY(el) && !isHoriz(el);
+  }
+  function maxScroll(el,h){return Math.max(0,(h?el.scrollWidth-el.clientWidth:el.scrollHeight-el.clientHeight));}
+  function progress(el,h){
+    var m=maxScroll(el,h); if(!m){return 0;}
+    var cur=h?Math.abs(el.scrollLeft):el.scrollTop;
+    return Math.min(1,Math.max(0,cur/m));
+  }
+  function pageInfo(el,h){
+    var total=h?el.scrollWidth:el.scrollHeight;
+    var view=h?el.clientWidth:el.clientHeight;
+    var pages=Math.max(1,Math.ceil(total/Math.max(1,view)));
+    return {pages:pages,index:Math.min(pages,Math.round(progress(el,h)*(pages-1))+1)};
+  }
+
+  function ensureWrap(table){
+    if(table.closest('.herby-scroll-wrap')||table.closest('.table-wrap')){return;}
+    var p=table.parentElement, already=false;
+    while(p && p!==root){
+      var cs=getComputedStyle(p);
+      if(SCROLL_RE.test(cs.overflowX)){already=true;break;}
+      p=p.parentElement;
+    }
+    if(already || !table.parentNode){return;}
+    var wrap=document.createElement('div');
+    wrap.className='herby-scroll-wrap';
+    table.parentNode.insertBefore(wrap,table);
+    wrap.appendChild(table);
+  }
+
+  function makeBar(el,position){
+    var bar=document.createElement('div');
+    bar.className='herby-list-nav';
+    bar.setAttribute('data-list-nav',position);
+    bar.innerHTML='<button type="button" class="hln-btn" data-hln="prev">▶ عقب رفتن</button>'+
+      '<button type="button" class="hln-btn" data-hln="next">جلو رفتن ◀</button>'+
+      '<span class="hln-count"></span>';
+    if(position==='top'){el.parentNode.insertBefore(bar,el);}
+    else{el.parentNode.insertBefore(bar,el.nextSibling);}
+    return bar;
+  }
+
+  function refresh(el){
+    var rec=el.__hln; if(!rec){return;}
+    var horiz=isHoriz(el), vert=isVert(el);
+    var active=horiz||vert;
+    var h=horiz;
+    var info=active?pageInfo(el,h):null;
+    [rec.top,rec.bottom].forEach(function(bar){
+      bar.classList.toggle('is-scrollable',active);
+      if(!active){return;}
+      var prev=bar.querySelector('[data-hln="prev"]');
+      var next=bar.querySelector('[data-hln="next"]');
+      var count=bar.querySelector('.hln-count');
+      var p=progress(el,h);
+      prev.disabled=p<=0.01;
+      next.disabled=p>=0.99;
+      prev.textContent=horiz?'▶ عقب رفتن':'▲ بالاتر';
+      next.textContent=horiz?'جلو رفتن ◀':'▼ پایین‌تر';
+      count.textContent='بخش '+info.index+' از '+info.pages;
+    });
+  }
+
+  function scrollPage(el,h,forward){
+    var step=Math.max(140,Math.round((h?el.clientWidth:el.clientHeight)*0.75));
+    var delta;
+    if(h){
+      var rtl=isRtl(el);
+      delta=forward?(rtl?-step:step):(rtl?step:-step);
+      try{el.scrollBy({left:delta,behavior:'smooth'});}catch(e){el.scrollLeft+=delta;}
+    }else{
+      delta=forward?step:-step;
+      try{el.scrollBy({top:delta,behavior:'smooth'});}catch(e){el.scrollTop+=delta;}
+    }
+  }
+
+  function attach(el){
+    if(el.__hln){refresh(el);return;}
+    var top=makeBar(el,'top');
+    var bottom=makeBar(el,'bottom');
+    el.__hln={top:top,bottom:bottom};
+    [top,bottom].forEach(function(bar){
+      bar.addEventListener('click',function(ev){
+        var b=ev.target.closest('[data-hln]');
+        if(!b||b.disabled){return;}
+        var h=isHoriz(el);
+        if(!h && !isVert(el)){return;}
+        scrollPage(el,h,b.getAttribute('data-hln')==='next');
+        refresh(el);
+        setTimeout(function(){refresh(el);},120);
+        setTimeout(function(){refresh(el);},420);
+      });
+    });
+    el.addEventListener('scroll',function(){refresh(el);},{passive:true});
+    if(window.ResizeObserver){
+      try{new ResizeObserver(function(){refresh(el);}).observe(el);}catch(e){}
+    }
+    attached.push(el);
+    refresh(el);
+  }
+
+  function scan(){
+    root.querySelectorAll('table').forEach(function(tbl){
+      if(tbl.closest('.herby-list-nav')){return;}
+      ensureWrap(tbl);
+    });
+    root.querySelectorAll('.table-wrap, .herby-scroll-wrap, .tabs, .bridge-dialogs').forEach(attach);
+    root.querySelectorAll('div,section,ul,ol').forEach(function(el){
+      if(el.__hln || el.closest('.herby-list-nav') || el.closest('#quickJumpPanel')){return;}
+      if(el.classList.contains('chat-box') || el.classList.contains('quick-jump-panel')){return;}
+      var cs=getComputedStyle(el);
+      if(!SCROLL_RE.test(cs.overflowX) && !SCROLL_RE.test(cs.overflowY)){return;}
+      attach(el);
+    });
+  }
+
+  var scanTimer=null;
+  function scheduleScan(){
+    if(scanTimer){return;}
+    scanTimer=setTimeout(function(){scanTimer=null;scan();},140);
+  }
+
+  if(document.readyState==='loading'){document.addEventListener('DOMContentLoaded',scan);}
+  else{scan();}
+  setTimeout(scan,300);
+  if(window.MutationObserver){
+    try{
+      new MutationObserver(function(muts){
+        var relevant=false;
+        for(var i=0;i<muts.length;i++){
+          var t=muts[i].target;
+          if(t && t.closest && t.closest('.herby-list-nav')){continue;}
+          if(muts[i].type==='childList'){relevant=true;break;}
+        }
+        if(relevant){scheduleScan();}
+      }).observe(root,{childList:true,subtree:true});
+    }catch(e){}
+  }
+  window.addEventListener('resize',function(){
+    attached.forEach(function(el){try{refresh(el);}catch(e){}});
+  });
+  document.addEventListener('toggle',function(){setTimeout(function(){attached.forEach(function(el){try{refresh(el);}catch(e){}});},80);},true);
+  window.__herbyRefreshListNav=function(){scan();attached.forEach(function(el){try{refresh(el);}catch(e){}});};
 })();
 </script>
 {% endif %}
