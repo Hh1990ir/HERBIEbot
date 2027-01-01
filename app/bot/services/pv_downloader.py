@@ -135,6 +135,94 @@ KIND_OPTIONS: List[Tuple[str, str]] = [
 ]
 KIND_KEYS = [key for key, _ in KIND_OPTIONS]
 
+# Send strategy (the requested "send all at once" vs "send each post as soon as
+# it is downloaded" choice).  "all_first" downloads every post/part first and
+# then uploads one by one; "stream" queues each post for upload the moment its
+# own download finishes (no waiting for the other posts).  Split (multi-part)
+# posts always behave like "all_first": every part must exist before the post
+# can be sent, so a split post is never streamed part-by-part.
+SEND_STRATEGY_ALL_FIRST = "all_first"
+SEND_STRATEGY_STREAM = "stream"
+SEND_STRATEGY_OPTIONS: List[Tuple[str, str]] = [
+    ("all_first", "📦 ارسال همه یک‌جا (اول دانلود همهٔ پست‌ها، بعد ارسال دونه‌به‌دونه)"),
+    ("stream", "⚡ ارسال فوری (هر پست به‌محض دانلود شدن، برای ارسال صف شود)"),
+]
+SEND_STRATEGY_KEYS = [key for key, _ in SEND_STRATEGY_OPTIONS]
+
+
+def normalize_send_strategy(value: Any) -> Optional[str]:
+    """Map a raw value to a valid strategy key (None when unrecognised)."""
+
+    raw = str(value or "").strip().casefold()
+    if not raw:
+        return None
+    if raw in SEND_STRATEGY_KEYS:
+        return raw
+    if raw in {"1", "۱"} or "یک‌جا" in raw or "یکجا" in raw or "all" in raw or "همه" in raw:
+        return SEND_STRATEGY_ALL_FIRST
+    if raw in {"2", "۲"} or "فوری" in raw or "stream" in raw or "دونه" in raw:
+        return SEND_STRATEGY_STREAM
+    return None
+
+
+def send_strategy_settings_path() -> Path:
+    """Dashboard-set strategy default (stored next to the downloads folder)."""
+
+    root = Path(str(settings.PV_DOWNLOAD_DIR or "data/media/pv_downloads")).expanduser()
+    return root.parent / "pv_downloader_settings.json"
+
+
+def send_strategy_default() -> str:
+    """The effective default strategy: dashboard override, else env config."""
+
+    try:
+        path = send_strategy_settings_path()
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                value = normalize_send_strategy(data.get("send_strategy"))
+                if value:
+                    return value
+    except Exception:  # pragma: no cover - corrupt file guard
+        logger.warning("could not read downloader strategy settings", exc_info=True)
+    env_value = normalize_send_strategy(getattr(settings, "PV_DOWNLOAD_SEND_STRATEGY", ""))
+    return env_value or SEND_STRATEGY_ALL_FIRST
+
+
+def set_send_strategy_default(value: Any) -> Dict[str, Any]:
+    """Persist the dashboard-chosen default strategy (real file write)."""
+
+    strategy = normalize_send_strategy(value)
+    if not strategy:
+        return {"ok": False, "message": "استراتژی ارسال معتبر نیست؛ «all_first» یا «stream»."}
+    path = send_strategy_settings_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data: Dict[str, Any] = {}
+        if path.is_file():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+                if isinstance(loaded, dict):
+                    data = loaded
+            except Exception:
+                data = {}
+        data["send_strategy"] = strategy
+        path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+    except OSError as exc:  # pragma: no cover - disk guard
+        return {"ok": False, "message": f"ذخیرهٔ استراتژی ارسال ناموفق بود: {exc}"}
+    return {"ok": True, "send_strategy": strategy, "path": str(path)}
+
+
+def request_send_strategy(request: Any) -> str:
+    """The strategy for one request: its stored choice, else the default."""
+
+    entries = getattr(request, "entries", None)
+    if isinstance(entries, dict):
+        value = normalize_send_strategy(entries.get("send_strategy"))
+        if value:
+            return value
+    return send_strategy_default()
+
 # Supported platforms for the downloader.  Instagram support is **disabled**
 # for now (the requested removal): its option is gone from the picker and any
 # Instagram link is answered honestly as unsupported.  ``detect_platform`` and
@@ -357,6 +445,8 @@ def tool_status() -> Dict[str, Any]:
         "max_height": int(settings.PV_DOWNLOAD_MAX_HEIGHT or 1080),
         "concurrency": int(settings.PV_DOWNLOAD_CONCURRENCY or 0),
         "concurrency_unlimited": int(settings.PV_DOWNLOAD_CONCURRENCY or 0) <= 0,
+        "send_strategy": send_strategy_default(),
+        "send_strategy_options": [dict(key=k, label=v) for k, v in SEND_STRATEGY_OPTIONS],
         "part_max_mb": int(settings.PV_DOWNLOAD_PART_MAX_MB or 20),
         "js_runtime": js_runtime_path(),
         "ejs_available": ejs_available(),
@@ -3409,6 +3499,12 @@ async def process_download_queue(
         part_mode = str((request.entries or {}).get("part_mode") or "auto")
         part_minutes = (request.entries or {}).get("part_minutes")
         part_mb = (request.entries or {}).get("part_mb")
+        # Send strategy (the requested choice): "all_first" waits until every
+        # post is downloaded before the first upload; "stream" queues each post
+        # for upload the moment its own download finishes.  Split posts always
+        # keep "all_first" semantics (the split below already produced every
+        # part before the post can enter the send chain).
+        strategy = request_send_strategy(request)
         requested_h = requested_height(request.quality or "best", max_height=max_height)
         under_quality: List[Tuple[str, int, int]] = []
         for item in items:
@@ -3572,11 +3668,11 @@ async def process_download_queue(
                     duration=item.duration_seconds,
                     size=item.size_bytes,
                 )
-                # Download-first (the requested flow): every post of the request
-                # is downloaded (and split) BEFORE anything is uploaded.  Only
-                # the per-part records (with their final captions) are built and
-                # stored here; the sequential send phase queues the first part
-                # of the leading post once ALL posts are downloaded.
+                # Per-part records (with their final captions) are built and
+                # stored here.  Under "all_first" the sequential send phase
+                # queues the first part of the leading post only once ALL posts
+                # are downloaded; under "stream" the post is queued right away
+                # (see below) while the other posts keep downloading.
                 records = _part_records(
                     parts_payload, base_caption, tag=tag_text, gap=tag_gap,
                     part_gap=part_gap,
@@ -3594,15 +3690,27 @@ async def process_download_queue(
                 item.status = "downloaded"
                 item.error = None
                 await db.commit()
+                # "stream" strategy (the requested choice): queue this post for
+                # upload immediately — without waiting for the other posts to
+                # finish downloading.  The send chain still uploads strictly one
+                # post at a time and keeps positional order; a split post only
+                # reaches this point after every one of its parts exists, so
+                # multi-part posts always behave like mode 1 ("all parts first").
+                if strategy == SEND_STRATEGY_STREAM and await _advance_send_chain(
+                    db, request
+                ):
+                    stats["queued"] += 1
             # A cancel may have arrived since the file landed; a cancelled item
             # is simply skipped (nothing was queued for it).
             if await _item_is_cancelled(db, item):
                 continue
         # ---- Sequential send phase ------------------------------------------
-        # The requested flow: first EVERY post of the request is downloaded,
-        # then they are uploaded one by one.  The next post (or part) is queued
-        # only after the previous one was really uploaded (a real bridge
-        # ``ok=true`` result) or ended (failed/cancelled).
+        # Uploads are always strictly one post at a time: the next post (or
+        # part) is queued only after the previous one was really uploaded (a
+        # real bridge ``ok=true`` result) or ended (failed/cancelled).  Under
+        # "all_first" the first upload waits until EVERY post is downloaded;
+        # under "stream" each post was already queued above the moment its own
+        # download finished, so this final pass only advances the chain once.
         def _still_downloading(it: PvDownloadItem) -> bool:
             st = str(it.status or "")
             if st in ("pending", "downloading"):

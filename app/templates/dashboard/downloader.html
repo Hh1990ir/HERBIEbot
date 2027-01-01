@@ -36,6 +36,7 @@
       await pvLoadPresets();
       await pvLoadCookies();
       await pvLoadPlugins();
+      await pvLoadStrategy();
       pvShow("✅ اطلاعات دانلودر به‌روزرسانی شد.", "ok");
     } catch (err) {
       pvShow("❌ " + err.message, "err");

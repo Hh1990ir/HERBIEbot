@@ -37,6 +37,7 @@ _SETTINGS_KEYS = (
     "header",
     "destination",
     "tag",
+    "send_strategy",
 )
 
 

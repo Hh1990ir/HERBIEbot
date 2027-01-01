@@ -93,6 +93,7 @@ PV_MENU_STATUSES = (
     "awaiting_destination_link",
     "awaiting_tag",
     "awaiting_tag_gap",
+    "awaiting_send_strategy",
 )
 # Request states where a download is actually running or waiting to send; the
 # user can still cancel the whole request or a single numbered item here.
@@ -1388,7 +1389,9 @@ def _download_intro_text() -> str:
         "«دانلود موضوع \"داستان‌های ترسناک\"»)؛ فوراً در یوتیوب جست‌وجو می‌کنم، بعد "
         "نوع (شورت/بلند) و ترتیب نتایج (پربازدید/پربازدید لایک/جدیدترین) و بازهٔ "
         "نتایج را می‌پرسم، سپس فهرست را نشانت می‌دهم.\n"
-        "سپس کیفیت، نسبت شورت، تقسیم پارت، کپشن و مقصد را می‌پرسم. "
+        "سپس کیفیت، نسبت شورت، تقسیم پارت، کپشن، مقصد و در پایان **روش ارسال** "
+        "(۱) ارسال همهٔ پست‌ها یک‌جا — اول دانلود همه، بعد ارسال دونه‌به‌دونه، یا "
+        "(۲) ارسال فوری — هر پست به‌محض دانلود شدن ارسال شود) را می‌پرسم. "
         "💡 اگر می‌خواهی همهٔ گزینه‌های فعال را یک‌جا پر کنی، همین اول کلمهٔ «فرم» را بفرست "
         "تا حالت لیستی/فرمی باز شود (گزینه‌های غیرفعالِ حساب تو در فرم نمایش داده نمی‌شود).\n"
         "(دانلود اینستاگرام فعلاً غیرفعال است.)"
@@ -1839,6 +1842,36 @@ def _resolve_blank_lines(text: str) -> Optional[int]:
     return None
 
 
+def _send_strategy_menu_text() -> str:
+    """The requested send-strategy question (asked at the end of the form)."""
+
+    default = pv_downloader.send_strategy_default()
+    lines = [
+        "🚚 روش ارسال پست‌ها را انتخاب کن:",
+        "",
+    ]
+    for index, (key, label) in enumerate(pv_downloader.SEND_STRATEGY_OPTIONS, start=1):
+        note = " (پیش‌فرض)" if key == default else ""
+        lines.append(f"{index}) {label}{note}")
+    lines.append("")
+    lines.append(
+        "در حالت «فوری»، هر پستی که دانلود شود بی‌درنگ برای ارسال صف می‌شود "
+        "(بدون صبر برای پایان دانلود بقیهٔ پست‌ها). پست‌های پارت‌بندی‌شده همیشه "
+        "«همه یک‌جا» می‌مانند تا همهٔ پارت‌ها کامل دانلود شوند. "
+        "برای پیش‌فرض «رد کردن» و برای لغو «لغو» را بفرست."
+    )
+    return "\n".join(lines)
+
+
+def _resolve_send_strategy(text: str) -> Optional[str]:
+    """Map the user's answer to a send-strategy key (None when unrecognised)."""
+
+    matched = _match_option(text, pv_downloader.SEND_STRATEGY_OPTIONS)
+    if matched:
+        return matched
+    return pv_downloader.normalize_send_strategy(text)
+
+
 _YES_WORDS = {"1", "۱", "بله", "اره", "آره", "بلی", "yes", "y", "true", "بعد", "باشه"}
 _NO_WORDS = {"2", "۲", "نه", "خیر", "no", "n", "false", "نمیخوام", "نمی‌خواهم"}
 _SKIP_WORDS = {
@@ -2284,6 +2317,12 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
             "هر پست بزرگ‌تر از این حد **به‌صورت اجباری** به چند پارت تقسیم و پشت‌سرهم ارسال "
             "می‌شود. برای ویدیوهای بلند، در فرم می‌پرسم که پارت‌ها بر اساس چند «دقیقه» یا چند "
             "«مگ» باشد (یا «خودکار») و هر پارت همیشه زیر سقف ۲۰ مگ نگه داشته می‌شود."
+        )
+        lines.append(
+            "۶) 🚚 روش ارسال: در پایان فرم می‌پرسم پست‌ها را «یک‌جا» بفرستم (اول دانلود همهٔ "
+            "پست‌ها، بعد ارسال دونه‌به‌دونه) یا «فوری» (هر پست به‌محض دانلود شدن، برای ارسال "
+            "صف شود — مناسب پست عجله‌ای). پست‌های پارت‌بندی‌شده همیشه حالت «یک‌جا» را دارند "
+            "تا همهٔ پارت‌ها کامل دانلود شوند."
         )
     else:
         lines.append("۲) 🎬 دانلود ویدیو: در حال حاضر غیرفعال است.")
@@ -2869,6 +2908,9 @@ def _apply_download_profile(
         value = data.get(key)
         if value not in (None, ""):
             request.entries[key] = value
+    strategy = pv_downloader.normalize_send_strategy(data.get("send_strategy"))
+    if strategy:
+        request.entries["send_strategy"] = strategy
     if "header" in data:
         request.entries["header"] = bool(data["header"])
     dest = data.get("destination")
@@ -3150,6 +3192,9 @@ _FORM_KEY_ALIASES = {
     "مقصد": "destination", "مخزن": "destination", "destination": "destination",
     "تگ": "tag", "tag": "tag",
     "فاصله تگ": "tag_gap", "tag_gap": "tag_gap",
+    "استراتژی": "strategy", "استراتژی ارسال": "strategy",
+    "روش ارسال": "strategy", "روش": "strategy",
+    "strategy": "strategy", "send_strategy": "strategy",
 }
 
 
@@ -3188,6 +3233,7 @@ def _download_form_field_rows(
         "awaiting_destination_link": 11,
         "awaiting_tag": 12,
         "awaiting_tag_gap": 13,
+        "awaiting_send_strategy": 14,
     }
     current = order.get(status, 0)
     rows: List[Tuple[str, str, str]] = []
@@ -3228,6 +3274,8 @@ def _download_form_field_rows(
         rows.append(("تگ", "متن تگ زیر کپشن", "متن تگ یا بدون تگ"))
     if feats.get("header_tag", True) and current <= 13:
         rows.append(("فاصله تگ", "خط خالی بین کپشن و تگ (0 تا 3)", "1"))
+    if current <= 14:
+        rows.append(("استراتژی", "روش ارسال (پایان فرم)", "همه یک‌جا / فوری"))
     return rows
 
 
@@ -3348,6 +3396,8 @@ async def _handle_download_menu_step(
             return (_tag_menu_text(), "download_tag_menu")
         if status == "awaiting_tag_gap":
             return (_tag_gap_menu_text(), "download_tag_gap_menu")
+        if status == "awaiting_send_strategy":
+            return (_send_strategy_menu_text(), "download_send_strategy_menu")
         return None
 
     if _is_back(text):
@@ -3398,6 +3448,8 @@ async def _handle_download_menu_step(
             "awaiting_header": values.get("header") or "نه",
             "awaiting_tag": values.get("tag") or "بدون تگ",
             "awaiting_tag_gap": values.get("tag_gap") or "1",
+            "awaiting_send_strategy": values.get("strategy")
+            or pv_downloader.send_strategy_default(),
         }
         dest_val = values.get("destination")
         dest_no = _normalize_persian(dest_val or "").casefold() in {
@@ -3446,10 +3498,18 @@ async def _handle_download_menu_step(
 
     def _goto_tag() -> Tuple[str, str]:
         if not feats.get("header_tag", True):
-            return _commit_items()
+            return _goto_send_strategy()
         _record_stage(request)
         request.status = "awaiting_tag"
         return (_tag_menu_text(), "download_tag_menu")
+
+    def _goto_send_strategy() -> Tuple[str, str]:
+        # The requested behaviour: before anything starts, Herby asks the user
+        # how the posts should be sent ("all at once" vs "each one as soon as
+        # it is downloaded"), so an urgent post never waits for the whole queue.
+        _record_stage(request)
+        request.status = "awaiting_send_strategy"
+        return (_send_strategy_menu_text(), "download_send_strategy_menu")
 
     def _goto_destination() -> Tuple[str, str]:
         if not feats.get("destination", True) or not addons.get("repo_post", True):
@@ -3898,7 +3958,7 @@ async def _handle_download_menu_step(
         if not tag:
             # No tag -> nothing to space, so skip the gap question.
             request.entries["tag_gap"] = 2
-            return _commit_items()
+            return _goto_send_strategy()
         # The spacing between caption and tag is always chosen by the user.
         _record_stage(request)
         request.status = "awaiting_tag_gap"
@@ -3912,6 +3972,19 @@ async def _handle_download_menu_step(
             )
         request.entries = dict(request.entries or {})
         request.entries["tag_gap"] = blank + 1
+        return _goto_send_strategy()
+    if request.status == "awaiting_send_strategy":
+        strategy = _resolve_send_strategy(text)
+        if not strategy and _is_skip(text):
+            strategy = pv_downloader.send_strategy_default()
+        if not strategy:
+            return (
+                "یکی از دو گزینهٔ منو را بفرست (۱ = همه یک‌جا، ۲ = فوری) یا «رد کردن» "
+                "برای پیش‌فرض. برای لغو «لغو».",
+                "download_send_strategy_invalid",
+            )
+        request.entries = dict(request.entries or {})
+        request.entries["send_strategy"] = strategy
         return _commit_items()
     return ("این درخواست قابل ادامه نیست؛ دوباره لینک را بفرست.", "download_menu_unknown")
 
@@ -3934,6 +4007,7 @@ _DOWNLOAD_MENU_INVALID_INTENTS = frozenset({
     "download_header_invalid",
     "download_destination_invalid",
     "download_tag_gap_invalid",
+    "download_send_strategy_invalid",
 })
 _DOWNLOAD_MENU_MAX_INVALID = 3
 _ESCAPE_HINT = "برای خروج از فرم «لغو» را بفرست."

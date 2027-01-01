@@ -913,11 +913,18 @@ def test_pv_downloader_menu_flow_and_queue(tmp_path, monkeypatch, db_factory):
             await db.commit()
             assert intent == "download_tag_menu" and req.status == "awaiting_tag"
 
-            # 6) no tag -> downloads start
+            # 6) no tag -> the send-strategy question (the new final step)
             reply, intent = await pv._handle_download_menu(db, contact, req, "بدون تگ")
+            await db.commit()
+            assert intent == "download_send_strategy_menu"
+            assert req.status == "awaiting_send_strategy"
+
+            # 6b) "all at once" -> downloads start
+            reply, intent = await pv._handle_download_menu(db, contact, req, "1")
             await db.commit()
             assert intent == "download_started"
             assert req.status == "downloading" and req.caption_lang == "fa"
+            assert (req.entries or {}).get("send_strategy") == "all_first"
 
             from sqlalchemy import select as _select
             from app.models.private_chat import PvDownloadItem
@@ -1240,6 +1247,8 @@ def test_pv_download_destination_flow(tmp_path, monkeypatch, db_factory):
             assert intent == "download_tag_menu"
             assert (req.entries or {}).get("destination", {}).get("peer_id") == "-100500"
             _, intent = await pv._handle_download_menu(db, contact, req, "بدون تگ")
+            assert intent == "download_send_strategy_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "1")
             assert intent == "download_started"
             await db.commit()
 
@@ -1933,7 +1942,10 @@ def test_pv_download_long_parts_flow_and_reconcile(tmp_path, monkeypatch, db_fac
             _, intent = await pv._handle_download_menu(db, contact, req, "نه")  # this PV
             assert intent == "download_tag_menu"
             _, intent = await pv._handle_download_menu(db, contact, req, "بدون تگ")
+            assert intent == "download_send_strategy_menu"
+            _, intent = await pv._handle_download_menu(db, contact, req, "2")  # فوری
             assert intent == "download_started"
+            assert (req.entries or {}).get("send_strategy") == "stream"
             await db.commit()
 
             # Worker splits the oversized file and queues one file per part.
@@ -3618,6 +3630,8 @@ def test_pv_done_message_only_after_all_sent(tmp_path, monkeypatch, db_factory):
             await pv._handle_download_menu(db, contact, req, "نه")  # no header
             await pv._handle_download_menu(db, contact, req, "نه")  # no destination
             await pv._handle_download_menu(db, contact, req, "بدون تگ")
+            # The final send-strategy question, then the download starts.
+            await pv._handle_download_menu(db, contact, req, "1")
             await db.commit()
             assert req.status == "downloading"
 

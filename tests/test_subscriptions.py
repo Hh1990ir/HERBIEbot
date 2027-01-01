@@ -393,7 +393,11 @@ def test_pv_free_plan_skips_optional_steps(tmp_path, monkeypatch, db_factory):
             # The chosen post is a Short, so the ratio (Section 3) is asked first.
             assert intent == "download_ratio_menu"
             reply, intent = await pv._handle_download_menu(db, contact, req, "1")
-            # With caption_style none, free skips lang/header/dest and starts.
+            # With caption_style none, free skips lang/header/dest and reaches
+            # the final send-strategy question.
+            assert intent == "download_send_strategy_menu"
+            reply, intent = await pv._handle_download_menu(db, contact, req, "رد کردن")
+            # «رد کردن» keeps the dashboard/env default strategy.
             assert intent == "download_started"
             assert req.status == "downloading"
             # The chosen ratio (نسبت اصلی) is stored on the request.

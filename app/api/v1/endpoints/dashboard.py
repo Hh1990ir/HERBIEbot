@@ -105,6 +105,7 @@ from app.schemas.chatbot import (
     PvCannedMessageCreate,
     PvCannedMessageUpdate,
     PvCookiesUpload,
+    PvDownloaderSettingsUpdate,
     PvDownloadLimitUpdate,
     PvDownloadPresetCreate,
     PvDownloadPresetUpdate,
@@ -3846,6 +3847,61 @@ async def api_private_cookies_upload(
         "lines": result.get("lines"),
         "sha": result.get("sha"),
     }
+
+
+# ---------------------------------------------------------------------------
+# Downloader send strategy (dashboard-set default)
+# ---------------------------------------------------------------------------
+
+
+@router.get(
+    "/api/private/downloader/settings",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_downloader_settings(request: Request):
+    """The downloader's default send strategy + the two available modes."""
+
+    _require_global_pv(request)
+    return {
+        "ok": True,
+        "send_strategy": pv_downloader.send_strategy_default(),
+        "options": [
+            {"key": key, "label": label}
+            for key, label in pv_downloader.SEND_STRATEGY_OPTIONS
+        ],
+        "note": (
+            "پیش‌فرض برای درخواست‌های جدید؛ در چت، هربی در پایان فرم دانلود این را از "
+            "کاربر می‌پرسد. پست‌های پارت‌بندی‌شده همیشه «همه یک‌جا» می‌مانند."
+        ),
+    }
+
+
+@router.post(
+    "/api/private/downloader/settings",
+    dependencies=[Depends(verify_dashboard_secret)],
+)
+async def api_private_downloader_settings_update(
+    request: Request,
+    payload: PvDownloaderSettingsUpdate,
+    db: AsyncSession = Depends(get_db),
+):
+    """Persist the dashboard-chosen default send strategy (real file write)."""
+
+    principal = _require_global_pv(request)
+    result = pv_downloader.set_send_strategy_default(payload.send_strategy or "")
+    if not result.get("ok"):
+        raise HTTPException(
+            status_code=400, detail=result.get("message") or "ثبت استراتژی ارسال ناموفق بود."
+        )
+    await audit_event(
+        db,
+        "private.downloader_settings_updated",
+        actor=principal,
+        detail={"send_strategy": result.get("send_strategy")},
+        source="dashboard_private",
+    )
+    await db.commit()
+    return {"ok": True, "send_strategy": result.get("send_strategy")}
 
 
 # ---------------------------------------------------------------------------

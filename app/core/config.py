@@ -224,6 +224,15 @@ class Settings(BaseSettings):
     # request, the default); a positive number caps how many request lanes run at
     # the same time.  Items inside one request stay ordered.
     PV_DOWNLOAD_CONCURRENCY: int = Field(0, ge=0, le=200)
+    # Download send strategy (the requested "send all at once" vs "send each
+    # post as soon as it is downloaded" choice).  "all_first" (default) = every
+    # post/part is downloaded first, then uploaded one by one; "stream" = each
+    # post is queued for upload the moment its own download finishes (no waiting
+    # for the other posts to finish downloading).  Split (multi-part) posts
+    # always use "all_first" — every part must exist before the post is sent.
+    # The per-request chat question overrides this default; the dashboard can
+    # change it (stored next to the downloads, no env restart needed).
+    PV_DOWNLOAD_SEND_STRATEGY: str = Field("all_first")
     # The PV webhook answers the bridge within this many seconds.  When a step is
     # slow (e.g. a channel-link probe/enumeration that takes minutes) the webhook
     # returns an immediate acknowledgement and the real reply is queued to the

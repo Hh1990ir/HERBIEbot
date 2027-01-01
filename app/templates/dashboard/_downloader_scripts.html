@@ -312,6 +312,31 @@
     } catch (err) { /* keep old */ }
   }
 
+  /* Send strategy (dashboard default for new download requests) */
+  async function pvLoadStrategy() {
+    try {
+      var data = await readJson(await apiFetch("/api/private/downloader/settings"));
+      var sel = $("pvSendStrategy");
+      if (sel && data && data.send_strategy) sel.value = data.send_strategy;
+    } catch (err) { /* keep old */ }
+  }
+
+  async function pvSaveStrategy(btn) {
+    if (btn) btn.disabled = true;
+    try {
+      var sel = $("pvSendStrategy");
+      var data = await readJson(await apiFetch("/api/private/downloader/settings", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ send_strategy: sel ? sel.value : "all_first" }),
+      }));
+      pvShow("✅ استراتژی ارسال ذخیره شد: " + (data.send_strategy || ""), "ok");
+      await pvLoadStrategy();
+    } catch (err) {
+      pvShow("❌ " + err.message, "err");
+    } finally { if (btn) btn.disabled = false; }
+  }
+
   function dlRenderAll(data) {
     if (!data) return;
     DL_INITIAL = data;
@@ -616,4 +641,5 @@
   pvLoadPresets();
   pvLoadCookies();
   pvLoadPlugins();
+  pvLoadStrategy();
 </script>

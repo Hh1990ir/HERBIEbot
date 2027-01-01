@@ -5,6 +5,30 @@
   <div id="pvDownloaderStatus" class="muted" style="font-size:0.85rem;">در حال بررسی…</div>
 </div>
 
+<!-- Download send strategy -->
+<div class="card" data-jump="🚚 استراتژی ارسال">
+  <h2>🚚 استراتژی ارسال دانلودر</h2>
+  <p class="muted">
+    حالت پیش‌فرض ارسال برای درخواست‌های جدید دانلود. در چت، هربی در پایان فرم دانلود
+    این را از کاربر می‌پرسد (مثلاً برای پست فوری)؛ انتخاب کاربر بر این پیش‌فرض اولویت دارد.
+  </p>
+  <div class="form-row" style="flex-wrap:wrap;gap:10px;align-items:flex-end;">
+    <div class="field" style="flex:2;min-width:260px;">
+      <label for="pvSendStrategy">حالت پیش‌فرض</label>
+      <select id="pvSendStrategy">
+        <option value="all_first">۱) 📦 ارسال همه یک‌جا — اول دانلود همهٔ پست‌ها/پارت‌ها، بعد ارسال دونه‌به‌دونه</option>
+        <option value="stream">۲) ⚡ ارسال فوری — هر پست به‌محض دانلود شدن، برای ارسال صف شود (بدون صبر برای بقیه)</option>
+      </select>
+    </div>
+    <button type="button" class="btn" style="align-self:flex-end;" onclick="pvSaveStrategy(this)">💾 ذخیرهٔ استراتژی</button>
+  </div>
+  <p class="muted" style="margin-top:8px;">
+    ⚠️ پست‌های پارت‌بندی‌شده (ویدیوی بزرگ‌تر از سقف ایتا) همیشه حالت «همه یک‌جا» را دارند:
+    اول همهٔ پارت‌ها دانلود و تقسیم می‌شوند، بعد پشت‌سرهم ارسال می‌شوند. ارسال همیشه
+    دونه‌به‌دونه و فقط با نتیجهٔ واقعی پل تأیید می‌شود.
+  </p>
+</div>
+
 <!-- Download queue management -->
 <div class="card" id="pvQueueCard" data-jump="🎛 مدیریت صف دانلود">
   <h2>🎛 مدیریت صف دانلود</h2>
@@ -33,6 +57,7 @@
         <option value="awaiting_header">منتظر پیام لینک</option>
         <option value="awaiting_destination">منتظر مقصد</option>
         <option value="awaiting_tag">منتظر تگ</option>
+        <option value="awaiting_send_strategy">منتظر روش ارسال</option>
         <option value="downloading">در حال دانلود</option>
         <option value="queued">در صف ارسال</option>
         <option value="failed">ناموفق</option>

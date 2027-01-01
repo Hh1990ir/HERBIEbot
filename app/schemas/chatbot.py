@@ -214,6 +214,17 @@ class PvCookiesUpload(BaseModel):
     content: str = Field(..., min_length=1, max_length=2_000_000)
 
 
+class PvDownloaderSettingsUpdate(BaseModel):
+    """Dashboard-set downloader default send strategy.
+
+    ``send_strategy`` is either ``all_first`` (download every post first, then
+    upload one by one) or ``stream`` (upload each post the moment its own
+    download finishes).  Split posts always behave like ``all_first``.
+    """
+
+    send_strategy: Optional[str] = Field(default=None, max_length=40)
+
+
 class PvPotProviderUpdate(BaseModel):
     """Set the bgutil PO-token provider URL and/or script path (plugin config).
 
