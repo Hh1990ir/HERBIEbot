@@ -26,6 +26,7 @@ from app.bot.services.ai.context import (  # noqa: F401
     memory_notes,
     save_history,
 )
+from app.bot.services.ai.engine import safe_chat
 from app.bot.services.ai.identity import IDENTITY_PROMPT
 from app.bot.services.ai.style import (
     ANTI_REFUSAL_PROMPT,
@@ -84,7 +85,9 @@ async def run_agent(
 
     async def _plain_fallback(reason: str = "tools_unavailable") -> AgentResult:
         if hasattr(gateway, "chat"):
-            reply = await gateway.chat(messages)
+            # ``safe_chat`` masks any engine failure so a raw Ollama error is
+            # never sent into the group.
+            reply = await safe_chat(gateway, messages)
         else:  # pragma: no cover - defensive
             reply = "هوش مصنوعی در دسترس نیست."
         return AgentResult(

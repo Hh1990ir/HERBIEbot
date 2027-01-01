@@ -16,6 +16,7 @@ from typing import Any, Dict, List, Optional, Tuple
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.bot.services.ai.engine import safe_chat
 from app.bot.services.feature_settings import get_feature_settings, update_feature_settings
 from app.core.operations import record_error, record_operation
 from app.models.group import GroupConfig
@@ -440,7 +441,10 @@ async def create_ai_poem(
             "فقط متن شعر را برگردان."
         )
         prompt = f"سبک: {style_clean}\nموضوع: {subject}\nحداکثر ۸ بیت یا ۴ بند کوتاه."
-        text = await gateway.chat(
+        # ``safe_chat`` masks any engine failure so a raw Ollama error is never
+        # sent to the user as (or inside) the generated poem.
+        text = await safe_chat(
+            gateway,
             messages=[{"role": "system", "content": system}, {"role": "user", "content": prompt}],
             temperature=0.9,
             max_tokens=500,

@@ -2665,6 +2665,11 @@ async def generate_caption(
     except Exception as exc:  # pragma: no cover - provider guard
         logger.warning("Caption generation failed: %s", exc)
         return ""
+    if getattr(engine, "last_chat_failed", False):
+        # The engine could not be reached: never put its error text in the
+        # caption.  Degrade gracefully to a caption-less post.
+        logger.warning("Caption generation unavailable; sending without a caption")
+        return ""
     value = " ".join(str(reply or "").split()).strip().strip("\"'«»“”")
     limit = max(10, int(settings.PRIVATE_CHAT_MAX_CAPTION_CHARS or 1000))
     return value[:limit].strip()

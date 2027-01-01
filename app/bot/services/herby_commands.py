@@ -36,7 +36,7 @@ from app.bot.services.locks import (
     group_profile_from_locks,
     lock_label,
 )
-from app.bot.services.ai import OllamaEngine, build_messages
+from app.bot.services.ai import OllamaEngine, build_messages, safe_chat
 from app.bot.services.ai.identity import IDENTITY_PROMPT, creator_guard_reply
 from app.bot.services.welcome import (
     build_welcome_context,
@@ -514,7 +514,9 @@ async def _ai_reply(
         system += f"\nنام گروه فعلی: «{group.title}»."
 
     messages = build_messages(system, history, text, reply_to)
-    return await ollama.chat(messages)
+    # ``safe_chat`` masks any engine failure (timeout/unreachable/HTTP error)
+    # so a raw Ollama error is never sent into the group.
+    return await safe_chat(ollama, messages)
 
 
 def _is_rules_write_request(text: str) -> bool:

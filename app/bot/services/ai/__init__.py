@@ -12,10 +12,12 @@ from app.bot.services.ai.context import (
     save_history,
 )
 from app.bot.services.ai.engine import (
+    AI_BUSY_REPLY,
     AIUnavailable,
     CompletionResult,
     OllamaEngine,
     model_supports_thinking,
+    safe_chat,
 )
 from app.bot.services.ai.identity import (
     CREATOR_NAME_FA,
@@ -27,6 +29,7 @@ from app.bot.services.ai.identity import (
 from app.bot.services.ai.tools import TOOL_DEFINITIONS, execute_tool
 
 __all__ = [
+    "AI_BUSY_REPLY",
     "AIUnavailable",
     "CREATOR_NAME_FA",
     "CompletionResult",
@@ -41,5 +44,6 @@ __all__ = [
     "load_history",
     "mentions_creator",
     "model_supports_thinking",
+    "safe_chat",
     "save_history",
 ]

@@ -148,6 +148,10 @@ class OllamaEngine:
         self._client: Optional[httpx.AsyncClient] = None
         self.last_provider: Optional[str] = None
         self.last_model: Optional[str] = None
+        # Set when the most recent :meth:`chat` call could not reach the model
+        # (timeout/unreachable/HTTP error/invalid payload).  User-facing surfaces
+        # check this to mask the technical message instead of sending it.
+        self.last_chat_failed: bool = False
 
     @property
     def has_providers(self) -> bool:
@@ -359,6 +363,7 @@ class OllamaEngine:
     ) -> str:
         self.last_provider = None
         self.last_model = None
+        self.last_chat_failed = False
         if not self.enabled:
             return self._disabled_message()
         payload = self.build_chat_payload(
@@ -369,16 +374,25 @@ class OllamaEngine:
         try:
             data = await self._post_chat(payload)
         except AIUnavailable as exc:
+            # Keep the actionable message for logs/diagnostics, but flag the
+            # failure so user-facing surfaces never send it to a member.
             logger.warning("Ollama chat unavailable: %s", exc)
+            self.last_chat_failed = True
             return str(exc)
         except Exception as exc:  # pragma: no cover - defensive
             logger.error("Ollama error: %s", exc)
+            self.last_chat_failed = True
             return "متأسفانه در ارتباط با مدل محلی Ollama مشکلی پیش آمد."
         message = data.get("message") if isinstance(data.get("message"), dict) else {}
         self.last_provider = self.provider
         self.last_model = self.model
         text = _content_text(message.get("content"))
-        return text or "پاسخی از مدل دریافت نشد."
+        if not text:
+            # An empty completion is still a (silent) failure: flag it so the
+            # caller can avoid sending a blank/technical reply.
+            self.last_chat_failed = True
+            return "پاسخی از مدل دریافت نشد."
+        return text
 
     async def chat_with_tools(
         self,
@@ -435,3 +449,33 @@ class OllamaEngine:
 
 # Backward-compatible name for older imports; same unified engine.
 OllamaService = OllamaEngine
+
+
+# A calm, generic Persian reply used whenever the local model cannot be reached.
+# It never mentions Ollama or any internal error (the user-facing rule: a member
+# must never see a raw engine error).  The real reason stays in the server log.
+AI_BUSY_REPLY = (
+    "متأسفانه الان ارتباط با سرویس هوش مصنوعی برقرار نشد. 🙏\n"
+    "لطفاً چند لحظه بعد دوباره تلاش کن؛ اگر مشکل تکرار شد به سازنده گزارش بده."
+)
+
+
+async def safe_chat(
+    engine: Any,
+    messages: List[Dict[str, Any]],
+    **kwargs: Any,
+) -> str:
+    """Call ``engine.chat`` and mask any engine failure from the user.
+
+    ``OllamaEngine.chat`` returns the technical failure message (instead of
+    raising) and flags ``last_chat_failed``.  Every user-facing surface should
+    go through this helper so a timeout/unreachable/HTTP error/empty completion
+    is never sent to a member — they get :data:`AI_BUSY_REPLY` instead while the
+    real reason stays in the log and on the engine instance.
+    """
+
+    reply = await engine.chat(messages, **kwargs)
+    if getattr(engine, "last_chat_failed", False):
+        logger.warning("AI chat failed; masking the engine message for the user")
+        return AI_BUSY_REPLY
+    return reply

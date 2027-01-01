@@ -4298,16 +4298,31 @@ async def _ai_chat_reply(
                 temperature=0.3,
                 max_tokens=int(settings.AI_MAX_TOKENS or 800),
             )
+            # ``chat()`` returns the engine's technical message on failure
+            # (instead of raising).  Never send that to a member: mask it with a
+            # calm, generic Persian reply (the reason stays in the log/detail).
+            if getattr(engine, "last_chat_failed", False):
+                logger.warning("PV AI chat failed; masking the engine message")
+                reply = (
+                    "متأسفانه الان ارتباط با سرویس هوش مصنوعی برقرار نشد. 🙏\n"
+                    "لطفاً چند لحظه بعد دوباره تلاش کن؛ اگر مشکل تکرار شد به سازنده گزارش بده."
+                )
     except AIUnavailable as exc:
+        # Never send a raw/engine error to the user: log the technical reason
+        # (and keep it in the dashboard detail) but reply with a calm, generic
+        # Persian message that never mentions Ollama or any internal error.
+        logger.warning("PV AI unavailable: %s", exc)
         return (
-            f"ارتباط با هوش مصنوعی محلی برقرار نشد: {str(exc)[:250]}",
-            {"ai": False, "tool_calls": tool_trace},
+            "متأسفانه الان ارتباط با سرویس هوش مصنوعی برقرار نشد. 🙏\n"
+            "لطفاً چند لحظه بعد دوباره تلاش کن؛ اگر مشکل تکرار شد به سازنده گزارش بده.",
+            {"ai": False, "tool_calls": tool_trace, "ai_error": str(exc)[:300]},
         )
     except Exception as exc:
         logger.exception("PV AI chat failed")
         return (
-            f"پاسخ‌دهی هوش مصنوعی ناموفق بود: {str(exc)[:200]}",
-            {"ai": False, "tool_calls": tool_trace},
+            "متأسفانه در پاسخ‌دهی هوش مصنوعی مشکلی پیش آمد. 🙏\n"
+            "لطفاً چند لحظه بعد دوباره تلاش کن؛ اگر مشکل تکرار شد به سازنده گزارش بده.",
+            {"ai": False, "tool_calls": tool_trace, "ai_error": str(exc)[:300]},
         )
     reply = str(reply or "").strip()
     # Anti-refusal: if the model gave a dead-end knowledge reply (or nothing) but
