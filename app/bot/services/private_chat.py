@@ -99,6 +99,15 @@ PV_MENU_STATUSES = (
 # user can still cancel the whole request or a single numbered item here.
 PV_LIVE_STATUSES = PV_MENU_STATUSES + ("downloading", "queued")
 
+# Item 6: hint appended to every general PV chat reply (a greeting, a chat
+# start, or a question): the «کمک» command lists every feature, and any problem
+# should be reported to the creator's PV.  Command replies (help/download/…)
+# never get this footer.
+_CHAT_HELP_HINT = (
+    "💡 با دستور «کمک» می‌تونی همهٔ قابلیت‌های ربات رو ببینی.\n"
+    "📮 در صورت بروز مشکل به @HoseinChaman گزارش بده."
+)
+
 _CANCEL_WORDS = {"لغو", "انصراف", "کنسل", "لغو کن", "cancel"}
 # Words that cancel (or stop) the whole current download request.
 _CANCEL_ALL_WORDS = _CANCEL_WORDS | {
@@ -2536,8 +2545,14 @@ async def _download_preflight(
     except (TypeError, ValueError):
         plan_max_height = int(settings.PV_DOWNLOAD_MAX_HEIGHT or 1080)
     if not settings_row.downloader_enabled or not settings.PV_DOWNLOADER_ENABLED:
+        # Item 7: the download feature is not enabled for this user — point them
+        # to the owner/creator's PV to get it enabled (instead of a dead end).
         return (
-            ("قابلیت دانلود در پیوی غیرفعال است.", "downloader_disabled"),
+            (
+                "قابلیت دانلود در پیوی برای شما فعال نیست. 🔒\n"
+                "برای فعال شدن قابلیت دانلود به پیوی مالک و سازنده مراجعه کنید: @HoseinChaman",
+                "downloader_disabled",
+            ),
             plan_code, feats, plan_max_height, None,
         )
     status = pv_downloader.tool_status()
@@ -5291,6 +5306,11 @@ async def _process_private_event_inner(
                         and bool(subscriptions.pv_feature(contact, "web_search", default=True)),
                     )
                     detail.update(ai_detail)
+                    # Item 6: a greeting / chat-start / question always ends with
+                    # the «کمک» + creator-report hint (never on an AI failure or
+                    # an empty reply).
+                    if reply and ai_detail.get("ai"):
+                        reply = f"{reply}\n\n{_CHAT_HELP_HINT}"
 
     reply = str(reply or "").strip()[:4000]
     if reply:
