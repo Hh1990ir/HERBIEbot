@@ -3,7 +3,7 @@
      PV messages, contacts…).  A list is clipped to a fixed height and a toggle
      button (below it) expands/collapses it.  The button is a sibling of the
      table wrapper, so it survives the dynamic re-renders. */
-  .pv-clp { max-height: 330px; overflow: hidden; }
+  .pv-clp { max-height: 330px; overflow-y: auto; overflow-x: auto; }
   .pv-clp.pv-clp-open { max-height: none; overflow: visible; }
   .pv-collapse-btn {
     margin-top: 8px; display: inline-flex; align-items: center; gap: 6px;

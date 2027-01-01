@@ -19,8 +19,10 @@
 .quick-jump-item{text-align:right;background:rgba(255,255,255,.04);border:1px solid rgba(255,255,255,.08);color:#e7ecff;border-radius:10px;padding:9px 12px;cursor:pointer;font:inherit;font-size:.9rem}
 .quick-jump-item:hover{background:rgba(124,108,255,.22);border-color:rgba(124,108,255,.5)}
 .quick-jump-empty{color:#7f8ab5;padding:8px;font-size:.9rem}
-.herby-list-nav{display:none;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0;direction:rtl}
-.herby-list-nav.is-scrollable{display:flex}
+.herby-list-nav{display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin:10px 0;direction:rtl}
+.herby-list-nav.is-hidden{display:none}
+.herby-has-pager-parent > [data-pv-collapse-btn]{display:none!important}
+.table-wrap.herby-has-pager.pv-clp{max-height:none!important;overflow-y:visible!important}
 .herby-list-nav button.hln-btn{display:inline-flex;align-items:center;gap:6px;padding:7px 16px;border-radius:999px;border:1px solid rgba(124,108,255,.45);background:linear-gradient(120deg,rgba(124,108,255,.22),rgba(34,211,238,.14));color:#e4e9ff;font-family:inherit;font-weight:800;font-size:.82rem;cursor:pointer;transition:all .2s ease;box-shadow:0 4px 12px rgba(2,6,23,.35)}
 .herby-list-nav button.hln-btn:hover:not(:disabled){background:linear-gradient(120deg,rgba(124,108,255,.42),rgba(34,211,238,.26));border-color:#8da0ff;transform:translateY(-1px)}
 .herby-list-nav button.hln-btn:active:not(:disabled){transform:translateY(0) scale(.97)}
@@ -163,13 +165,14 @@
 })();
 </script>
 <script>
-/* HERBY list navigation: every scrollable dashboard list/table/tab bar gets
-   «جلو رفتن / عقب رفتن» controls above and below the list so clipped options
-   stay reachable. Purely client-side; never changes data. */
+/* HERBY list navigation: every dashboard list/table gets «عقب رفتن / جلو رفتن»
+   controls above and below the list (horizontal/vertical paging) plus row
+   pagination for long tables. Purely client-side; never changes data. */
 (function(){
   var root=document.querySelector('.container');
   if(!root){return;}
   var SCROLL_RE=/(auto|scroll)/;
+  var PAGE_SIZE=10;
   var attached=[];
 
   function isRtl(el){return getComputedStyle(el).direction==='rtl';}
@@ -181,7 +184,7 @@
   }
   function isVert(el){
     var cs=getComputedStyle(el);
-    return SCROLL_RE.test(cs.overflowY) && canScrollY(el) && !isHoriz(el);
+    return SCROLL_RE.test(cs.overflowY) && canScrollY(el);
   }
   function maxScroll(el,h){return Math.max(0,(h?el.scrollWidth-el.clientWidth:el.scrollHeight-el.clientHeight));}
   function progress(el,h){
@@ -215,32 +218,95 @@
     var bar=document.createElement('div');
     bar.className='herby-list-nav';
     bar.setAttribute('data-list-nav',position);
-    bar.innerHTML='<button type="button" class="hln-btn" data-hln="prev">▶ عقب رفتن</button>'+
-      '<button type="button" class="hln-btn" data-hln="next">جلو رفتن ◀</button>'+
+    bar.innerHTML='<button type="button" class="hln-btn" data-hln="prev-h">▶ عقب رفتن</button>'+
+      '<button type="button" class="hln-btn" data-hln="next-h">جلو رفتن ◀</button>'+
+      '<button type="button" class="hln-btn" data-hln="prev-v">▲ بالاتر</button>'+
+      '<button type="button" class="hln-btn" data-hln="next-v">▼ پایین‌تر</button>'+
+      '<button type="button" class="hln-btn" data-hln="page-prev">▶ صفحه قبل</button>'+
+      '<button type="button" class="hln-btn" data-hln="page-next">صفحه بعد ◀</button>'+
       '<span class="hln-count"></span>';
     if(position==='top'){el.parentNode.insertBefore(bar,el);}
     else{el.parentNode.insertBefore(bar,el.nextSibling);}
     return bar;
   }
 
+  function ensurePager(el){
+    var tbl=el.querySelector('table');
+    if(!tbl){return null;}
+    var tbody=tbl.querySelector('tbody');
+    if(!tbody){return null;}
+    var rows=Array.prototype.slice.call(tbody.rows||[]);
+    var maxRows=parseInt(tbl.getAttribute('data-page-size')||'',10) || PAGE_SIZE;
+    if(!tbl.__pg){tbl.__pg={};}
+    var st=tbl.__pg;
+    if(st.tbody!==tbody || st.count!==rows.length || st.first!==rows[0]){
+      st.tbody=tbody; st.count=rows.length; st.first=rows[0]; st.page=0;
+    }
+    var pages=Math.max(1,Math.ceil(rows.length/maxRows));
+    if(st.page>=pages){st.page=pages-1;}
+    if(st.page<0){st.page=0;}
+    el.classList.toggle('herby-has-pager',pages>1);
+    if(el.parentElement){el.parentElement.classList.toggle('herby-has-pager-parent',pages>1);}
+    if(pages>1){
+      var start=st.page*maxRows, end=start+maxRows;
+      rows.forEach(function(tr,i){
+        if(i>=start && i<end){
+          if(tr.getAttribute('data-herby-paged')==='1'){
+            tr.style.display=''; tr.removeAttribute('data-herby-paged');
+          }
+        }else{
+          tr.style.display='none'; tr.setAttribute('data-herby-paged','1');
+        }
+      });
+    }else{
+      rows.forEach(function(tr){
+        if(tr.getAttribute('data-herby-paged')==='1'){
+          tr.style.display=''; tr.removeAttribute('data-herby-paged');
+        }
+      });
+    }
+    return {table:tbl,rows:rows,maxRows:maxRows,pages:pages,page:st.page};
+  }
+
   function refresh(el){
     var rec=el.__hln; if(!rec){return;}
     var horiz=isHoriz(el), vert=isVert(el);
-    var active=horiz||vert;
-    var h=horiz;
-    var info=active?pageInfo(el,h):null;
+    var pager=ensurePager(el);
+    var hp=horiz?pageInfo(el,true):null;
+    var vp=vert?pageInfo(el,false):null;
+    var ph=(pager && pager.pages>1)?pager:null;
+    var isTabs=el.classList.contains('tabs');
     [rec.top,rec.bottom].forEach(function(bar){
-      bar.classList.toggle('is-scrollable',active);
-      if(!active){return;}
-      var prev=bar.querySelector('[data-hln="prev"]');
-      var next=bar.querySelector('[data-hln="next"]');
-      var count=bar.querySelector('.hln-count');
-      var p=progress(el,h);
-      prev.disabled=p<=0.01;
-      next.disabled=p>=0.99;
-      prev.textContent=horiz?'▶ عقب رفتن':'▲ بالاتر';
-      next.textContent=horiz?'جلو رفتن ◀':'▼ پایین‌تر';
-      count.textContent='بخش '+info.index+' از '+info.pages;
+      if(isTabs && !horiz && !vert && !ph){
+        bar.classList.add('is-hidden');
+        return;
+      }
+      bar.classList.remove('is-hidden');
+      function btn(n){return bar.querySelector('[data-hln="'+n+'"]');}
+      function show(n,on){var b=btn(n); if(b){b.style.display=on?'':'none';}}
+      show('prev-h',horiz); show('next-h',horiz);
+      show('prev-v',vert); show('next-v',vert);
+      show('page-prev',!!ph); show('page-next',!!ph);
+      if(horiz){
+        btn('prev-h').disabled=progress(el,true)<=0.01;
+        btn('next-h').disabled=progress(el,true)>=0.99;
+      }
+      if(vert){
+        btn('prev-v').disabled=progress(el,false)<=0.01;
+        btn('next-v').disabled=progress(el,false)>=0.99;
+      }
+      if(ph){
+        btn('page-prev').disabled=pager.page<=0;
+        btn('page-next').disabled=pager.page>=pager.pages-1;
+      }
+      var texts=[];
+      if(hp){texts.push('اسکرول '+(horiz?'بخش ':'')+hp.index+' از '+hp.pages);}
+      if(vp){texts.push('بخش '+vp.index+' از '+vp.pages);}
+      if(ph){texts.push('صفحه '+(pager.page+1)+' از '+pager.pages);}
+      if(!texts.length){texts.push('همهٔ موارد در همین باکس دیده می‌شوند');}
+      var cnt=bar.querySelector('.hln-count');
+      var txt=texts.join(' · ');
+      if(cnt.textContent!==txt){cnt.textContent=txt;}
     });
   }
 
@@ -266,9 +332,23 @@
       bar.addEventListener('click',function(ev){
         var b=ev.target.closest('[data-hln]');
         if(!b||b.disabled){return;}
-        var h=isHoriz(el);
+        var action=b.getAttribute('data-hln');
+        if(action==='page-prev' || action==='page-next'){
+          var tbl=el.querySelector('table');
+          if(tbl && tbl.__pg){
+            var maxRows=parseInt(tbl.getAttribute('data-page-size')||'',10) || PAGE_SIZE;
+            var rows=(tbl.querySelector('tbody')||{rows:[]}).rows||[];
+            var pages=Math.max(1,Math.ceil(rows.length/maxRows));
+            var next=tbl.__pg.page + (action==='page-next'?1:-1);
+            tbl.__pg.page=Math.min(Math.max(0,next),pages-1);
+          }
+          refresh(el);
+          return;
+        }
+        var h=(action==='next-h' || action==='prev-h');
+        if(h && !isHoriz(el)){return;}
         if(!h && !isVert(el)){return;}
-        scrollPage(el,h,b.getAttribute('data-hln')==='next');
+        scrollPage(el,h,action==='next-h' || action==='next-v');
         refresh(el);
         setTimeout(function(){refresh(el);},120);
         setTimeout(function(){refresh(el);},420);
