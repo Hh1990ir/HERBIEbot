@@ -109,3 +109,113 @@ def clean_triggers_update(updates: Dict[str, Any]) -> Dict[str, Any]:
     if "items" in updates:
         out["items"] = data["items"]
     return out
+
+
+def normalized_word(word: Any) -> str:
+    """Public helper: the canonical form of a trigger word (for de-duplication)."""
+
+    return _normalize(str(word or ""))
+
+
+# ---------------------------------------------------------------------------
+# In-chat trigger management (admins add/list/remove «محرک» from within Eitaa)
+# ---------------------------------------------------------------------------
+
+# Word/response separators for an add command.  ``=``/``→`` are unambiguous and
+# are tried first; a colon is a fallback (only used when it yields a real word).
+_TRIGGER_EQ_RE = re.compile(r"\s*(?:=>|=|→)\s*")
+_TRIGGER_COLON_RE = re.compile(r"\s*[:：]\s*")
+# Add-verbs (multi-word first so «اضافه کن» is consumed as one unit, not «اضافه»).
+_ADD_VERBS_RE = re.compile(
+    r"^(?:"
+    r"اضافه\s*(?:کردن|کن|بکن)"
+    r"|تعریف\s*(?:کردن|کن|بکن)"
+    r"|قرار\s*(?:بده|بده|دادن)?"
+    r"|اضافه|تعریف|بگذار|بذار|بزن|ذخیره|بنویس|وارد|ثبت|کن|بکن"
+    r")\s*(?:را|رو)?\s*"
+)
+
+
+def _cmd_norm(text: str) -> str:
+    """Fold Persian variants/case for command keyword matching (keeps values)."""
+
+    out = (text or "").strip()
+    out = out.replace("ي", "ی").replace("ك", "ک").replace("ۀ", "ه")
+    out = _DIACRITICS.sub("", out)
+    out = out.replace("\u200c", " ").replace("\u200e", "").replace("\u200f", "")
+    out = re.sub(r"\s+", " ", out)
+    return out.casefold()
+
+
+def _extract_trigger_word(spec: str) -> str:
+    """Pull the trigger word out of the left side of an add command."""
+
+    low = _cmd_norm(spec)
+    low = re.sub(r"^محرک(?:ها)?\s*(?:را|رو)?\s*", "", low)
+    low = _ADD_VERBS_RE.sub("", low)
+    # A trailing add-verb («محرک رو X بذار») is stripped too.
+    low = re.sub(r"\s+(?:بذار|بگذار|بزن|کن|بکن|قرار\s*بده)$", "", low)
+    low = re.sub(r"\s*(?:را|رو)$", "", low).strip()
+    low = low.strip(":：«»\"'").strip()
+    return low[:200]
+
+
+def parse_trigger_command(text: str) -> Optional[Dict[str, Any]]:
+    """Parse an in-chat trigger-management command written by a group admin.
+
+    Returns ``{"op": "add"|"remove"|"list"|"clear", ...}`` or ``None`` when the
+    text is not a trigger command.  The caller enforces admin permission.
+    Recognised forms::
+
+        محرک‌ها / لیست محرک‌ها                    -> {"op": "list"}
+        محرک <word> = <response>                 -> {"op": "add", "word", "text"}
+        محرک <word> → <response> / محرک <word>: <response>
+        حذف محرک <word>                          -> {"op": "remove", "word"}
+        حذف همه محرک‌ها / پاکسازی محرک‌ها        -> {"op": "clear"}
+    """
+
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    low = _cmd_norm(raw)
+    if "محرک" not in low and "trigger" not in low:
+        return None
+
+    # --- clear all -------------------------------------------------------
+    # «همه/تمام» is optional so both «حذف همه محرک‌ها» and «پاکسازی محرک‌ها»
+    # work; a following word (e.g. «حذف محرک ادپست») makes fullmatch fail and
+    # fall through to the remove branch.
+    if re.fullmatch(
+        r"(?:حذف|پاکسازی|پاک|برداشتن|پاک کردن|حذف کردن)\s+(?:همه|تمام)?\s*محرک\s*(?:ها)?", low
+    ) or re.fullmatch(
+        r"محرک\s*(?:ها)?\s*(?:را|رو)?\s*(?:همه\s+)?(?:حذف|پاکسازی|پاک|برداشتن)\s*(?:همه|تمام)?", low
+    ):
+        return {"op": "clear"}
+
+    # --- list -------------------------------------------------------------
+    if low in {"محرک ها"} or re.fullmatch(
+        r"(?:لیست|نمایش|فهرست|دیدن)\s*(?:ی?\s*)?محرک\s*(?:ها)?", low
+    ):
+        return {"op": "list"}
+
+    # --- remove one -------------------------------------------------------
+    m = re.fullmatch(r"(?:حذف|برداشتن|لغو|غیرفعال)\s+محرک\s+(.+)", low)
+    if m:
+        word = re.sub(r"\s+(?:را|رو)$", "", m.group(1).strip()).strip()
+        if word and word not in {"همه", "تمام"}:
+            return {"op": "remove", "word": word}
+
+    # --- add (word <separator> response) ----------------------------------
+    # Try the unambiguous ``=``/``→`` separators first, then a colon; the first
+    # split that yields a real word AND a response wins.
+    for sep_re in (_TRIGGER_EQ_RE, _TRIGGER_COLON_RE):
+        parts = sep_re.split(raw, maxsplit=1)
+        if len(parts) != 2:
+            continue
+        spec, response = parts[0].strip(), parts[1].strip().strip("«»\"'").strip()
+        if "محرک" not in _cmd_norm(spec):
+            continue
+        word = _extract_trigger_word(spec)
+        if word and response:
+            return {"op": "add", "word": word, "text": response[:1500], "action": "reply"}
+    return None

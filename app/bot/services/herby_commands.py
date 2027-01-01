@@ -1357,6 +1357,249 @@ async def _dispatch_extended_command(
 
 
 # ---------------------------------------------------------------------------
+# In-chat trigger & filter/cleanup-word management (admins, from within Eitaa)
+# ---------------------------------------------------------------------------
+
+
+async def _handle_trigger_management(
+    db: AsyncSession,
+    group: Group,
+    cmd: Dict[str, Any],
+    context: Optional[Dict[str, Any]],
+) -> CommandResult:
+    """Add/list/remove/clear the group's «محرک» triggers from within Eitaa.
+
+    Only group admins may change the list; listing is allowed for admins too so
+    a non-admin never sees another member's management surface.  Stored in the
+    existing ``feature_settings["triggers"]`` JSON (no new table).
+    """
+
+    from app.bot.services import triggers as triggers_service
+    from app.bot.services.feature_settings import get_feature_settings, update_feature_settings
+
+    op = str((cmd or {}).get("op") or "")
+    is_admin = bool((context or {}).get("is_admin"))
+    if not is_admin:
+        return CommandResult(
+            reply="⛔️ فقط مدیران گروه می‌توانند محرک‌ها را اضافه/حذف کنند.",
+            intent="trigger_manage",
+            applied=False,
+        )
+
+    config = await _get_or_create_config(db, group)
+    current = triggers_service.normalize_triggers(get_feature_settings(config, "triggers"))
+    items: List[Dict[str, Any]] = [dict(i) for i in (current.get("items") or [])]
+
+    if op == "list":
+        if not items:
+            return CommandResult(
+                reply=(
+                    "📋 **هیچ محرکی ثبت نشده.**\n"
+                    "برای اضافه کردن: «محرک <کلمه> = <پاسخ هربی>» بنویس.\n"
+                    "مثال: «محرک ادپست = سلام @HoseinChaman»"
+                ),
+                intent="trigger_manage",
+            )
+        lines = ["🎯 **محرک‌های گروه:**", ""]
+        for idx, item in enumerate(items, start=1):
+            state = "✅" if item.get("enabled", True) else "⛔️"
+            preview = str(item.get("text") or "").strip()
+            if len(preview) > 80:
+                preview = preview[:80] + "…"
+            lines.append(f"{fa_digits(idx)}. {state} «{item.get('word')}» → {preview or '✅'}")
+        lines.extend(["", f"📊 مجموع: {fa_number(len(items))} محرک"])
+        return CommandResult(
+            reply="\n".join(lines),
+            intent="trigger_manage",
+            detail={"count": len(items)},
+        )
+
+    if op == "add":
+        word = str(cmd.get("word") or "").strip()
+        if not word:
+            return CommandResult(
+                reply="🚫 کلمهٔ محرک خالی است. مثال: «محرک ادپست = سلام»",
+                intent="trigger_manage",
+            )
+        norm_word = triggers_service.normalized_word(word)
+        if any(triggers_service.normalized_word(i.get("word")) == norm_word for i in items):
+            return CommandResult(
+                reply=f"♻️ محرک «{word}» از قبل در لیست وجود دارد.",
+                intent="trigger_manage",
+            )
+        items.append(
+            {
+                "word": word,
+                "action": str(cmd.get("action") or "reply"),
+                "text": str(cmd.get("text") or ""),
+                "enabled": True,
+            }
+        )
+        update_feature_settings(
+            config, "triggers", {"enabled": True, "items": items[: triggers_service.MAX_TRIGGERS]}
+        )
+        await db.commit()
+        return CommandResult(
+            reply=(
+                f"🎯 **محرک «{word}» ثبت شد.** ✅\n"
+                "هر بار این کلمه در پیام اعضا بیاید، هربی فوراً پاسخ می‌دهد."
+            ),
+            intent="trigger_manage",
+            applied=True,
+            detail={"word": word},
+        )
+
+    if op == "remove":
+        word = str(cmd.get("word") or "").strip()
+        norm_word = triggers_service.normalized_word(word)
+        before = len(items)
+        items = [i for i in items if triggers_service.normalized_word(i.get("word")) != norm_word]
+        if len(items) == before:
+            return CommandResult(
+                reply=f"🤷 محرکی با کلمهٔ «{word}» پیدا نشد. با «لیست محرک‌ها» ببین.",
+                intent="trigger_manage",
+            )
+        update_feature_settings(config, "triggers", {"items": items})
+        await db.commit()
+        return CommandResult(
+            reply=f"🗑️ **محرک «{word}» حذف شد.** ✅",
+            intent="trigger_manage",
+            applied=True,
+            detail={"removed": before - len(items)},
+        )
+
+    if op == "clear":
+        count = len(items)
+        update_feature_settings(config, "triggers", {"items": []})
+        await db.commit()
+        return CommandResult(
+            reply=f"🧹 **همهٔ محرک‌ها حذف شدند.** ({fa_number(count)} مورد) ✅",
+            intent="trigger_manage",
+            applied=True,
+            detail={"removed": count},
+        )
+
+    return CommandResult(reply="🤷 دستور محرک ناشناخته بود.", intent="trigger_manage")
+
+
+async def _handle_cleanup_word_management(
+    db: AsyncSession,
+    group: Group,
+    cmd: Dict[str, Any],
+    context: Optional[Dict[str, Any]],
+) -> CommandResult:
+    """Add/list/remove words in the group's filter/cleanup list from within Eitaa.
+
+    Operates on the same list as the dashboard curse-words feature and the
+    «پاک‌سازی کلمه» command (``word_filters`` with category ``insult`` and action
+    ``delete``), so a word added here is auto-filtered and can be cleaned up.
+    Only group admins may manage it.
+    """
+
+    from app.bot.services import security as security_service
+    from app.bot.services.filter_engine import normalize_persian
+
+    op = str((cmd or {}).get("op") or "")
+    is_admin = bool((context or {}).get("is_admin"))
+    if not is_admin:
+        return CommandResult(
+            reply="⛔️ فقط مدیران گروه می‌توانند لیست کلمات فیلتر/پاکسازی را مدیریت کنند.",
+            intent="cleanup_word_manage",
+            applied=False,
+        )
+
+    if op == "list":
+        filters = await security_service.list_cleanup_words(db, group.id)
+        if not filters:
+            return CommandResult(
+                reply=(
+                    "📋 **لیست کلمات فیلتر/پاکسازی خالی است.**\n"
+                    "برای اضافه کردن: «کلمه فیلتر <کلمه>» بنویس."
+                ),
+                intent="cleanup_word_manage",
+            )
+        lines = ["🚫 **لیست کلمات فیلتر/پاکسازی:**", ""]
+        for idx, item in enumerate(filters, start=1):
+            state = "✅" if item.is_enabled else "⛔️"
+            lines.append(f"{fa_digits(idx)}. {state} {item.pattern}")
+        lines.extend(
+            [
+                "",
+                f"📊 مجموع: {fa_number(len(filters))} کلمه",
+                "با «پاک‌سازی کلمه» کل تاریخچهٔ گروه برای این کلمات بررسی و حذف می‌شود.",
+            ]
+        )
+        return CommandResult(
+            reply="\n".join(lines),
+            intent="cleanup_word_manage",
+            detail={"count": len(filters)},
+        )
+
+    if op == "add":
+        word = " ".join(str(cmd.get("word") or "").split()).strip()
+        if not word:
+            return CommandResult(
+                reply="🚫 کلمه خالی است. مثال: «کلمه فیلتر تبلیغات»",
+                intent="cleanup_word_manage",
+            )
+        existing = await security_service.list_cleanup_words(db, group.id)
+        seen = {normalize_persian(f.pattern).casefold() for f in existing}
+        if normalize_persian(word).casefold() in seen:
+            return CommandResult(
+                reply=f"♻️ کلمهٔ «{word}» از قبل در لیست وجود دارد.",
+                intent="cleanup_word_manage",
+            )
+        try:
+            await security_service.create_filter(
+                db,
+                group,
+                word,
+                action="delete",
+                pattern_type="phrase" if " " in word else "word",
+                category=security_service.CURSE_FILTER_CATEGORY,
+                case_insensitive=True,
+                persian_normalized=True,
+                enabled=True,
+                commit=True,
+            )
+        except ValueError:
+            return CommandResult(
+                reply="⚠️ این کلمه قابل ثبت نیست (خالی یا خیلی بلند).",
+                intent="cleanup_word_manage",
+            )
+        return CommandResult(
+            reply=(
+                f"🚫 **کلمهٔ «{word}» به لیست فیلتر/پاکسازی اضافه شد.** ✅\n"
+                "این کلمه خودکار فیلتر می‌شود و با «پاک‌سازی کلمه» قابل حذف است."
+            ),
+            intent="cleanup_word_manage",
+            applied=True,
+            detail={"word": word},
+        )
+
+    if op == "remove":
+        word = " ".join(str(cmd.get("word") or "").split()).strip()
+        removed = False
+        for flt in await security_service.list_cleanup_words(db, group.id):
+            if flt.pattern.strip().casefold() == word.casefold():
+                await security_service.delete_filter(db, group.id, filter_id=flt.id, commit=True)
+                removed = True
+                break
+        if not removed:
+            return CommandResult(
+                reply=f"🤷 کلمه‌ای با عنوان «{word}» در لیست فیلتر/پاکسازی پیدا نشد.",
+                intent="cleanup_word_manage",
+            )
+        return CommandResult(
+            reply=f"🗑️ **کلمهٔ «{word}» از لیست فیلتر/پاکسازی حذف شد.** ✅",
+            intent="cleanup_word_manage",
+            applied=True,
+        )
+
+    return CommandResult(reply="🤷 دستور کلمات فیلتر ناشناخته بود.", intent="cleanup_word_manage")
+
+
+# ---------------------------------------------------------------------------
 # Main dispatcher
 # ---------------------------------------------------------------------------
 
@@ -1421,6 +1664,31 @@ async def handle_text_command(
     # --- Fun & status commands work even without a selected group ---------
     actor_id = _actor_user_id(actor)
     has_group_db = group is not None and db is not None
+
+    # In-chat «محرک» trigger management (admin-only).  Parsed directly from the
+    # text (like personality) and handled BEFORE any trigger word fires, so an
+    # admin writing «محرک X = Y» is not intercepted by an existing trigger.
+    if has_group_db:
+        try:
+            from app.bot.services import triggers as triggers_service
+
+            _trig_mgmt = triggers_service.parse_trigger_command(text)
+        except Exception:  # pragma: no cover - parsing must never crash chat
+            _trig_mgmt = None
+        if _trig_mgmt is not None:
+            return await _handle_trigger_management(db, group, _trig_mgmt, context)
+
+    # In-chat filter/cleanup word management (admin-only).  Same early-block
+    # pattern; these words feed auto-filtering and «پاک‌سازی کلمه».
+    if has_group_db:
+        try:
+            from app.bot.services import security as security_service
+
+            _flt_mgmt = security_service.parse_cleanup_word_command(text)
+        except Exception:  # pragma: no cover - parsing must never crash chat
+            _flt_mgmt = None
+        if _flt_mgmt is not None:
+            return await _handle_cleanup_word_management(db, group, _flt_mgmt, context)
 
     # «محرک» triggers (Section 4.4): a word in the message fires a bound
     # capability regardless of whether the text is a command.  It is a separate

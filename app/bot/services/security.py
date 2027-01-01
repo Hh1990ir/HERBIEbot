@@ -781,6 +781,80 @@ async def get_curse_filters(db: AsyncSession, group_id: str) -> List[WordFilter]
     ]
 
 
+async def list_cleanup_words(db: AsyncSession, group_id: str) -> List[WordFilter]:
+    """All filter/cleanup words (dashboard curse list) for one group, any state."""
+
+    return [
+        f
+        for f in await list_filters(db, group_id)
+        if normalize_category(f.category) == CURSE_FILTER_CATEGORY
+    ]
+
+
+def _word_cmd_norm(text: str) -> str:
+    """Fold Persian variants/case for command keyword matching."""
+
+    out = (text or "").strip()
+    out = out.replace("ي", "ی").replace("ك", "ک").replace("ۀ", "ه")
+    out = re.sub(r"[\u064B-\u0652\u0640]", "", out)
+    out = out.replace("\u200c", " ").replace("\u200e", "").replace("\u200f", "")
+    out = re.sub(r"\s+", " ", out)
+    return out.casefold()
+
+
+def parse_cleanup_word_command(text: str) -> Optional[Dict[str, Any]]:
+    """Parse an in-chat command for the filter/cleanup word list (admin only).
+
+    Returns ``{"op": "add"|"remove"|"list", "word": ...}`` or ``None``.  These
+    manage the same list as the dashboard curse-words feature and the
+    «پاک‌سازی کلمه» command (``word_filters`` with category ``insult`` and
+    action ``delete``).  Recognised forms::
+
+        لیست کلمات فیلتر / کلمات فیلتر / لیست کلمات پاکسازی     -> list
+        کلمه فیلتر <w> / کلمه پاکسازی <w> / اضافه کردن کلمه فیلتر <w> -> add
+        حذف کلمه فیلتر <w> / حذف کلمه پاکسازی <w>                -> remove
+    """
+
+    raw = (text or "").strip()
+    if not raw:
+        return None
+    low = _word_cmd_norm(raw)
+    if not (("کلمه" in low or "کلمات" in low) and ("فیلتر" in low or "پاکسازی" in low)):
+        return None
+
+    # --- remove one ---
+    m = re.fullmatch(
+        r"(?:حذف|برداشتن|لغو|پاک کردن)\s+(?:کلمه|کلمات)\s*(?:فیلتر|پاکسازی)(?:\s+شده)?\s+(.+)",
+        low,
+    )
+    if m:
+        word = re.sub(r"\s+(?:را|رو)$", "", m.group(1).strip()).strip()
+        if word:
+            return {"op": "remove", "word": word}
+
+    # --- list ---
+    if (
+        re.fullmatch(
+            r"(?:لیست|نمایش|فهرست|همه)\s*(?:ی?\s*)?(?:کلمات|کلمه)\s*(?:فیلتر|پاکسازی)(?:\s+شده)?",
+            low,
+        )
+        or re.fullmatch(r"کلمات\s*(?:فیلتر|پاکسازی)(?:\s+شده)?", low)
+        or re.fullmatch(r"لیست\s*(?:فیلتر\s+و\s+پاکسازی|کلمات\s+فیلتر\s+شده)", low)
+    ):
+        return {"op": "list"}
+
+    # --- add one ---
+    m = re.fullmatch(
+        r"(?:اضافه کردن|اضافه|افزودن|بگذار|بذار)?\s*(?:کلمه)\s*(?:فیلتر|پاکسازی)(?:\s+شده)?\s+(.+)",
+        low,
+    )
+    if m:
+        word = re.sub(r"\s+(?:را|رو)$", "", m.group(1).strip()).strip()
+        if word:
+            return {"op": "add", "word": word}
+    return None
+
+
 def curse_word_action(filters: List[WordFilter]) -> Dict[str, Any]:
     """Build the bridge action that scans the whole chat for curse words."""
 

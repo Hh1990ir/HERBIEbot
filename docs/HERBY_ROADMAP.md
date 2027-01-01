@@ -1,5 +1,7 @@
 ﻿# HERBY — Roadmap
 
+> **In-chat «محرک» trigger + filter/cleanup-word management (2026-12-31, offline-verified; no schema/DB change):** delivered — admins can manage triggers («محرک X = Y»، «لیست محرک‌ها»، «حذف محرک X»، «حذف همه محرک‌ها») and the filter/cleanup word list («کلمه فیلتر X»، «لیست کلمات فیلتر»، «حذف کلمه فیلتر X») from inside Eitaa; cleanup words feed «پاک‌سازی کلمه». `tests/test_chat_trigger_and_words.py` 9 passing. No migration/DB change; pending app-server restart.
+
 > **Topic-search strict vertical-shorts filter (2026-12-31, offline-verified; no schema/DB change):** delivered — a «شورت» topic request now returns only real vertical Shorts (`/shorts/` URLs) via `pv_downloader._is_vertical_short`, enforced on every search path. `test_pv_search.py` 13 passing. No migration/DB change; pending app-server restart.
 
 > **Mute/ban/admin lists matched to the group's real platform lists (2026-12-31, offline-verified; no schema/DB change):** delivered — the admin list now syncs with the group's platform admins (full match) alongside the existing ban/mute sync, via the bridge-persisted admin list + `moderation_sync.sync_group_admins`. `test_moderation_sync_admins_full_match` passing. No migration/DB change; pending app-server + bridge restart.
