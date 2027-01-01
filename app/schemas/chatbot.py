@@ -103,6 +103,7 @@ class ChatbotEventRequest(BaseModel):
     peer_id: Optional[str] = Field(default=None, max_length=100)
     bridge_mid: Optional[str] = Field(default=None, max_length=128)
     media: Optional[Dict[str, Any]] = None
+    media_meta: Optional[Dict[str, Any]] = None
 
 
 class PrivateChatSettingsUpdate(BaseModel):

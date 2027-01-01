@@ -68,6 +68,20 @@ class Settings(BaseSettings):
         ),
     )
 
+    # Local speech-to-text (ASR) for voice messages in PV and groups.
+    # Uses faster-whisper (CTranslate2) fully offline; the model is downloaded
+    # once into ASR_DOWNLOAD_DIR.  Voice messages are transcribed and handled
+    # exactly like typed text.  Nothing is fabricated: when ASR is disabled or
+    # the model is unavailable the bot says so honestly.
+    ASR_ENABLED: bool = Field(True, description="Enable local speech-to-text (ASR) for voice messages")
+    ASR_MODEL: str = Field("small", description="faster-whisper model name/size (tiny/base/small/medium/large-v3)")
+    ASR_DEVICE: str = Field("cpu", description="ASR device (cpu/cuda)")
+    ASR_COMPUTE_TYPE: str = Field("int8", description="ASR compute type (int8/int8_float16/float16)")
+    ASR_LANGUAGE: str = Field("fa", description="ASR language code (fa, en, … or empty for auto)")
+    ASR_BEAM_SIZE: int = Field(1, ge=1, le=10, description="ASR beam size")
+    ASR_DOWNLOAD_DIR: str = Field("data/asr_models", description="Where faster-whisper models are stored")
+    ASR_LOCAL_FILES_ONLY: bool = Field(False, description="Never download an ASR model (use only local files)")
+
     # Isolated image generation (NVIDIA NIM FLUX.2 Klein) — media service only,
     # NOT part of the chat/agent LLM provider chain.  Extra fields in the
     # request body are rejected by the endpoint, so only ``prompt`` is sent.

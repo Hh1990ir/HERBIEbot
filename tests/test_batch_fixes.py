@@ -138,11 +138,11 @@ def test_pv_media_analysis_explicit_only(monkeypatch):
     monkeypatch.setattr(pv, "_fetch_pv_media_bytes", fake_fetch)
 
     async def scenario():
-        # Voice is an honest limitation.
+        # Voice is transcribed to text (ASR) and handled like a typed message.
         reply, intent = await pv._media_analysis_reply(
             payload, {"kind": "voice"}, "تجزیه کن", _Engine()
         )
-        assert intent == "media_analysis_voice_unsupported" and "ASR" in reply
+        assert intent == "media_analysis_voice_as_text" and "تشخیص گفتار" in reply
 
         # Photo is sent to the local vision-capable engine.
         reply, intent = await pv._media_analysis_reply(

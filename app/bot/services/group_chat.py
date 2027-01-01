@@ -29,6 +29,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.bot.handlers.natural import parse_natural
 from app.bot.services import eitaa_bridge as bridge_service
+from app.bot.services import media_analysis
 from app.bot.services.herby_agent import load_history, save_history
 from app.bot.services.herby_commands import handle_text_command
 from app.bot.services.ai import OllamaEngine
@@ -673,6 +674,110 @@ def _log_event(
 
 
 # ---------------------------------------------------------------------------
+# Media handling helpers (ASR + vision analysis in groups)
+# ---------------------------------------------------------------------------
+
+
+def _group_peer_id(group: Group) -> Optional[int]:
+    """Resolve the signed negative Eitaa peer id for a Herby group."""
+
+    try:
+        mapping = bridge_service.read_bridge_map().get(str(group.id))
+        if isinstance(mapping, dict) and mapping.get("peer_id"):
+            value = int(str(mapping["peer_id"]))
+            if value < 0:
+                return value
+    except Exception:
+        pass
+    raw = str(getattr(group, "telegram_id", "") or "").strip()
+    if raw.lstrip("-").isdigit():
+        value = int(raw)
+        if value < 0:
+            return value
+    return None
+
+
+async def _analyze_group_media(
+    engine: Any,
+    peer_id: int,
+    mid: Any,
+    media_meta: Dict[str, Any],
+    kind: str,
+    ask: str,
+) -> Tuple[str, str]:
+    """Fetch one group media file from the bridge and describe it with Ollama."""
+
+    if not mid:
+        return ("شناسهٔ پیام رسانه در دسترس نیست.", "media_analysis_no_message_id")
+    fetched = await media_analysis.fetch_media_bytes(peer_id, mid)
+    if not fetched.get("ok"):
+        return (
+            "نتوانستم فایل رسانه را از پل دریافت کنم؛ "
+            f"علت: {fetched.get('error') or 'نامشخص'}.",
+            "media_analysis_fetch_failed",
+        )
+    return await media_analysis.analyze_media(
+        engine, kind=kind, data=fetched["bytes"], media_meta=media_meta, ask=ask
+    )
+
+
+async def _finish_group_media(
+    db: AsyncSession,
+    group: Group,
+    event: ChatbotEventRequest,
+    user: Dict[str, Any],
+    *,
+    source: str,
+    text: str,
+    reply: str,
+    intent: str,
+    detail_extra: Optional[Dict[str, Any]] = None,
+) -> ChatbotResult:
+    """Send/log an immediate media reply (analysis, consent question, ASR error)."""
+
+    sent = False
+    send_result: Dict[str, Any] = {}
+    if event.send_to_group and not event.bridge and reply:
+        sent, send_result = await _send_to_group(group, reply)
+        if sent:
+            group.bot_is_admin = True
+            rid = _extract_message_id(send_result)
+            if rid is not None:
+                _remember_bot_message(group.id, rid)
+    await db.commit()
+    error = None
+    if event.send_to_group and not sent and not event.bridge:
+        error = (
+            send_result.get("description")
+            or send_result.get("error")
+            or "ارسال پاسخ به گروه ناموفق بود."
+        )
+    _log_event(
+        group.id,
+        source=source,
+        event=event.event,
+        user=user,
+        text=text,
+        intent=intent,
+        reply=reply,
+        sent=sent,
+        send_error=error,
+    )
+    detail: Dict[str, Any] = {"source": source, "send_error": error}
+    if detail_extra:
+        detail.update(detail_extra)
+    return ChatbotResult(
+        handled=True,
+        event=event.event,
+        intent=intent,
+        reply=reply,
+        sent=sent,
+        send_result=send_result,
+        detail=detail,
+    )
+
+
+# ---------------------------------------------------------------------------
 # Main event processor
 # ---------------------------------------------------------------------------
 
@@ -793,13 +898,146 @@ async def process_group_event(
     # Normal message
     # ------------------------------------------------------------------
     text = (event.text or "").strip()
-    if not text and (event.message_type or "text") == "text":
+    media_meta: Dict[str, Any] = {}
+    if isinstance(event.media_meta, dict):
+        media_meta.update(event.media_meta)
+    if isinstance(event.media, dict):
+        for key, value in event.media.items():
+            media_meta.setdefault(key, value)
+    media_kind_value = media_analysis.media_kind(
+        media_meta, str(event.message_type or "")
+    )
+    if media_kind_value == "text":
+        media_kind_value = ""
+    if not text and not media_kind_value:
         return ChatbotResult(
             handled=False,
             event=event.event,
             intent="empty_message",
             detail={"reason": "متن پیام خالی است."},
         )
+
+    # ------------------------------------------------------------------
+    # Media handling: voice→ASR (treated as text), photo/video auto-analysis,
+    # GIF/sticker only after an explicit request or a yes/no confirmation.
+    # ------------------------------------------------------------------
+    media_peer_id = _group_peer_id(group)
+    media_mid = media_analysis.resolve_media_mid(media_meta, event.message_id)
+    reply_to_bot0 = _is_reply_to_bot(group.id, event.reply_to)
+    addressed0 = _is_addressed(text, cfg, reply_to_bot=reply_to_bot0) if text else bool(reply_to_bot0)
+    if media_kind_value and media_peer_id is not None:
+        if media_kind_value in {"voice", "audio"}:
+            tr = await media_analysis.transcribe_media(
+                media_meta, media_peer_id, media_mid
+            )
+            transcript = str(tr.get("text") or "").strip() if tr.get("ok") else ""
+            if tr.get("ok") and transcript:
+                text = transcript[:4000]
+                event = event.model_copy(update={"text": text, "message_type": "text"})
+            else:
+                failure_reply, failure_intent = media_analysis.voice_failure_reply(tr)
+                return await _finish_group_media(
+                    db, group, event, user,
+                    source=source, text=text, reply=failure_reply,
+                    intent=failure_intent,
+                    detail_extra={"voice_transcript": False},
+                )
+        elif (cfg["enabled"] and cfg["ai_enabled"]
+              and media_analysis.looks_like_media_analysis_request(text)
+              and media_analysis.kind_analyzable(media_kind_value)):
+            reply_text, reply_intent = await _analyze_group_media(
+                ollama, media_peer_id, media_mid, media_meta, media_kind_value, text
+            )
+            return await _finish_group_media(
+                db, group, event, user,
+                source=source, text=text, reply=reply_text, intent=reply_intent,
+                detail_extra={"media_analysis": True, "media_kind": media_kind_value},
+            )
+        elif (cfg["enabled"] and cfg["ai_enabled"]
+              and media_kind_value in {"photo", "video", "video_note"}):
+            reply_text, reply_intent = await _analyze_group_media(
+                ollama, media_peer_id, media_mid, media_meta, media_kind_value, text
+            )
+            return await _finish_group_media(
+                db, group, event, user,
+                source=source, text=text, reply=reply_text, intent=reply_intent,
+                detail_extra={"media_analysis": True, "media_kind": media_kind_value},
+            )
+        elif (cfg["enabled"] and cfg["ai_enabled"]
+              and media_kind_value in {"gif", "sticker"}):
+            if addressed0:
+                media_analysis.set_pending_media(
+                    f"group:{group.id}:{user['user_id']}",
+                    {
+                        "kind": media_kind_value,
+                        "media_meta": dict(media_meta),
+                        "mid": media_mid,
+                        "peer_id": media_peer_id,
+                        "caption": text[:500],
+                        "_at": time.time(),
+                    },
+                )
+                confirm_text = (
+                    f"🤔 این {media_analysis.media_label(media_kind_value)} رو برات تجزیه و تحلیل کنم؟ "
+                    "اگر بله بنویس «بله» و اگر نه بنویس «نه»."
+                )
+                return await _finish_group_media(
+                    db, group, event, user,
+                    source=source, text=text, reply=confirm_text,
+                    intent="media_analysis_confirm",
+                    detail_extra={"media_analysis_confirm": True},
+                )
+            _log_event(
+                group.id, source=source, event=event.event, user=user,
+                text=text, intent="ignored_media", reply=None, sent=False,
+            )
+            return ChatbotResult(
+                handled=False, event=event.event, intent="ignored_media",
+                detail={"reason": "استیکر/گیف بدون درخواست تحلیل نادیده گرفته شد."},
+            )
+        elif media_analysis.kind_analyzable(media_kind_value):
+            _log_event(
+                group.id, source=source, event=event.event, user=user,
+                text=text, intent="ignored_media", reply=None, sent=False,
+            )
+            return ChatbotResult(
+                handled=False, event=event.event, intent="ignored_media",
+                detail={"reason": "تحلیل رسانه در این گروه غیرفعال است."},
+            )
+
+    # Pending GIF/sticker consent in groups (handled as a text answer).
+    if text and event.event == "message":
+        _g_pending_key = f"group:{group.id}:{user['user_id']}"
+        _g_pending = media_analysis.get_pending_media(_g_pending_key)
+        if _g_pending is not None:
+            media_analysis.clear_pending_media(_g_pending_key)
+            if media_analysis.looks_like_yes(text):
+                if cfg["enabled"] and cfg["ai_enabled"]:
+                    _gp_peer = _g_pending.get("peer_id") or media_peer_id
+                    if _gp_peer is not None:
+                        reply_text, reply_intent = await _analyze_group_media(
+                            ollama, _gp_peer, _g_pending.get("mid"),
+                            dict(_g_pending.get("media_meta") or {}),
+                            str(_g_pending.get("kind") or "sticker"),
+                            str(_g_pending.get("caption") or text),
+                        )
+                    else:
+                        reply_text = "شناسهٔ گروه برای دریافت رسانه در دسترس نیست."
+                        reply_intent = "media_analysis_no_peer"
+                else:
+                    reply_text = "⚠️ هوش مصنوعی این گروه در حال حاضر غیرفعال است."
+                    reply_intent = "ai_disabled"
+                return await _finish_group_media(
+                    db, group, event, user,
+                    source=source, text=text, reply=reply_text, intent=reply_intent,
+                    detail_extra={"media_analysis": True},
+                )
+            if media_analysis.looks_like_no(text):
+                return await _finish_group_media(
+                    db, group, event, user,
+                    source=source, text=text, reply="باشه، تحلیلش نمی‌کنم. 🌱",
+                    intent="media_analysis_declined",
+                )
 
     if event.save_stats:
         _record_stat(

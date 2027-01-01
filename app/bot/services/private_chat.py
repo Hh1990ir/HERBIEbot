@@ -37,6 +37,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.bot.services import eitaa_bridge as bridge_service
 from app.bot.services import pv_downloader
 from app.bot.services import pv_presets
+from app.bot.services import media_analysis
 from app.bot.services import subscriptions
 from app.bot.services.ai import OllamaEngine, TOOL_DEFINITIONS, build_messages, execute_tool
 from app.bot.services.ai.engine import AIUnavailable
@@ -2232,6 +2233,11 @@ def _help_text(settings_row: PrivateChatSetting) -> str:
             "🎨 ساخت تصویر: بنویس «عکس بساز: یک گربه فضانورد» یا روی یک پیام ریپلای کن و "
             "بنویس «عکس بساز» تا همان پیام را به تصویر تبدیل کنم. تصویر با یک پیام تقدیم "
             "کوتاه برایت ارسال می‌شود (در پلن‌های برنزی به بالا)."
+        )
+        lines.append(
+            "🖼 تجزیه و تحلیل رسانه: عکس و ویدیو را خودم به‌طور خودکار تحلیل می‌کنم؛ "
+            "برای گیف و استیکر اول می‌پرسم و با «بله» تحلیل می‌کنم (یا در کپشن بنویس "
+            "«تجزیه کن»). پیام‌های صوتی هم به متن تبدیل و مثل یک پیام متنی پاسخ داده می‌شوند."
         )
     else:
         lines.append("۱) 💬 گفتگو/چت‌بات: در حال حاضر غیرفعال است.")
@@ -4532,141 +4538,27 @@ async def pv_entertainment_reply(text: str) -> Optional[Tuple[str, str]]:
     return None
 
 
-_MEDIA_ANALYSIS_RE = re.compile(
-    r"(تجزیه|تحلیل|انالیز|آنالیز|بررسی|توضیح|شرح|خلاصه|توصیف|"
-    r"چی\s*(?:توش|داخل|توی)|چی\s*توشه|بگو\s*(?:چی|چیه|چیست)|"
-    r"analy[sz]e|describe|explain|what(?:'s| is) (?:in|this))",
-    re.IGNORECASE,
-)
+_MEDIA_FETCH_MAX_BYTES = 12 * 1024 * 1024
+_MEDIA_ANALYZE_TIMEOUT = 20.0
 
-_MEDIA_FETCH_MAX_BYTES = 8 * 1024 * 1024
-_MEDIA_ANALYZE_TIMEOUT = 15.0
-
-
-def looks_like_media_analysis_request(text: str) -> bool:
-    raw = _normalize_persian(text)
-    if not raw:
-        return False
-    return bool(_MEDIA_ANALYSIS_RE.search(raw))
+# Shared with the group chat: explicit-request detection for media analysis.
+looks_like_media_analysis_request = media_analysis.looks_like_media_analysis_request
 
 
 async def _fetch_pv_media_bytes(
     peer_id: str, mid: Any, *, wait_seconds: float = _MEDIA_ANALYZE_TIMEOUT
 ) -> Dict[str, Any]:
-    """Ask the bridge to fetch one PV media file's bytes (best effort).
+    """Ask the bridge to fetch one media file's bytes (PV or group peer)."""
 
-    Never fabricates data: returns ``{"ok": False, "error": …}`` when the
-    bridge is not running, the message id is missing, or the web app exposes
-    no media-download surface.
-    """
-
-    try:
-        numeric_peer = int(str(peer_id or "").strip())
-        numeric_mid = int(str(mid or "").strip())
-    except (TypeError, ValueError):
-        return {"ok": False, "error": "شناسهٔ پیام/کاربر برای دریافت رسانه معتبر نیست."}
-    if numeric_peer <= 0 or numeric_mid <= 0:
-        return {"ok": False, "error": "شناسهٔ رسانه در دسترس نیست."}
-    try:
-        item = bridge_service.enqueue_outbox(
-            {
-                "kind": "action",
-                "pv_user_id": numeric_peer,
-                "action": {
-                    "action": "fetch_pv_media",
-                    "mid": numeric_mid,
-                    "max_bytes": _MEDIA_FETCH_MAX_BYTES,
-                },
-            }
-        )
-    except Exception as exc:  # pragma: no cover - defensive
-        return {"ok": False, "error": f"ثبت درخواست دریافت رسانه ناموفق بود: {exc}"}
-    item_id = str(item.get("id") or "")
-    if not item_id or not item.get("queued"):
-        return {"ok": False, "error": "صف دریافت رسانه از پل در دسترس نیست."}
-    deadline = time.monotonic() + max(0.5, float(wait_seconds or 0.5))
-    result: Optional[Dict[str, Any]] = None
-    while time.monotonic() < deadline:
-        await asyncio.sleep(0.25)
-        res = bridge_service.read_outbox_result(item_id)
-        if isinstance(res, dict):
-            result = res
-            break
-    if result is None:
-        return {"ok": False, "error": "پل در زمان مقرر پاسخ نداد؛ کمی بعد دوباره امتحان کن."}
-    if not result.get("ok"):
-        return {
-            "ok": False,
-            "error": str(result.get("error") or "دریافت رسانه از پل ممکن نشد."),
-        }
-    raw_b64 = str(result.get("b64") or "")
-    if not raw_b64:
-        return {"ok": False, "error": "پل دادهٔ رسانه را برنگرداند."}
-    try:
-        data = base64.b64decode(raw_b64)
-    except Exception:
-        return {"ok": False, "error": "دادهٔ رسانهٔ دریافتی از پل معتبر نبود."}
-    if not data:
-        return {"ok": False, "error": "رسانه خالی بود."}
-    return {"ok": True, "bytes": data, "size": len(data)}
+    return await media_analysis.fetch_media_bytes(
+        peer_id, mid, wait_seconds=wait_seconds
+    )
 
 
-def _ffmpeg_extract_images(
-    data: bytes, filename: str, frames: int = 1
-) -> List[str]:
-    """Extract one or more JPEG frames from image/video bytes via ffmpeg.
+def _ffmpeg_extract_images(data: bytes, filename: str, frames: int = 1) -> List[str]:
+    """Extract one or more JPEG frames from image/video bytes via ffmpeg."""
 
-    Returns base64 JPEG strings (empty list if ffmpeg is unavailable/fails).
-    Blocks; call through ``asyncio.to_thread``.
-    """
-
-    ffmpeg = pv_downloader.ffmpeg_path()
-    if not ffmpeg:
-        return []
-    out_dir = Path(tempfile.mkdtemp(prefix="herby_pv_media_"))
-    src = out_dir / (filename or "media.bin")
-    try:
-        src.write_bytes(data)
-        images: List[str] = []
-        for index in range(max(1, int(frames or 1))):
-            out = out_dir / f"frame_{index}.jpg"
-            if index == 0:
-                args = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(src)]
-            else:
-                # Spread extra frames across the video timeline using the
-                # fraction of duration as a fast input seek.
-                fraction = index / max(1, int(frames)) + 0.15
-                args = [
-                    ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
-                    "-ss", f"{fraction:.2f}",
-                    "-i", str(src),
-                ]
-            args += ["-frames:v", "1", "-vf", "scale='min(768,iw)':-2", str(out)]
-            proc = subprocess.run(
-                args, capture_output=True, timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)
-            )
-            if proc.returncode != 0 or not out.exists():
-                if index == 0:
-                    continue
-                break
-            raw = out.read_bytes()
-            if raw:
-                images.append(base64.b64encode(raw).decode("ascii"))
-            if images and index == 0 and frames > 1:
-                # Determine duration via ffprobe-like ffmpeg output is overkill;
-                # simple evenly spaced seeks work for most clips.
-                continue
-        return images
-    except Exception as exc:  # pragma: no cover - ffmpeg missing/failed
-        logger.debug("PV media frame extraction failed: %s", exc)
-        return []
-    finally:
-        try:
-            for child in out_dir.iterdir():
-                child.unlink(missing_ok=True)
-            out_dir.rmdir()
-        except Exception:
-            pass
+    return media_analysis.ffmpeg_extract_images(data, filename, frames)
 
 
 async def _media_analysis_reply(
@@ -4675,37 +4567,23 @@ async def _media_analysis_reply(
     text: str,
     engine: Any,
 ) -> Tuple[str, str]:
-    """Explicit-request-only PV media analysis (image/gif/sticker/video)."""
+    """Fetch + analyse one inbound PV media message (photo/gif/sticker/video)."""
 
-    kind = str(
-        media_meta.get("kind") or getattr(payload, "media", None) or ""
-    ).strip().lower()
-    if isinstance(getattr(payload, "media", None), dict):
-        kind = str(media_meta.get("kind") or payload.media.get("kind") or kind).lower()
-    if kind in {"voice", "audio", "video_note_audio"}:
+    media_meta = media_meta if isinstance(media_meta, dict) else {}
+    kind = media_analysis.media_kind(
+        media_meta,
+        str(getattr(payload, "media", None) or getattr(payload, "message_type", None) or ""),
+    )
+    if kind in {"voice", "audio"}:
         return (
-            "🎙 تحلیل صوت/ویس فعلاً ممکن نیست چون موتور تبدیل گفتار به متن (ASR) روی "
-            "سرور نصب نیست. اگر متن صحبت یا خلاصه‌اش را بنویسی، کامل تحلیل/پاسخ می‌دهم.",
-            "media_analysis_voice_unsupported",
+            "🎙 این پیام صوتی است؛ متن آن با تشخیص گفتار استخراج و مثل پیام متنی پردازش می‌شود.",
+            "media_analysis_voice_as_text",
         )
-    if kind in {"document", "other", ""}:
-        return (
-            "این نوع رسانه برای تحلیل خودکار پشتیبانی نمی‌شود؛ لطفاً عکس، گیف، "
-            "استیکر یا ویدیو بفرست و در کپشن بنویس «تجزیه کن».",
-            "media_analysis_unsupported_kind",
-        )
-    if not getattr(engine, "enabled", True):
-        return (
-            "⚠️ موتور هوش مصنوعی محلی (Ollama) الان در دسترس نیست؛ تحلیل رسانه ممکن نشد.",
-            "media_analysis_engine_disabled",
-        )
-    media_key = str(media_meta.get("media_key") or "")
-    mid = None
-    if ":" in media_key:
-        candidate = media_key.split(":", 1)[1]
-        mid = candidate if candidate.isdigit() else None
-    if mid is None:
-        mid = getattr(payload, "bridge_mid", None) or getattr(payload, "message_id", None)
+    mid = media_analysis.resolve_media_mid(
+        media_meta,
+        getattr(payload, "bridge_mid", None),
+        getattr(payload, "message_id", None),
+    )
     peer_id = str(
         getattr(payload, "peer_id", None)
         or getattr(payload, "user_id", None)
@@ -4714,66 +4592,45 @@ async def _media_analysis_reply(
     fetched = await _fetch_pv_media_bytes(peer_id, mid)
     if not fetched.get("ok"):
         return (
-            "نتوانستم فایل رسانه را از ایتا وب دریافت کنم؛ "
+            "نتوانستم فایل رسانه را از پل دریافت کنم؛ "
             f"علت: {fetched.get('error') or 'نامشخص'}. "
             "اگر ممکن است تصویر را دوباره بفرست یا توضیح متنی بده تا پاسخ دهم.",
             "media_analysis_fetch_failed",
         )
-    data = fetched["bytes"]
-    mime = str(media_meta.get("mime") or media_meta.get("mime_type") or "").lower()
-    filename = str(media_meta.get("filename") or "").strip()
-    images: List[str] = []
-    if kind in {"video", "gif"} or mime.startswith("video/"):
-        frames = 3 if kind == "video" or mime.startswith("video/") else 1
-        images = await asyncio.to_thread(_ffmpeg_extract_images, data, filename or "video.mp4", frames)
-    elif kind in {"photo", "sticker"} and mime in {"image/jpeg", "image/png", "image/jpg"} and len(data) <= 5 * 1024 * 1024:
-        images = [base64.b64encode(data).decode("ascii")]
-    else:
-        images = await asyncio.to_thread(_ffmpeg_extract_images, data, filename or "image.bin", 1)
-    if not images:
-        return (
-            "فایل رسانه دریافت شد ولی تبدیل آن برای تحلیل ممکن نشد (ffmpeg/فرمت).",
-            "media_analysis_convert_failed",
-        )
-    label = {
-        "photo": "عکس",
-        "sticker": "استیکر",
-        "gif": "گیف",
-        "video": "ویدیو",
-        "video_note": "ویدیوی دایره‌ای",
-    }.get(kind, "رسانه")
-    ask = _normalize_persian(text)[:500]
-    system_prompt = (
-        "You are HERBY, a helpful Persian AI assistant. The user explicitly asked "
-        "you to analyze their media. Describe what you see accurately and concisely "
-        "in Persian: main subjects, setting, visible text (transcribe it), actions in "
-        "video frames, and any notable details. If the media content is unclear, say "
-        "so honestly. Never invent details that are not visible."
+    return await media_analysis.analyze_media(
+        engine,
+        kind=kind,
+        data=fetched["bytes"],
+        media_meta=media_meta,
+        ask=text,
     )
-    user_prompt = (
-        f"این {label} را که کاربر فرستاده تجزیه و تحلیل کن. درخواست کاربر: {ask or 'تجزیه کن'}"
-    )
-    try:
-        analysis = await engine.complete(
-            [
-                {"role": "system", "content": system_prompt + "\n" + IDENTITY_PROMPT},
-                {"role": "user", "content": user_prompt, "images": images},
-            ],
-            temperature=0.2,
-            max_tokens=700,
-        )
-    except AIUnavailable as exc:
+
+
+async def _analyze_pending_media(
+    engine: Any,
+    peer_id: str,
+    pending: Dict[str, Any],
+    ask: str,
+) -> Tuple[str, str]:
+    """Analyse a gif/sticker the user just confirmed (yes) in PV."""
+
+    media_meta = dict(pending.get("media_meta") or {})
+    kind = str(pending.get("kind") or "sticker")
+    mid = pending.get("mid")
+    fetched = await _fetch_pv_media_bytes(peer_id, mid)
+    if not fetched.get("ok"):
         return (
-            f"⚠️ تحلیل رسانه ممکن نشد: {exc}",
-            "media_analysis_engine_unavailable",
+            "نتوانستم فایل رسانه را از پل دریافت کنم؛ "
+            f"علت: {fetched.get('error') or 'نامشخص'}.",
+            "media_analysis_fetch_failed",
         )
-    except Exception as exc:  # pragma: no cover - defensive
-        logger.warning("PV media analysis failed: %s", exc)
-        return ("⚠️ تحلیل رسانه الان ممکن نشد؛ کمی بعد دوباره تلاش کن.", "media_analysis_failed")
-    analysis_text = str(analysis or "").strip()
-    if not analysis_text:
-        return ("⚠️ پاسخی از مدل برای تحلیل این رسانه دریافت نشد.", "media_analysis_empty")
-    return (f"🔎 تحلیل {label}:\n{analysis_text}", "media_analysis")
+    return await media_analysis.analyze_media(
+        engine,
+        kind=kind,
+        data=fetched["bytes"],
+        media_meta=media_meta,
+        ask=ask,
+    )
 
 
 async def process_private_event(
@@ -5133,22 +4990,68 @@ async def _process_private_event_inner(
     out_status = "returned_to_bridge"
     detail: Dict[str, Any] = {"message_type": message_type}
 
+    _media_done = False
     if message_type not in {"text", ""}:
-        # Explicit-request-only media analysis: only when the user's caption /
-        # message clearly asks to analyze the media (e.g. «این گیف رو تجزیه کن»).
-        # Bare media without an explicit request keeps the honest limitation reply.
+        mkind = media_analysis.media_kind(media_meta, message_type)
+        mid_candidate = (
+            getattr(payload, "bridge_mid", None)
+            or getattr(payload, "message_id", None)
+        )
         analysis_requested = looks_like_media_analysis_request(text)
-        if (
-            analysis_requested
-            and bool(getattr(settings_row, "ai_enabled", True))
-        ):
-            reply, intent = await _media_analysis_reply(
-                payload, media_meta, text, engine
-            )
-            detail["media_analysis"] = True
-        elif bool(getattr(settings_row, "nontext_reply_enabled", True)) and bool(
+        ai_on = bool(getattr(settings_row, "ai_enabled", True))
+        nontext_allowed = bool(getattr(settings_row, "nontext_reply_enabled", True)) and bool(
             subscriptions.pv_feature(contact, "nontext_reply", default=True)
-        ):
+        )
+        if mkind in {"voice", "audio"}:
+            # ASR: every voice message becomes a text input.
+            tr = await media_analysis.transcribe_media(media_meta, user_id, mid_candidate)
+            transcript = str(tr.get("text") or "").strip() if tr.get("ok") else ""
+            if tr.get("ok") and transcript:
+                text = transcript[:4000]
+                source_message.text = text
+                message_type = "text"
+                detail["message_type"] = "voice_as_text"
+                detail["voice_transcript"] = True
+            else:
+                reply, intent = media_analysis.voice_failure_reply(tr)
+                detail["voice_transcript"] = False
+                _media_done = True
+        elif not nontext_allowed:
+            reply = ""
+            intent = "nontext_locked"
+            _media_done = True
+        elif ai_on and analysis_requested and media_analysis.kind_analyzable(mkind):
+            # Explicit request («این گیف رو تجزیه کن» / «این عکس رو تحلیل کن»).
+            reply, intent = await _media_analysis_reply(payload, media_meta, text, engine)
+            detail["media_analysis"] = True
+            detail["media_kind"] = mkind
+            _media_done = True
+        elif ai_on and mkind in {"photo", "video", "video_note"}:
+            # Photos and videos are analysed automatically.
+            reply, intent = await _media_analysis_reply(payload, media_meta, text, engine)
+            detail["media_analysis"] = True
+            detail["media_kind"] = mkind
+            _media_done = True
+        elif ai_on and mkind in {"gif", "sticker"}:
+            # GIF/sticker: only after asking the user (yes/no consent).
+            media_analysis.set_pending_media(
+                f"pv:{user_id}",
+                {
+                    "kind": mkind,
+                    "media_meta": dict(media_meta),
+                    "mid": mid_candidate,
+                    "caption": text[:500],
+                    "_at": time.time(),
+                },
+            )
+            reply = (
+                f"🤔 این {media_analysis.media_label(mkind)} رو برات تجزیه و تحلیل کنم؟ "
+                "اگر بله بنویس «بله» و اگر نه بنویس «نه»."
+            )
+            intent = "media_analysis_confirm"
+            detail["media_analysis_confirm"] = True
+            _media_done = True
+        elif nontext_allowed:
             reply = (
                 "در پیوی فعلاً فقط گفتگوی متنی پشتیبانی می‌شود؛ برای عکس، ویدیو، فایل، "
                 "صوت یا استیکر پاسخی ارائه نمی‌شود. اگر می‌خواهی همین رسانه را تحلیل "
@@ -5159,11 +5062,33 @@ async def _process_private_event_inner(
         else:
             reply = ""
             intent = "nontext_locked"
-    else:
+
+    if not _media_done and message_type in {"text", ""}:
         if not text:
             reply = "متن پیام خالی است."
             intent = "empty"
         else:
+            _pending_consumed = False
+            _pending_media = media_analysis.get_pending_media(f"pv:{user_id}")
+            if _pending_media is not None:
+                if media_analysis.looks_like_yes(text):
+                    media_analysis.clear_pending_media(f"pv:{user_id}")
+                    if bool(getattr(settings_row, "ai_enabled", True)):
+                        reply, intent = await _analyze_pending_media(
+                            engine, user_id, _pending_media, text
+                        )
+                        detail["media_analysis"] = True
+                    else:
+                        reply = "⚠️ چت هوش مصنوعی در پیوی در حال حاضر غیرفعال است."
+                        intent = "ai_disabled"
+                    _pending_consumed = True
+                elif media_analysis.looks_like_no(text):
+                    media_analysis.clear_pending_media(f"pv:{user_id}")
+                    reply = "باشه، تحلیلش نمی‌کنم. 🌱"
+                    intent = "media_analysis_declined"
+                    _pending_consumed = True
+                else:
+                    media_analysis.clear_pending_media(f"pv:{user_id}")
             active_download = await _active_download_request(db, contact)
             # While a download request is pending manual approval, keep the
             # dashboard review note fresh with the user's latest message.
@@ -5176,7 +5101,9 @@ async def _process_private_event_inner(
                 contact.download_gate_note = text[:1000]
                 await db.flush()
             _creator_defence = creator_guard_reply(text)
-            if _creator_defence is not None:
+            if _pending_consumed:
+                pass
+            elif _creator_defence is not None:
                 reply = _creator_defence
                 intent = "creator_guard"
             elif _is_help_request(text):

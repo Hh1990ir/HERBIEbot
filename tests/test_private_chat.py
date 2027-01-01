@@ -1688,6 +1688,8 @@ def test_pv_canned_messages_api_roundtrip(tmp_path, monkeypatch):
 
 
 def test_pv_nontext_reply_lock(tmp_path, monkeypatch):
+    from app.bot.services import private_chat as pv
+
     _isolate_bridge(monkeypatch, tmp_path)
     _write_pv_state(tmp_path)
     peer = f"72{uuid.uuid4().int % 100000:05d}"
@@ -1699,6 +1701,11 @@ def test_pv_nontext_reply_lock(tmp_path, monkeypatch):
         "message_type": "photo",
         "media": {"kind": "photo"},
     }
+
+    async def fake_analysis(payload, media_meta, text, engine):
+        return ("🔎 تحلیل عکس: یک گربه.", "media_analysis")
+
+    monkeypatch.setattr(pv, "_media_analysis_reply", fake_analysis)
     with TestClient(app) as client:
         _login(client)
         client.patch(
@@ -1714,14 +1721,14 @@ def test_pv_nontext_reply_lock(tmp_path, monkeypatch):
         assert data["intent"] == "nontext_locked"
         assert data["reply"] == ""
 
-        # Re-enable -> honest unsupported reply returns.
+        # Re-enable -> photos are analysed automatically.
         client.patch("/api/private/settings", json={"nontext_reply_enabled": True})
         reopened = client.post(
             "/api/v1/webhook/eitaa/pv/" + peer,
             json={**base, "bridge_mid": "9202"},
             headers=_WEBHOOK_HEADERS,
         )
-        assert reopened.json()["intent"] == "unsupported_media"
+        assert reopened.json()["intent"] == "media_analysis"
         assert reopened.json()["reply"]
 
 

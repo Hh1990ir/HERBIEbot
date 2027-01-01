@@ -1144,8 +1144,8 @@ def convert_web_message(
                 note=f"mid={mid} echo_of={echo.text_preview[:60]!r}",
             )
 
-    if not text.strip():
-        return BridgeEvent(kind="skip", note="پیام بدون متن (رسانه بدون کپشن یا خالی)")
+    if not text.strip() and not media_type:
+        return BridgeEvent(kind="skip", note="پیام بدون متن و بدون رسانه (خالی)")
 
     if not from_id:
         return BridgeEvent(kind="skip", note="فرستنده پیام مشخص نیست")
@@ -1202,6 +1202,16 @@ def convert_web_message(
                 "is_bot": rid_tracked is not None,
             }
 
+    media_meta: Dict[str, Any] = {}
+    raw_media = raw.get("media_meta") if isinstance(raw.get("media_meta"), dict) else {}
+    for key in (
+        "kind", "mime", "mime_type", "filename", "file_name", "size", "width",
+        "height", "duration", "doc_id", "media_key",
+    ):
+        if raw_media.get(key) is not None:
+            media_meta[key] = raw_media.get(key)
+    if not media_meta and media_type:
+        media_meta = {"kind": media_type}
     payload = {
         "event": "message",
         "text": text,
@@ -1217,6 +1227,9 @@ def convert_web_message(
         "bridge": True,
         "save_stats": True,
     }
+    if media_meta:
+        payload["media"] = media_meta
+        payload["media_meta"] = media_meta
     if reply_to is not None:
         payload["reply_to"] = {k: v for k, v in reply_to.items() if v is not None}
         # from_bot/is_bot must stay explicit booleans for the engine.

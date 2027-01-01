@@ -37,6 +37,10 @@ playwright>=1.50
 # joins/reads source channels, and the bot token is optional.
 # telethon>=1.36
 
+# Local speech-to-text (ASR) for voice messages (PV + groups). Runs fully
+# offline after the model is downloaded once into ASR_DOWNLOAD_DIR.
+faster-whisper>=1.2.0
+
 # Utilities
 python-dateutil==2.9.0.post0
 tzdata==2024.1
